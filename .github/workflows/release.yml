@@ -2,26 +2,37 @@ name: Release
 
 on:
   push:
-    tags: ["v*.*.*"]
+    branches: [main]
 
 permissions:
   contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   release:
-    name: Build and publish GitHub Release
+    name: Bump, tag, and publish Linux release
     runs-on: ubuntu-latest
+    if: "!contains(github.event.head_commit.message, 'chore(version)')"
     steps:
       - name: Checkout
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
+      - name: Record version before bump
+        id: before
+        run: echo "tag=$(git describe --tags --abbrev=0 2>/dev/null || echo none)" >> "$GITHUB_OUTPUT"
+
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -31,24 +42,49 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libgtk-4-dev clang
 
+      - name: Bump version
+        uses: cocogitto/cocogitto-action@v4
+        with:
+          command: bump
+          args: --auto
+          git-user: "github-actions[bot]"
+          git-user-email: "41898282+github-actions[bot]@users.noreply.github.com"
+        continue-on-error: true
+
+      - name: Detect new tag
+        id: tag
+        run: |
+          AFTER="$(git describe --tags --abbrev=0 2>/dev/null || echo none)"
+          if [ "$AFTER" != "${{ steps.before.outputs.tag }}" ]; then
+            echo "new=true" >> "$GITHUB_OUTPUT"
+            echo "name=$AFTER" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Push commit and tags
+        if: steps.tag.outputs.new == 'true'
+        run: |
+          git push origin HEAD:main
+          git push origin --tags
+
       - name: Build release binary
+        if: steps.tag.outputs.new == 'true'
         run: cargo build --release
 
       - name: Package artifacts
+        if: steps.tag.outputs.new == 'true'
         run: |
           mkdir -p dist
           tar -czf dist/corsax-linux-x86_64.tar.gz -C target/release nsh-app-corsax
           (cd dist && sha256sum corsax-linux-x86_64.tar.gz > checksums.txt)
 
-      - name: Install cocogitto
-        uses: cocogitto/cocogitto-action@v4
-        with:
-          command: check
-
-      - name: Extract release notes
-        run: cog changelog --at "${{ github.ref_name }}" > release_notes.md
+      - name: Generate release notes
+        if: steps.tag.outputs.new == 'true'
+        run: cog changelog --at "${{ steps.tag.outputs.name }}" > RELEASE_NOTES.md
 
       - name: Publish release
-        run: gh release create "${{ github.ref_name }}" dist/* --title "${{ github.ref_name }}" --notes-file release_notes.md
+        if: steps.tag.outputs.new == 'true'
+        run: gh release create "${{ steps.tag.outputs.name }}" dist/* --title "${{ steps.tag.outputs.name }}" --notes-file RELEASE_NOTES.md
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
