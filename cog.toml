@@ -7,7 +7,6 @@ generate_mono_repository_global_tag = true
 generate_mono_repository_package_tags = true
 branch_whitelist = ["main"]
 tag_prefix = "v"
-pre = "alpha.*"
 skip_ci = "[skip ci]"
 skip_untracked = false
 pre_bump_hooks = [
