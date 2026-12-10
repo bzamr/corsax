@@ -1,0 +1,15 @@
+[package]
+name = "corsax-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Pure domain models for Corsax (zero I/O)"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
