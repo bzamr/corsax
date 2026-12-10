@@ -12,6 +12,7 @@ use thiserror::Error;
 
 /// How traffic is routed into the tunnel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum TunnelMode {
     /// Traffic is captured at the TUN device level.
@@ -42,6 +43,7 @@ pub struct LanShareConfig {
 
 /// How DNS queries are resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum DnsMode {
     /// Defer to the operating system's configured resolvers.
@@ -64,8 +66,9 @@ pub enum DnsMode {
 ///
 /// `servers` may contain both IPv4 and IPv6 addresses; `enable_ipv6` controls
 /// whether IPv6 resolvers are used. `endpoint` is only meaningful for
-/// [`DnsMode::DoH`], [`DnsMode::DoT`], and [`DnsMode::DoQ`].
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// [`DnsMode::DoH`], [`DnsMode::DoT`], and [`DnsMode::DoQ`]. Defaults to
+/// [`DnsMode::System`] with IPv6 enabled.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct DnsConfig {
     /// Resolution mode to use.
@@ -76,6 +79,17 @@ pub struct DnsConfig {
     pub endpoint: Option<String>,
     /// Whether IPv6 resolver addresses should be queried.
     pub enable_ipv6: bool,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            mode: DnsMode::System,
+            servers: Vec::new(),
+            endpoint: None,
+            enable_ipv6: true,
+        }
+    }
 }
 
 /// One hop in a connection chain: a single plugin backend to traverse.
@@ -94,6 +108,7 @@ pub struct HopConfig {
 
 /// Why a [`ConnectionChain`] was rejected by [`ConnectionChain::validate`].
 #[derive(Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConnectionChainError {
     /// The chain contains no hops.
     #[error("connection chain is empty")]
@@ -138,6 +153,7 @@ impl ConnectionChain {
 
 /// Lifecycle state of a connection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum ConnectionState {
     /// No connection is active.
@@ -177,6 +193,7 @@ pub struct TelemetrySnapshot {
 
 /// Severity of a [`LogEvent`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum LogLevel {
     /// Fine-grained tracing diagnostics.

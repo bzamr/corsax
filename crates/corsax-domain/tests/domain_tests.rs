@@ -121,6 +121,15 @@ fn mode_defaults_are_tun_and_system() {
 }
 
 #[test]
+fn dns_config_default_is_dual_stack() {
+    let config = DnsConfig::default();
+    assert_eq!(config.mode, DnsMode::System);
+    assert_eq!(config.servers, [] as [IpAddr; 0]);
+    assert!(config.endpoint.is_none());
+    assert!(config.enable_ipv6);
+}
+
+#[test]
 fn dns_config_roundtrips_with_ipv4_and_ipv6_servers() {
     let mut config = DnsConfig::default();
     config.mode = DnsMode::Plain;
@@ -153,7 +162,7 @@ fn non_exhaustive_configs_can_be_built_from_defaults_outside_the_crate() {
     assert_eq!(dns.mode, DnsMode::DoQ);
     assert_eq!(dns.servers, [] as [IpAddr; 0]);
     assert!(dns.endpoint.is_none());
-    assert!(!dns.enable_ipv6);
+    assert!(dns.enable_ipv6, "dual-stack DNS should be the default");
 
     let mut lan = LanShareConfig::default();
     lan.listen_port = 10_880;
