@@ -1,0 +1,19 @@
+# Refer for explanation to following link:
+# https://lefthook.dev/configuration/
+
+commit-msg:
+  jobs:
+    - name: cocogitto verify
+      run: cog verify --file {1}
+
+pre-commit:
+  jobs:
+    - name: cargo fmt
+      run: cargo fmt --all -- --check
+
+pre-push:
+  jobs:
+    - name: cargo clippy
+      run: cargo clippy --workspace --all-targets -- -D warnings
+    - name: cargo test
+      run: cargo test --workspace
