@@ -35,8 +35,7 @@ The Host (`Corsax`) contains ONLY:
 - Secret storage via `keyring`.
 
 NEVER compile or statically link third-party or GPL VPN protocols into the Host.
-Every protocol backend (Geph 5, V2Ray/WG/AmneziaWG, WARP+, ProtonVPN, Bale-Proxy, Psiphon) is an
-out-of-process `.cxp` plugin bundle:
+Every protocol backend (e.g. `wireguard`) is an out-of-process `.cxp` plugin bundle:
 
 - `manifest.json` with a declarative `config_schema`, signed as `manifest.sig` (`Ed25519`).
 - JSON-RPC over stdio or socket.

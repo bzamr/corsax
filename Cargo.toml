@@ -9,7 +9,7 @@ publish = false
 workspace = true
 
 [workspace]
-members = ["crates/corsax-domain"]
+members = ["crates/corsax-domain", "crates/corsax-plugin-sdk"]
 resolver = "3"
 
 [workspace.package]
