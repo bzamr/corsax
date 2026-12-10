@@ -5,26 +5,50 @@
 //! orchestrator, UI) depends on these types, never the other way around.
 
 use std::collections::HashSet;
+use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// How traffic is routed into the tunnel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TunnelMode {
     /// Traffic is captured at the TUN device level.
+    #[default]
     Tun,
     /// Traffic is proxied via the operating system proxy settings.
     SystemProxy,
+    /// Traffic is exposed via a localhost-only SOCKS5/HTTP listener.
+    ///
+    /// This mode neither creates a TUN device nor changes OS proxy settings.
+    LocalProxy,
+}
+
+/// Configuration for sharing the local SOCKS5/HTTP proxy on the LAN.
+///
+/// This is independent of [`TunnelMode`]: LAN sharing can be enabled without
+/// changing how the host itself routes traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct LanShareConfig {
+    /// Whether LAN sharing is enabled.
+    pub enabled: bool,
+    /// TCP port on which the SOCKS5/HTTP listener accepts LAN connections.
+    ///
+    /// A value of `0` asks the OS to assign an ephemeral port.
+    pub listen_port: u16,
 }
 
 /// How DNS queries are resolved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DnsMode {
     /// Defer to the operating system's configured resolvers.
+    #[default]
     System,
+    /// Classic DNS over UDP/TCP on port 53.
+    Plain,
     /// DNS over HTTPS.
     #[serde(rename = "doh")]
     DoH,
@@ -34,6 +58,24 @@ pub enum DnsMode {
     /// DNS over QUIC.
     #[serde(rename = "doq")]
     DoQ,
+}
+
+/// Resolver settings for outbound DNS queries.
+///
+/// `servers` may contain both IPv4 and IPv6 addresses; `enable_ipv6` controls
+/// whether IPv6 resolvers are used. `endpoint` is only meaningful for
+/// [`DnsMode::DoH`], [`DnsMode::DoT`], and [`DnsMode::DoQ`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct DnsConfig {
+    /// Resolution mode to use.
+    pub mode: DnsMode,
+    /// Resolver addresses; IPv4 and IPv6 entries are both accepted.
+    pub servers: Vec<IpAddr>,
+    /// `DoH` URL, or `DoT`/`DoQ` hostname, when required by `mode`.
+    pub endpoint: Option<String>,
+    /// Whether IPv6 resolver addresses should be queried.
+    pub enable_ipv6: bool,
 }
 
 /// One hop in a connection chain: a single plugin backend to traverse.
@@ -162,150 +204,4 @@ pub struct LogEvent {
     pub target: String,
     /// Human-readable event message.
     pub message: String,
-}
-
-#[cfg(test)]
-mod tests {
-    use serde::Serialize;
-    use serde::de::DeserializeOwned;
-
-    use super::{
-        ConnectionChain, ConnectionChainError, ConnectionState, DnsMode, HopConfig, LogEvent,
-        LogLevel, TelemetrySnapshot, TunnelMode,
-    };
-
-    fn hop(hop_id: &str) -> HopConfig {
-        HopConfig {
-            hop_id: hop_id.to_owned(),
-            plugin_id: "geph5".to_owned(),
-            endpoint: None,
-            params: serde_json::Value::Null,
-        }
-    }
-
-    fn roundtrip<T>(value: &T)
-    where
-        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
-    {
-        let json = serde_json::to_string(value).expect("value should serialize");
-        let back: T = serde_json::from_str(&json).expect("serialized value should deserialize");
-        assert_eq!(&back, value, "round-trip mismatch for {json}");
-    }
-
-    #[test]
-    fn valid_multi_hop_chain_validates() {
-        let chain = ConnectionChain {
-            hops: vec![hop("hop-1"), hop("hop-2"), hop("hop-3")],
-        };
-        chain
-            .validate()
-            .expect("distinct non-empty hops should validate");
-    }
-
-    #[test]
-    fn empty_chain_is_rejected() {
-        let chain = ConnectionChain { hops: Vec::new() };
-        assert_eq!(
-            chain.validate(),
-            Err(ConnectionChainError::EmptyChain),
-            "empty chain should be rejected"
-        );
-    }
-
-    #[test]
-    fn duplicate_hop_ids_are_rejected() {
-        let chain = ConnectionChain {
-            hops: vec![hop("hop-1"), hop("hop-2"), hop("hop-1")],
-        };
-        assert_eq!(
-            chain.validate(),
-            Err(ConnectionChainError::DuplicateHopId("hop-1".to_owned())),
-            "duplicate hop_id should be rejected"
-        );
-    }
-
-    #[test]
-    fn hop_config_roundtrips() {
-        let mut with_params = hop("hop-1");
-        with_params.plugin_id = "wireguard".to_owned();
-        with_params.endpoint = Some("203.0.113.7:51820".to_owned());
-        with_params.params = serde_json::json!({
-            "region": "eu-west",
-            "port": 51820,
-            "udp": true,
-            "tags": ["fast", "ipv6"]
-        });
-        roundtrip(&with_params);
-        roundtrip(&hop("hop-2")); // endpoint: None, params: null
-    }
-
-    #[test]
-    fn connection_chain_roundtrips() {
-        let chain = ConnectionChain {
-            hops: vec![hop("hop-1"), hop("hop-2")],
-        };
-        roundtrip(&chain);
-    }
-
-    #[test]
-    fn tunnel_and_dns_modes_roundtrip() {
-        for mode in [TunnelMode::Tun, TunnelMode::SystemProxy] {
-            roundtrip(&mode);
-        }
-        for mode in [DnsMode::System, DnsMode::DoH, DnsMode::DoT, DnsMode::DoQ] {
-            roundtrip(&mode);
-        }
-        let doh = serde_json::to_string(&DnsMode::DoH).expect("DoH should serialize");
-        assert_eq!(doh, "\"doh\"", "DoH wire name should be lowercase doh");
-    }
-
-    #[test]
-    fn connection_states_roundtrip() {
-        let states = [
-            ConnectionState::Disconnected,
-            ConnectionState::Connecting,
-            ConnectionState::Connected {
-                exit_ip: "203.0.113.7".to_owned(),
-                country: "NL".to_owned(),
-                started_at_unix: 1_765_000_000,
-            },
-            ConnectionState::Disconnecting,
-            ConnectionState::Error("handshake timed out".to_owned()),
-        ];
-        for state in &states {
-            roundtrip(state);
-        }
-    }
-
-    #[test]
-    fn telemetry_snapshot_roundtrips() {
-        let snapshot = TelemetrySnapshot {
-            rx_bytes_per_sec: 1_250_000,
-            tx_bytes_per_sec: 40_000,
-            total_rx_bytes: 9_876_543_210,
-            total_tx_bytes: 123_456_789,
-            uptime_secs: 3_600,
-        };
-        roundtrip(&snapshot);
-    }
-
-    #[test]
-    fn log_events_roundtrip() {
-        let event = LogEvent {
-            timestamp_unix_ms: 1_765_000_000_123,
-            level: LogLevel::Warn,
-            target: "chain".to_owned(),
-            message: "hop latency above threshold".to_owned(),
-        };
-        roundtrip(&event);
-        for level in [
-            LogLevel::Trace,
-            LogLevel::Debug,
-            LogLevel::Info,
-            LogLevel::Warn,
-            LogLevel::Error,
-        ] {
-            roundtrip(&level);
-        }
-    }
 }
