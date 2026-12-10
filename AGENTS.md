@@ -54,6 +54,8 @@ Follow `BeautifulRust` discipline:
 ## 5. Versioning
 
 - Conventional Commits are mandatory; `cog verify` and `lefthook` enforce them.
+- Every change MUST be developed on its own dedicated branch (one branch per change/PR)
+  and landed via PR into `main`. Never commit directly to `main`.
 - NEVER edit `CHANGELOG.md` by hand: `cocogitto` (`cog.toml`) manages it.
 - Versions in `Cargo.toml` and `nsh.json` are synced by `scripts/sync-version.sh` during `cog bump`.
   Do not bump them manually.
