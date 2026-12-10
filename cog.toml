@@ -6,10 +6,12 @@ disable_bump_commit = false
 generate_mono_repository_global_tag = true
 generate_mono_repository_package_tags = true
 branch_whitelist = ["main"]
+tag_prefix = "v"
 pre = "alpha.*"
 skip_ci = "[skip ci]"
 skip_untracked = false
 pre_bump_hooks = [
+  "scripts/sync-version.sh {{version}}",
   "cargo fmt --all -- --check",
   "cargo clippy --workspace --all-targets -- -D warnings",
   "cargo test --workspace",
@@ -24,6 +26,10 @@ post_package_bump_hooks = []
 
 [changelog]
 path = "CHANGELOG.md"
+template = "remote"
+remote = "github.com"
+owner = "bzamr"
+repository = "corsax"
 authors = []
 
 [bump_profiles]
