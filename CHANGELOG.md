@@ -2,6 +2,13 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.5.0](https://github.com/bzamr/corsax/compare/38831cccac963f53587d073eb5bd7a50762232d6..v0.5.0) - 2026-12-11
+#### Features
+- (**cli**) wire corsax-net proxy, speedometer, and per-hop configs into corsax-cli up - ([0c258bb](https://github.com/bzamr/corsax/commit/0c258bb738e22ee4cca86a0487663b45c3ca71b7)) - Amirreza
+- (**net**) add corsax-net userspace proxy and speedometer - ([38831cc](https://github.com/bzamr/corsax/commit/38831cccac963f53587d073eb5bd7a50762232d6)) - Amirreza
+
+- - -
+
 ## [v0.4.0](https://github.com/bzamr/corsax/compare/673c8ccbb4bc1ccaababde5ca4d3f519c031c452..v0.4.0) - 2026-12-11
 #### Features
 - (**cli**) add corsax-cli keygen, pack, verify, and up commands - ([673c8cc](https://github.com/bzamr/corsax/commit/673c8ccbb4bc1ccaababde5ca4d3f519c031c452)) - Amirreza
