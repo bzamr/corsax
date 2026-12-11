@@ -14,6 +14,7 @@ members = [
     "crates/corsax-domain",
     "crates/corsax-plugin-sdk",
     "crates/corsax-core",
+    "crates/corsax-net",
 ]
 resolver = "3"
 

@@ -560,6 +560,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "corsax-net"
+version = "0.4.0"
+dependencies = [
+ "corsax-domain",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "corsax-plugin-sdk"
 version = "0.4.0"
 dependencies = [

@@ -1,0 +1,16 @@
+[package]
+name = "corsax-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "User-space data plane and traffic metering for Corsax"
+
+[lints]
+workspace = true
+
+[dependencies]
+corsax-domain.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
