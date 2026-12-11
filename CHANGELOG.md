@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.2.0](https://github.com/bzamr/corsax/compare/54a51c126cac637f67111cce2be00fdf610feefb..v0.2.0) - 2026-12-11
+#### Features
+- (**plugin-sdk**) add versioned .cxp wire protocol and ADR-001 - ([54a51c1](https://github.com/bzamr/corsax/commit/54a51c126cac637f67111cce2be00fdf610feefb)) - Amirreza
+
+- - -
+
 ## [v0.1.0](https://github.com/bzamr/corsax/compare/9b65780eecf7d2cd20220c481182b5435981b5fd..v0.1.0) - 2026-12-10
 #### Features
 - (**domain**) add DNS and local proxy configuration models - ([4d096a2](https://github.com/bzamr/corsax/commit/4d096a23a6400dd2c269c90987547cb3f0186f64)) - Amirreza
