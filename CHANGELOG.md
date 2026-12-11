@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.3.0](https://github.com/bzamr/corsax/compare/e06a0bf27c49b36a40dba3847c9b46adeff2857d..v0.3.0) - 2026-12-11
+#### Features
+- (**core**) add corsax-core trust store, event bus, and chain orchestrator - ([e06a0bf](https://github.com/bzamr/corsax/commit/e06a0bf27c49b36a40dba3847c9b46adeff2857d)) - Amirreza
+
+- - -
+
 ## [v0.2.0](https://github.com/bzamr/corsax/compare/54a51c126cac637f67111cce2be00fdf610feefb..v0.2.0) - 2026-12-11
 #### Features
 - (**plugin-sdk**) add versioned .cxp wire protocol and ADR-001 - ([54a51c1](https://github.com/bzamr/corsax/commit/54a51c126cac637f67111cce2be00fdf610feefb)) - Amirreza
