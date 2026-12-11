@@ -525,6 +525,7 @@ dependencies = [
  "clap",
  "corsax-core",
  "corsax-domain",
+ "corsax-net",
  "corsax-plugin-sdk",
  "ed25519-dalek 3.0.0",
  "getrandom 0.4.4",
@@ -557,6 +558,16 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "corsax-net"
+version = "0.4.0"
+dependencies = [
+ "corsax-domain",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

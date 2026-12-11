@@ -14,6 +14,7 @@ members = [
     "crates/corsax-domain",
     "crates/corsax-plugin-sdk",
     "crates/corsax-core",
+    "crates/corsax-net",
 ]
 resolver = "3"
 
@@ -34,6 +35,7 @@ pedantic = "warn"
 clap = { version = "4.6.10", features = ["derive"] }
 corsax-core = { path = "crates/corsax-core" }
 corsax-domain = { path = "crates/corsax-domain" }
+corsax-net = { path = "crates/corsax-net" }
 corsax-plugin-sdk = { path = "crates/corsax-plugin-sdk" }
 ed25519-dalek = "3.0.0"
 getrandom = "0.4.4"

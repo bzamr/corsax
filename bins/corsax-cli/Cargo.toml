@@ -13,6 +13,7 @@ workspace = true
 clap.workspace = true
 corsax-core.workspace = true
 corsax-domain.workspace = true
+corsax-net.workspace = true
 corsax-plugin-sdk.workspace = true
 ed25519-dalek.workspace = true
 getrandom.workspace = true
