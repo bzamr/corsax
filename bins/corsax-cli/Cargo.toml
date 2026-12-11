@@ -1,0 +1,22 @@
+[package]
+name = "corsax-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Corsax command-line tool for signing, verifying, and running .cxp plugins"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+corsax-core.workspace = true
+corsax-domain.workspace = true
+corsax-plugin-sdk.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["signal", "rt-multi-thread"] }
+zip.workspace = true
