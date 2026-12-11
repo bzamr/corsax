@@ -1,0 +1,15 @@
+[package]
+name = "corsax-plugin-sdk"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Wire protocol and manifest types for Corsax .cxp plugin bundles"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

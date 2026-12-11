@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 fn hop(hop_id: &str) -> HopConfig {
     let mut config = HopConfig::default();
     hop_id.clone_into(&mut config.hop_id);
-    "geph5".clone_into(&mut config.plugin_id);
+    "wireguard".clone_into(&mut config.plugin_id);
     config
 }
 
