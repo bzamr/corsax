@@ -520,7 +520,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "corsax-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "clap",
  "corsax-core",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "corsax-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "corsax-domain",
  "corsax-plugin-sdk",
@@ -552,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "corsax-domain"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -561,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "corsax-plugin-sdk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2291,7 +2291,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-app-corsax"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "env_logger",
  "nsh-base",

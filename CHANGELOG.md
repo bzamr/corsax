@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.4.0](https://github.com/bzamr/corsax/compare/673c8ccbb4bc1ccaababde5ca4d3f519c031c452..v0.4.0) - 2026-12-11
+#### Features
+- (**cli**) add corsax-cli keygen, pack, verify, and up commands - ([673c8cc](https://github.com/bzamr/corsax/commit/673c8ccbb4bc1ccaababde5ca4d3f519c031c452)) - Amirreza
+
+- - -
+
 ## [v0.3.0](https://github.com/bzamr/corsax/compare/e06a0bf27c49b36a40dba3847c9b46adeff2857d..v0.3.0) - 2026-12-11
 #### Features
 - (**core**) add corsax-core trust store, event bus, and chain orchestrator - ([e06a0bf](https://github.com/bzamr/corsax/commit/e06a0bf27c49b36a40dba3847c9b46adeff2857d)) - Amirreza
