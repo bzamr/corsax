@@ -1,0 +1,22 @@
+[package]
+name = "corsax-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Corsax Host core: event bus, signed plugin loading, and chain orchestration"
+
+[lints]
+workspace = true
+
+[dependencies]
+corsax-domain.workspace = true
+corsax-plugin-sdk.workspace = true
+ed25519-dalek.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+zip.workspace = true

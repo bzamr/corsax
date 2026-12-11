@@ -9,7 +9,11 @@ publish = false
 workspace = true
 
 [workspace]
-members = ["crates/corsax-domain", "crates/corsax-plugin-sdk"]
+members = [
+    "crates/corsax-domain",
+    "crates/corsax-plugin-sdk",
+    "crates/corsax-core",
+]
 resolver = "3"
 
 [workspace.package]
@@ -26,9 +30,16 @@ all = "warn"
 pedantic = "warn"
 
 [workspace.dependencies]
+corsax-domain = { path = "crates/corsax-domain" }
+corsax-plugin-sdk = { path = "crates/corsax-plugin-sdk" }
+ed25519-dalek = "3.0.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sha2 = "0.11.3"
 thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["process", "io-util", "io-std", "sync", "rt", "time", "fs", "net", "macros"] }
+tracing = "0.1.44"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [dependencies]
 nsh-core = "0.7.2"
