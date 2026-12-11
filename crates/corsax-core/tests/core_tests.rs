@@ -327,6 +327,11 @@ async fn orchestrator_rejects_empty_chain() {
         "expected InvalidChain(EmptyChain), got {error:?}"
     );
     assert!(!orchestrator.is_connected());
+    assert_eq!(
+        orchestrator.exit_listen_addr(),
+        None,
+        "a fresh orchestrator reports no exit endpoint"
+    );
 }
 
 #[tokio::test]
@@ -400,18 +405,32 @@ async fn orchestrator_chains_hops_forwards_logs_and_stops() {
         first_listen, second_listen,
         "each hop needs its own ephemeral port"
     );
-    first_listen
-        .parse::<SocketAddr>()
+    let first_listen_addr: SocketAddr = first_listen
+        .parse()
         .expect("first hop listen address should be a socket address");
-    second_listen
-        .parse::<SocketAddr>()
+    let second_listen_addr: SocketAddr = second_listen
+        .parse()
         .expect("second hop listen address should be a socket address");
+
+    assert_connected_listen_addrs(&orchestrator, first_listen_addr, second_listen_addr);
+
+    assert_reconnect_rejected(
+        &mut orchestrator,
+        &chain,
+        &commands,
+        first_listen_addr,
+        second_listen_addr,
+    )
+    .await;
 
     orchestrator
         .disconnect()
         .await
         .expect("disconnect should stop both mock hops cleanly");
     assert!(!orchestrator.is_connected());
+    assert_no_listen_addrs(&orchestrator);
+
+    assert_disconnect_idempotent(&mut orchestrator).await;
     assert_eq!(orchestrator.state(), &ConnectionState::Disconnected);
 
     let tail = collect_until(&mut receiver, Duration::from_secs(10), |event| {
@@ -430,6 +449,101 @@ async fn orchestrator_chains_hops_forwards_logs_and_stops() {
     );
 
     std::fs::remove_dir_all(&data_dir).expect("temporary data dir should clean up");
+}
+
+/// A hop that fails to spawn after earlier hops started rolls the whole
+/// connection back: nothing stays connected and no listen addresses are
+/// reported for the stopped hops.
+#[tokio::test]
+async fn orchestrator_rollback_clears_listen_addrs() {
+    if env::var(MOCK_PLUGIN_ENV).ok().as_deref() == Some("1") {
+        run_mock_plugin();
+    }
+
+    let event_bus = EventBus::new();
+    let data_dir = env::temp_dir().join(format!("corsax-core-rollback-test-{}", process::id()));
+    let mut orchestrator = ChainOrchestrator::new(event_bus, &data_dir);
+
+    let mut second_hop = hop_config_for_chain();
+    second_hop.hop_id = "hop-2".to_owned();
+    let mut chain = ConnectionChain::default();
+    chain.hops = vec![hop_config_for_chain(), second_hop];
+
+    let missing_program = HopCommand::new(data_dir.join("no-such-plugin"));
+    let commands = vec![mock_command(), missing_program];
+
+    let connected = tokio::time::timeout(Duration::from_secs(20), async {
+        orchestrator.connect(&chain, &commands).await
+    })
+    .await
+    .expect("connect timed out against the mock plugin");
+    assert!(
+        matches!(connected, Err(OrchestratorError::Spawn { .. })),
+        "the missing second hop should fail to spawn, got {connected:?}"
+    );
+    assert!(!orchestrator.is_connected());
+    assert_no_listen_addrs(&orchestrator);
+
+    std::fs::remove_dir_all(&data_dir).expect("temporary data dir should clean up");
+}
+
+/// Asserts disconnecting a disconnected orchestrator is a no-op that
+/// still reports no listen addresses.
+async fn assert_disconnect_idempotent(orchestrator: &mut ChainOrchestrator) {
+    orchestrator
+        .disconnect()
+        .await
+        .expect("second disconnect should be a no-op");
+    assert_no_listen_addrs(orchestrator);
+}
+
+/// Asserts a second connect while connected is rejected with
+/// `AlreadyConnected` and leaves the active listen addresses unchanged.
+async fn assert_reconnect_rejected(
+    orchestrator: &mut ChainOrchestrator,
+    chain: &ConnectionChain,
+    commands: &[HopCommand],
+    first: SocketAddr,
+    second: SocketAddr,
+) {
+    let reconnect = orchestrator.connect(chain, commands).await;
+    assert!(
+        matches!(reconnect, Err(OrchestratorError::AlreadyConnected)),
+        "second connect should give AlreadyConnected, got {reconnect:?}"
+    );
+    assert!(orchestrator.is_connected());
+    assert_connected_listen_addrs(orchestrator, first, second);
+}
+
+/// Asserts the orchestrator reports both hop listen addresses in order.
+fn assert_connected_listen_addrs(
+    orchestrator: &ChainOrchestrator,
+    first: SocketAddr,
+    second: SocketAddr,
+) {
+    assert_eq!(
+        orchestrator.listen_addrs(),
+        [first, second].as_slice(),
+        "listen addresses should be reported in hop order while connected"
+    );
+    assert_eq!(
+        orchestrator.exit_listen_addr(),
+        Some(second),
+        "the exit endpoint should be the last hop's listen address"
+    );
+}
+
+/// Asserts the orchestrator reports no listen addresses while disconnected.
+fn assert_no_listen_addrs(orchestrator: &ChainOrchestrator) {
+    assert!(
+        orchestrator.listen_addrs().is_empty(),
+        "listen addresses should be cleared on disconnect"
+    );
+    assert_eq!(
+        orchestrator.exit_listen_addr(),
+        None,
+        "no exit endpoint should be reported while disconnected"
+    );
 }
 
 /// Builds the command that re-executes this test binary as a mock plugin.

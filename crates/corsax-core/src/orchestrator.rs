@@ -341,6 +341,7 @@ pub struct ChainOrchestrator {
     event_bus: EventBus,
     data_dir: PathBuf,
     plugins: Vec<RunningPlugin>,
+    listen_addrs: Vec<SocketAddr>,
     current_state: ConnectionState,
 }
 
@@ -358,6 +359,7 @@ impl ChainOrchestrator {
             event_bus,
             data_dir: data_dir.as_ref().to_path_buf(),
             plugins: Vec::new(),
+            listen_addrs: Vec::new(),
             current_state: ConnectionState::Disconnected,
         }
     }
@@ -380,6 +382,28 @@ impl ChainOrchestrator {
         !self.plugins.is_empty()
     }
 
+    /// Returns the listen address allocated for each hop of the active
+    /// connection, in hop order.
+    ///
+    /// Empty while no connection is active. The addresses are the ones
+    /// handed to each hop as its `socks_listen_addr` on `start`; they are
+    /// recorded only after every hop has started successfully and are
+    /// cleared on disconnect or on a failed connection attempt.
+    #[must_use]
+    pub fn listen_addrs(&self) -> &[SocketAddr] {
+        &self.listen_addrs
+    }
+
+    /// Returns the exit hop's listen address: the local endpoint of the
+    /// active connection that a local proxy forwards traffic to.
+    ///
+    /// This is the last hop's entry in [`ChainOrchestrator::listen_addrs`],
+    /// or `None` while no connection is active.
+    #[must_use]
+    pub fn exit_listen_addr(&self) -> Option<SocketAddr> {
+        self.listen_addrs.last().copied()
+    }
+
     /// Validates `chain` and starts one plugin process per hop.
     ///
     /// `commands` must contain exactly one [`HopCommand`] per hop, in hop
@@ -388,6 +412,10 @@ impl ChainOrchestrator {
     /// `127.0.0.1:<port>` listen address; hop `i` receives hop `i - 1`'s
     /// address as its upstream. On any failure, already-started hops are
     /// stopped again before the error is returned.
+    ///
+    /// On success the allocated addresses are available through
+    /// [`ChainOrchestrator::listen_addrs`] and
+    /// [`ChainOrchestrator::exit_listen_addr`].
     ///
     /// Publishes [`ConnectionState::Connecting`], then
     /// [`ConnectionState::Connected`] on success. The `exit_ip` and
@@ -430,6 +458,7 @@ impl ChainOrchestrator {
 
         match self.start_hops(chain, commands, &listen_addrs).await {
             Ok(payload) => {
+                self.listen_addrs = listen_addrs;
                 let started_at_unix = now_unix_secs();
                 self.set_state(ConnectionState::Connected {
                     exit_ip: payload_str(payload.as_ref(), "exit_ip"),
@@ -483,6 +512,10 @@ impl ChainOrchestrator {
 
     /// Stops and clears every running plugin, returning the first failure.
     async fn shutdown_running(&mut self) -> Option<OrchestratorError> {
+        // No connection is active once its plugins are being stopped, so
+        // the formerly allocated listen addresses no longer describe a
+        // reachable endpoint.
+        self.listen_addrs.clear();
         let plugins = std::mem::take(&mut self.plugins);
         let mut first_error = None;
         for plugin in plugins.into_iter().rev() {
