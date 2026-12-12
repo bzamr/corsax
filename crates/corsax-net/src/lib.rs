@@ -8,12 +8,17 @@
 //! a [`Speedometer`] counting relayed bytes and sampling throughput as
 //! [`corsax_domain::TelemetrySnapshot`]s.
 //!
-//! Deferred to the privileged helper step (`corsax-netd`, reached over a
-//! Unix socket so the UI never runs as root): creating the TUN device
-//! in the helper (the in-process `bind` path needs privilege today),
-//! installing system routes, and `fwmark` loop prevention for upstream
-//! connections. See the [`tun`] module documentation for the full list.
+//! The privileged helper (`corsax-netd`, reached over a Unix socket
+//! so the UI never runs as root) creates the TUN device, installs
+//! system routes, and provides `fwmark` loop prevention for upstream
+//! connections. The shared client for that helper lives in the
+//! [`netd`] module (Unix only): it hands the configured descriptor
+//! straight to [`TunForwarder::from_owned_fd`]. See the [`tun`]
+//! module documentation for the full list.
 
+/// Unix-socket IPC client for the privileged `corsax-netd` helper.
+#[cfg(unix)]
+pub mod netd;
 /// Local TCP proxy listener forwarding streams to the chain upstream.
 pub mod proxy;
 /// Thread-safe byte counters and throughput sampling.
@@ -21,6 +26,14 @@ pub mod speedometer;
 /// Userspace TUN data plane terminating TCP into SOCKS5 tunnels.
 pub mod tun;
 
+#[cfg(unix)]
+pub use netd::{
+    DEFAULT_FWMARK, DEFAULT_FWMARK_TABLE, DEFAULT_SOCKET_PATH, ERROR_CODE_ALREADY_ACTIVE,
+    ERROR_CODE_BACKEND_ERROR, ERROR_CODE_INVALID_CONFIG, ERROR_CODE_INVALID_REQUEST,
+    ERROR_CODE_NOT_ACTIVE, ERROR_CODE_SHUTTING_DOWN, ERROR_CODE_UNAUTHORIZED, MAX_BYPASS_ROUTES,
+    MAX_IPC_MESSAGE_BYTES, NetdClient, NetdError, NetdRequest, NetdResponse, NetdStatus,
+    TunSetupConfig, decode_frame, encode_frame, recv_message, send_message,
+};
 pub use proxy::{LocalProxyConfig, LocalProxyServer, ProxyError};
 pub use speedometer::Speedometer;
 pub use tun::{TunConfig, TunError, TunForwarder, VirtualTunHandle};

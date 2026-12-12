@@ -1,0 +1,20 @@
+[package]
+name = "corsax-netd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Privileged Linux TUN and routing helper for Corsax"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+corsax-net.workspace = true
+nix.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["signal", "rt-multi-thread"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tun-rs.workspace = true
