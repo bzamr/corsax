@@ -29,11 +29,11 @@ pub mod tun;
 #[cfg(unix)]
 pub use netd::{
     DEFAULT_FWMARK, DEFAULT_FWMARK_TABLE, DEFAULT_SOCKET_PATH, DnsUpstreamPath,
-    ERROR_CODE_ALREADY_ACTIVE, ERROR_CODE_BACKEND_ERROR, ERROR_CODE_DNS_NOT_ENABLED,
-    ERROR_CODE_INVALID_CONFIG, ERROR_CODE_INVALID_REQUEST, ERROR_CODE_NOT_ACTIVE,
-    ERROR_CODE_SHUTTING_DOWN, ERROR_CODE_UNAUTHORIZED, MAX_BYPASS_ROUTES, MAX_IPC_MESSAGE_BYTES,
-    NetdClient, NetdDnsStatus, NetdError, NetdRequest, NetdResponse, NetdStatus, TunSetupConfig,
-    decode_frame, encode_frame, recv_message, send_message,
+    ERROR_CODE_ALREADY_ACTIVE, ERROR_CODE_BACKEND_ERROR, ERROR_CODE_DNS_IN_USE,
+    ERROR_CODE_DNS_NOT_ENABLED, ERROR_CODE_INVALID_CONFIG, ERROR_CODE_INVALID_REQUEST,
+    ERROR_CODE_NOT_ACTIVE, ERROR_CODE_SHUTTING_DOWN, ERROR_CODE_UNAUTHORIZED, MAX_BYPASS_ROUTES,
+    MAX_IPC_MESSAGE_BYTES, NetdClient, NetdDnsStatus, NetdError, NetdRequest, NetdResponse,
+    NetdStatus, TunSetupConfig, decode_frame, encode_frame, recv_message, send_message,
 };
 pub use proxy::{LocalProxyConfig, LocalProxyServer, ProxyError};
 pub use speedometer::Speedometer;

@@ -277,7 +277,7 @@ impl Forwarder {
 }
 
 /// Ephemeral bind address on the same family as an upcoming connect.
-fn unspecified_addr(ipv6: bool) -> std::net::SocketAddr {
+pub(crate) fn unspecified_addr(ipv6: bool) -> std::net::SocketAddr {
     if ipv6 {
         std::net::SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0))
     } else {
@@ -314,7 +314,7 @@ where
     response.ok_or_else(|| upstream(target, "stream closed without a response".to_owned()))
 }
 
-fn default_tls_config() -> Arc<rustls::ClientConfig> {
+pub(crate) fn default_tls_config() -> Arc<rustls::ClientConfig> {
     static CACHE: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
     CACHE
         .get_or_init(|| Arc::new(build_default_tls_config()))

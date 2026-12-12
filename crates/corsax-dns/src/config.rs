@@ -82,6 +82,26 @@ impl DnsRoutingState {
             upstream_path,
         }
     }
+
+    /// Checks this state against the default server options.
+    ///
+    /// This is the fail-fast entry point for callers that hold a
+    /// [`DnsConfig`] before any server exists (for example a CLI
+    /// validating a `--dns-config` file before starting plugins): the
+    /// same rules [`DnsServer::bind`](crate::DnsServer::bind) and the
+    /// hot-swap handle apply, with production-default ports and
+    /// timeouts. Callers with non-default ports must validate through
+    /// a bind or handle update instead, since endpoint interpretation
+    /// depends on the configured ports.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DnsError::SystemModeUnsupported`],
+    /// [`DnsError::NoUsableServers`], [`DnsError::InvalidEndpoint`],
+    /// or [`DnsError::UnsupportedUpstreamPath`] for an unusable state.
+    pub fn validate(&self) -> Result<(), DnsError> {
+        validate_state(self, &DnsServerOptions::default())
+    }
 }
 
 impl Default for DnsRoutingState {
@@ -416,7 +436,10 @@ fn doh_endpoint(endpoint: Option<&str>) -> Result<(Option<String>, Option<u16>, 
 
 /// Splits `host`, `host:port`, `[v6]`, or `[v6]:port` (a bare IPv6 literal
 /// without brackets is accepted as a host with no port).
-fn parse_host_port(value: &str, endpoint: &str) -> Result<(String, Option<u16>), DnsError> {
+pub(crate) fn parse_host_port(
+    value: &str,
+    endpoint: &str,
+) -> Result<(String, Option<u16>), DnsError> {
     let invalid = |reason: &str| DnsError::InvalidEndpoint {
         endpoint: endpoint.to_owned(),
         reason: reason.to_owned(),

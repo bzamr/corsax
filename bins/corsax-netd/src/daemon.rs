@@ -56,10 +56,10 @@ use corsax_dns::{
 };
 use corsax_net::{
     DnsUpstreamPath as NetdDnsUpstreamPath, ERROR_CODE_ALREADY_ACTIVE, ERROR_CODE_BACKEND_ERROR,
-    ERROR_CODE_DNS_NOT_ENABLED, ERROR_CODE_INVALID_CONFIG, ERROR_CODE_INVALID_REQUEST,
-    ERROR_CODE_NOT_ACTIVE, ERROR_CODE_SHUTTING_DOWN, ERROR_CODE_UNAUTHORIZED, NetdDnsStatus,
-    NetdError, NetdRequest, NetdResponse, NetdStatus, TunSetupConfig, decode_frame, encode_frame,
-    recv_message, send_message,
+    ERROR_CODE_DNS_IN_USE, ERROR_CODE_DNS_NOT_ENABLED, ERROR_CODE_INVALID_CONFIG,
+    ERROR_CODE_INVALID_REQUEST, ERROR_CODE_NOT_ACTIVE, ERROR_CODE_SHUTTING_DOWN,
+    ERROR_CODE_UNAUTHORIZED, NetdDnsStatus, NetdError, NetdRequest, NetdResponse, NetdStatus,
+    TunSetupConfig, decode_frame, encode_frame, recv_message, send_message,
 };
 use thiserror::Error;
 use tokio::net::UnixListener;
@@ -1819,8 +1819,13 @@ fn dispatch_protect(
 /// A rejected config (the DNS server's own validation: `System`
 /// mode, no usable servers, a mode the path cannot carry) leaves
 /// the running configuration untouched and answers
-/// `invalid_config`. The applying connection is remembered while
-/// the path is `Socks5` so its disconnect can revert the path
+/// `invalid_config`. A `Socks5` path is owned by the client that
+/// applied it: until that connection's TUN closes, another client's
+/// `SetDns` is refused with `dns_in_use` — letting it through would
+/// re-point the incumbent's hosted DNS (and the newcomer's rollback
+/// would then leave the incumbent egressing directly past its
+/// still-armed fwmark bypass). The applying connection is remembered
+/// while the path is `Socks5` so its disconnect can revert the path
 /// (see [`revert_dns_to_direct`]).
 fn dispatch_set_dns(
     daemon: &NetdDaemon,
@@ -1857,6 +1862,22 @@ fn dispatch_set_dns(
             )
         };
     };
+    // Checked before `handle.update_state`, under the same state
+    // lock that records the owner, so a concurrent `SetDns` cannot
+    // interleave between the check and the assignment. Placed after
+    // the handle check so a dead DNS server reports as such rather
+    // than as contention.
+    if matches!(upstream_path, NetdDnsUpstreamPath::Socks5(_))
+        && let Some(current_owner) = state.dns_socks_owner
+        && current_owner != owner
+    {
+        return error_response(
+            ERROR_CODE_DNS_IN_USE,
+            "hosted DNS is already tunnelled by another corsax-netd client; \
+             close that TUN (and its up session) before re-pointing DNS"
+                .to_owned(),
+        );
+    }
     let new_state = DnsRoutingState::new(config.clone(), wire_path_to_backend(upstream_path));
     if let Err(error) = handle.update_state(new_state) {
         return if matches!(error, DnsError::RoutingChannelClosed) {

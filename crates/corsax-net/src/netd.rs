@@ -98,6 +98,10 @@ pub const ERROR_CODE_SHUTTING_DOWN: &str = "shutting_down";
 /// Daemon error code for `SetDns` when the daemon was not started
 /// with DNS hosting enabled (no `--dns-listen`).
 pub const ERROR_CODE_DNS_NOT_ENABLED: &str = "dns_not_enabled";
+/// Daemon error code for `SetDns` asking to tunnel the hosted server
+/// over `Socks5` while another client already owns a tunnelled path
+/// (that client's TUN is still live).
+pub const ERROR_CODE_DNS_IN_USE: &str = "dns_in_use";
 
 /// Longest tolerated interface name (Linux `IFNAMSIZ` minus the NUL).
 const MAX_INTERFACE_NAME_LEN: usize = 15;
@@ -1139,7 +1143,9 @@ impl NetdClient {
     /// started with `--dns-listen`, with code
     /// [`ERROR_CODE_INVALID_CONFIG`] when the daemon rejects the
     /// configuration (for example `System` mode, no usable
-    /// servers, or a mode the path cannot carry), and with code
+    /// servers, or a mode the path cannot carry), with code
+    /// [`ERROR_CODE_DNS_IN_USE`] when a `Socks5` path is already
+    /// owned by another live client, and with code
     /// [`ERROR_CODE_UNAUTHORIZED`] when the caller is not
     /// authorized.
     pub fn set_dns(
