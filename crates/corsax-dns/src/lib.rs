@@ -13,7 +13,9 @@
 //! Everything is unprivileged-friendly and cross-platform: there are no
 //! Linux-only syscalls in this crate. Hosts that need socket protection
 //! (Linux `SO_MARK`, Android socket protect) plug in through
-//! [`SocketHook`].
+//! [`SocketHook`]. The [`diagnostics`] module adds exit-IP and DNS-leak
+//! probes (direct or through `SOCKS5`) for verifying that DNS really
+//! takes the tunnelled path while the VPN is up.
 //!
 //! The default TLS/`QUIC` configurations use the `ring` provider, which
 //! avoids the `aws-lc-sys` C build (CMake/NDK) in constrained CI and
@@ -24,6 +26,8 @@
 
 /// Routing configuration: upstream path, server options, socket hook.
 pub mod config;
+/// Exit-IP and DNS-leak diagnostics over direct or `SOCKS5` paths.
+pub mod diagnostics;
 /// Errors returned by binding, validation, and running the server.
 pub mod error;
 /// Local UDP/TCP DNS server with hot-reloadable routing.
@@ -37,6 +41,11 @@ pub use config::{
     DEFAULT_DOH_PORT, DEFAULT_DOQ_PORT, DEFAULT_DOT_PORT, DEFAULT_PLAIN_PORT,
     DEFAULT_QUERY_TIMEOUT, DEFAULT_TCP_IDLE_TIMEOUT, DnsRoutingState, DnsServerOptions,
     DnsUpstreamPath, SocketHook,
+};
+pub use diagnostics::{
+    DEFAULT_DNS_PROBE_TIMEOUT, DEFAULT_EXIT_IP_TIMEOUT, DEFAULT_EXIT_IP_URL, DEFAULT_PROBE_DOMAIN,
+    DiagnosticsError, DnsLeakReport, DnsLeakStatus, DnsProbeOptions, DnsProbeResult, DnsRecordType,
+    ExitIpOptions, ExitIpProbe, ProbePath, check_dns_leak, probe_dns, probe_exit_ip,
 };
 pub use error::DnsError;
 pub use server::{DnsServer, DnsServerHandle};

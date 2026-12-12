@@ -29,10 +29,16 @@ use clap::{Parser, Subcommand, ValueEnum};
 use corsax_core::{
     ChainOrchestrator, CorsaxEvent, EventBus, HopCommand, TrustStore, VerifiedPlugin,
 };
-use corsax_domain::{
-    ConnectionChain, ConnectionState, HopConfig, LanShareConfig, LogEvent, TelemetrySnapshot,
-    TunnelMode,
+use corsax_dns::{
+    DiagnosticsError, DnsLeakReport, DnsLeakStatus, DnsProbeOptions, DnsProbeResult, ExitIpOptions,
+    ExitIpProbe, ProbePath, check_dns_leak, probe_dns, probe_exit_ip,
 };
+use corsax_domain::{
+    ConnectionChain, ConnectionState, DnsConfig, DnsMode, HopConfig, LanShareConfig, LogEvent,
+    TelemetrySnapshot, TunnelMode,
+};
+#[cfg(unix)]
+use corsax_net::DnsUpstreamPath as NetdDnsPath;
 #[cfg(unix)]
 use corsax_net::NetdClient;
 use corsax_net::{LocalProxyConfig, LocalProxyServer, Speedometer};
@@ -65,6 +71,14 @@ const ENTRYPOINT_MODE: u32 = 0o755;
 /// Maximum accepted hop config size, matching the 1 MiB manifest-entry
 /// limit enforced by `corsax-core`.
 const MAX_HOP_CONFIG_BYTES: usize = 1024 * 1024;
+/// Maximum accepted `--dns-config` size. A `DnsConfig` is a handful of
+/// fields; the cap only bounds a mistaken or hostile file the same way
+/// hop configs are bounded.
+const MAX_DNS_CONFIG_BYTES: usize = 64 * 1024;
+/// Default IP-echo endpoint for `diag`, from `corsax-dns`.
+const DEFAULT_EXIT_IP_URL: &str = corsax_dns::DEFAULT_EXIT_IP_URL;
+/// Default DNS probe domain for `diag`, from `corsax-dns`.
+const DEFAULT_PROBE_DOMAIN: &str = corsax_dns::DEFAULT_PROBE_DOMAIN;
 /// Interval between printed [`Speedometer`] telemetry snapshots.
 ///
 /// One second matches the sampling cadence the speedometer documents for
@@ -357,6 +371,72 @@ enum CliError {
     /// sockets from TUN routing.
     #[error("invalid --fwmark 0: fwmark must not be zero")]
     ZeroFwmark,
+    /// A `--dns-config` file does not contain valid JSON.
+    #[error("invalid JSON in DNS config {path}: {source}")]
+    InvalidDnsConfigJson {
+        /// DNS config file that failed to parse.
+        path: PathBuf,
+        /// Underlying JSON error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// A `--dns-config` file exceeds the maximum accepted size.
+    #[error(
+        "DNS config {path} is too large: at least {actual_bytes} bytes (limit {max_bytes} bytes)"
+    )]
+    DnsConfigTooLarge {
+        /// DNS config file exceeding the limit.
+        path: PathBuf,
+        /// Maximum accepted DNS config size in bytes.
+        max_bytes: usize,
+        /// Bytes read before rejecting: one past the limit, so the
+        /// file's true size is at least this many bytes.
+        actual_bytes: usize,
+    },
+    /// A `--dns-config` file parses but the daemon cannot apply it.
+    #[error("invalid DNS config {path}: {reason}")]
+    InvalidDnsConfig {
+        /// DNS config file that was rejected.
+        path: PathBuf,
+        /// Why the config was rejected.
+        reason: String,
+    },
+    /// `--dns-config` was given but `corsax-netd` was started without
+    /// DNS hosting (`--dns-listen`), so there is no hosted server to
+    /// apply it to.
+    #[cfg(unix)]
+    #[error(
+        "corsax-netd does not have DNS hosting enabled (it was started without --dns-listen), \
+         so --dns-config cannot be applied; restart corsax-netd with --dns-listen <addr> \
+         or remove --dns-config"
+    )]
+    DnsHostingDisabled,
+    /// The daemon's active DNS config cannot be tunnelled (it uses
+    /// DNS-over-QUIC, which `SOCKS5` `CONNECT` cannot carry) and no
+    /// `--dns-config` override was given.
+    #[cfg(unix)]
+    #[error(
+        "corsax-netd's active DNS config uses DNS-over-QUIC (doq), which cannot be tunnelled \
+         through SOCKS5; restart corsax-netd with a plain, doh, or dot DNS config, or pass \
+         --dns-config <PATH> to up to override it for this session"
+    )]
+    IncompatibleDaemonDnsConfig,
+    /// `up --mode tun` connected to a daemon that already owns an
+    /// active TUN (another `up` session), so the hosted-DNS switch
+    /// was not attempted.
+    #[cfg(unix)]
+    #[error(
+        "corsax-netd already has an active TUN (another `corsax-cli up --mode tun` session?); \
+         close that session before starting a new one"
+    )]
+    TunAlreadyActive,
+    /// One or more `diag` probes failed (their results were already
+    /// printed before this error was returned).
+    #[error("diagnostics failed: {summary}")]
+    DiagnosticsFailed {
+        /// Which probes failed, joined for one line.
+        summary: String,
+    },
     /// `--mode tun` was requested on a platform without Unix-socket
     /// descriptor handoff to `corsax-netd`.
     #[cfg(not(unix))]
@@ -539,6 +619,61 @@ enum Command {
         /// only), e.g. `203.0.113.0/24`. Repeatable.
         #[arg(long = "bypass-cidr", value_name = "CIDR")]
         bypass_cidr: Vec<String>,
+        /// JSON `DnsConfig` file to apply to the hosted DNS server in
+        /// `corsax-netd` (`--mode tun` only): before the TUN opens, the
+        /// CLI asks netd to resolve through this config over the exit
+        /// hop's `SOCKS5` proxy (netd itself reverts to `Direct` when
+        /// the TUN closes). Validated before any plugin starts.
+        /// Requires netd started with `--dns-listen`; without
+        /// `--dns-config` the daemon's active config is kept and only
+        /// the path switches.
+        #[arg(long = "dns-config", value_name = "PATH")]
+        dns_config: Option<PathBuf>,
+    },
+    /// Run exit-IP and DNS-leak diagnostics.
+    ///
+    /// The exit-IP probe fetches an IP-echo endpoint (default
+    /// `https://api.ipify.org`) directly, or through `--socks` when
+    /// given, and prints the public IP it observes. When
+    /// `--dns-server` is given, one `A` query for `--probe-domain` is
+    /// sent to it — over UDP directly, or length-prefixed over TCP
+    /// through `--socks` — and the resolved addresses are printed.
+    /// A lone probe reports `ok` when it merely succeeded; only with
+    /// `--baseline-server` does the DNS check become a leak verdict
+    /// (`pass` when the target's addresses equal the baseline
+    /// resolver's, queried directly). With `--json` the results are
+    /// emitted as one JSON object. Exits non-zero when any probe that
+    /// ran failed or a leak verdict did not pass.
+    Diag {
+        /// `SOCKS5` proxy to tunnel both probes through, e.g.
+        /// `127.0.0.1:1080`. Without it the probes connect directly.
+        #[arg(long = "socks", value_name = "SOCKET_ADDR")]
+        socks: Option<SocketAddr>,
+        /// IP-echo endpoint `URL` (`http` or `https`).
+        #[arg(long = "exit-ip-url", value_name = "URL", default_value = DEFAULT_EXIT_IP_URL)]
+        exit_ip_url: String,
+        /// DNS server to probe, e.g. `127.0.0.1:53`. The DNS check
+        /// runs only when this is given.
+        #[arg(long = "dns-server", value_name = "SOCKET_ADDR")]
+        dns_server: Option<SocketAddr>,
+        /// Baseline DNS server queried directly (never through
+        /// `--socks`) for the same domain, e.g. `1.1.1.1:53`. With
+        /// it, the DNS check compares the target's answers against
+        /// the baseline's and reports a leak verdict (`pass`,
+        /// `mismatch`, or `error`) instead of a bare probe result.
+        /// Requires `--dns-server`.
+        #[arg(
+            long = "baseline-server",
+            value_name = "SOCKET_ADDR",
+            requires = "dns_server"
+        )]
+        baseline_server: Option<SocketAddr>,
+        /// Domain the DNS probe asks for.
+        #[arg(long = "probe-domain", value_name = "DOMAIN", default_value = DEFAULT_PROBE_DOMAIN)]
+        probe_domain: String,
+        /// Print results as one JSON object instead of text lines.
+        #[arg(long = "json")]
+        json: bool,
     },
 }
 
@@ -570,6 +705,36 @@ struct UpRequest {
     fwmark: Option<u32>,
     /// Bypass CIDRs, in argument order.
     bypass_cidr: Vec<String>,
+    /// Explicit DNS config file (`--dns-config`), if given.
+    dns_config: Option<PathBuf>,
+}
+
+/// Arguments of the `diag` subcommand, grouped so `diag` takes one
+/// value instead of a long parameter list.
+#[derive(Debug)]
+struct DiagRequest {
+    /// `SOCKS5` proxy to tunnel the probes through, if given.
+    socks: Option<SocketAddr>,
+    /// IP-echo endpoint `URL`.
+    exit_ip_url: String,
+    /// DNS server to probe, if given.
+    dns_server: Option<SocketAddr>,
+    /// Baseline DNS server for the leak verdict, if given.
+    baseline_server: Option<SocketAddr>,
+    /// Domain the DNS probe asks for.
+    probe_domain: String,
+    /// Print results as JSON.
+    json: bool,
+}
+
+/// Outcome of the `diag` DNS check: a bare probe, or a leak verdict
+/// against a baseline.
+#[derive(Debug)]
+enum DnsDiagOutcome {
+    /// One probe against the target server.
+    Probe(Result<DnsProbeResult, DiagnosticsError>),
+    /// Target-versus-baseline leak check.
+    Leak(DnsLeakReport),
 }
 
 /// Parses arguments and runs the selected subcommand.
@@ -600,6 +765,7 @@ async fn run() -> Result<(), CliError> {
             tun_cidr,
             fwmark,
             bypass_cidr,
+            dns_config,
         } => {
             up(UpRequest {
                 plugin,
@@ -614,6 +780,25 @@ async fn run() -> Result<(), CliError> {
                 tun_cidr,
                 fwmark,
                 bypass_cidr,
+                dns_config,
+            })
+            .await
+        }
+        Command::Diag {
+            socks,
+            exit_ip_url,
+            dns_server,
+            baseline_server,
+            probe_domain,
+            json,
+        } => {
+            diag(DiagRequest {
+                socks,
+                exit_ip_url,
+                dns_server,
+                baseline_server,
+                probe_domain,
+                json,
             })
             .await
         }
@@ -792,6 +977,7 @@ async fn up(request: UpRequest) -> Result<(), CliError> {
         tun_cidr,
         fwmark,
         bypass_cidr,
+        dns_config,
     } = request;
     if plugin_paths.is_empty() {
         return Err(CliError::EmptyPluginList);
@@ -811,6 +997,7 @@ async fn up(request: UpRequest) -> Result<(), CliError> {
         tun_cidr,
         fwmark,
         bypass_cidr,
+        dns_config,
     })?;
     // Descriptor handoff from `corsax-netd` is Unix-only; every other
     // TUN validation above is portable and has already run by now.
@@ -861,12 +1048,245 @@ async fn up(request: UpRequest) -> Result<(), CliError> {
                 setup,
                 options.netd_socket,
                 lan_port,
+                options.dns_config,
             )
             .await
         }
         #[cfg(not(unix))]
         ResolvedUp::Tun { .. } => Err(CliError::UnsupportedTunPlatform),
     }
+}
+
+/// Implements `diag`: runs the exit-IP probe always and the DNS
+/// check when `--dns-server` is given, printing each result.
+///
+/// Both probes take the same path: direct, or tunnelled through
+/// `--socks` when given (the DNS query then rides `SOCKS5` TCP to the
+/// DNS server, the tunnelled shape a leak check cares about); a
+/// `--baseline-server` is always queried directly and turns the DNS
+/// check into a [`check_dns_leak`] verdict. A bare probe success is
+/// reported as `ok` — it proves reachability, not the absence of a
+/// leak; only the baseline comparison earns `pass`. Results print
+/// before the outcome is decided, so `--json` output stays
+/// machine-readable even when a probe fails; the failure itself is
+/// then reported as [`CliError::DiagnosticsFailed`] so scripts see a
+/// non-zero exit.
+///
+/// # Errors
+///
+/// Returns [`CliError::DiagnosticsFailed`] when any probe that ran
+/// failed or a leak verdict was not `pass`.
+async fn diag(request: DiagRequest) -> Result<(), CliError> {
+    let path = request.socks.map_or_default(ProbePath::Socks5);
+    let exit_result = probe_exit_ip(&request.exit_ip_url, path, &ExitIpOptions::default()).await;
+    let dns_outcome = match (request.dns_server, request.baseline_server) {
+        (Some(server), Some(baseline)) => Some(DnsDiagOutcome::Leak(
+            check_dns_leak(
+                server,
+                &request.probe_domain,
+                path,
+                Some(baseline),
+                &DnsProbeOptions::default(),
+            )
+            .await,
+        )),
+        (Some(server), None) => Some(DnsDiagOutcome::Probe(
+            probe_dns(
+                server,
+                &request.probe_domain,
+                path,
+                &DnsProbeOptions::default(),
+            )
+            .await,
+        )),
+        // Clap requires `--dns-server` for `--baseline-server`, so a
+        // baseline without a target cannot reach here.
+        (None, _) => None,
+    };
+
+    if request.json {
+        print_diag_json(&exit_result, dns_outcome.as_ref());
+    } else {
+        print_exit_ip_human(&exit_result, path);
+        match &dns_outcome {
+            Some(DnsDiagOutcome::Probe(result)) => print_dns_human(result),
+            Some(DnsDiagOutcome::Leak(report)) => print_dns_leak_human(report),
+            None => {}
+        }
+    }
+
+    let mut failures: Vec<String> = Vec::new();
+    if let Err(error) = &exit_result {
+        failures.push(format!("exit IP probe failed: {error}"));
+    }
+    match &dns_outcome {
+        Some(DnsDiagOutcome::Probe(Err(error))) => {
+            failures.push(format!("DNS probe failed: {error}"));
+        }
+        Some(DnsDiagOutcome::Leak(report)) if !report.is_pass() => {
+            failures.push(diag_leak_failure(report));
+        }
+        _ => {}
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(CliError::DiagnosticsFailed {
+            summary: failures.join("; "),
+        })
+    }
+}
+
+/// Prints one exit-IP result as a human-readable line.
+fn print_exit_ip_human(result: &Result<ExitIpProbe, DiagnosticsError>, path: ProbePath) {
+    match result {
+        Ok(probe) => {
+            println!(
+                "exit-ip: ip={} latency_ms={} path={path} status=ok",
+                probe.ip, probe.latency_ms
+            );
+        }
+        Err(error) => println!("exit-ip: status=error error={error}"),
+    }
+}
+
+/// Prints one DNS probe result as a human-readable line. A bare
+/// probe that answered is `ok`: it proves the resolver replied, not
+/// that nothing leaked (only a baseline comparison can say that).
+fn print_dns_human(result: &Result<DnsProbeResult, DiagnosticsError>) {
+    match result {
+        Ok(probe) => println!(
+            "dns: server={} domain={} type={} ips=[{}] latency_ms={} status=ok",
+            probe.server,
+            probe.domain,
+            probe.record_type,
+            format_ips(&probe.ips),
+            probe.latency_ms
+        ),
+        Err(error) => println!("dns: status=error error={error}"),
+    }
+}
+
+/// Prints one DNS leak-check verdict as a human-readable line.
+fn print_dns_leak_human(report: &DnsLeakReport) {
+    if report.status == DnsLeakStatus::Error {
+        println!(
+            "dns: server={} domain={} status=error error={}",
+            report.server,
+            report.domain,
+            report.error.as_deref().unwrap_or("DNS leak check failed")
+        );
+        return;
+    }
+    println!(
+        "dns: server={} domain={} type={} target_ips=[{}] baseline_ips=[{}] status={}",
+        report.server,
+        report.domain,
+        report.record_type,
+        format_ips(&report_ips(report.target.as_ref())),
+        format_ips(&report_ips(report.baseline.as_ref())),
+        report.status
+    );
+}
+
+/// Summarizes a non-pass leak verdict for the failure message.
+fn diag_leak_failure(report: &DnsLeakReport) -> String {
+    if report.status == DnsLeakStatus::Error {
+        format!(
+            "DNS leak check failed: {}",
+            report.error.as_deref().unwrap_or("probe failed")
+        )
+    } else {
+        format!(
+            "DNS leak check mismatch for {}: target {:?} != baseline {:?}",
+            report.domain,
+            report_ips(report.target.as_ref()),
+            report_ips(report.baseline.as_ref())
+        )
+    }
+}
+
+/// Returns the addresses of one leak-report side, empty when absent.
+fn report_ips(side: Option<&DnsProbeResult>) -> Vec<IpAddr> {
+    side.map_or_else(Vec::new, |probe| probe.ips.clone())
+}
+
+/// Formats addresses comma-separated for one-line output.
+fn format_ips(ips: &[IpAddr]) -> String {
+    ips.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Prints the diag results as one JSON object.
+///
+/// `exit_ip` is always present; `dns` is `null` when no DNS server
+/// was given. Bare probes carry `status: "ok"` on success (they
+/// proved reachability only); a baseline comparison instead carries
+/// the leak verdict (`pass`/`mismatch`/`error`) with `target` and
+/// `baseline` measurements side by side.
+fn print_diag_json(
+    exit_result: &Result<ExitIpProbe, DiagnosticsError>,
+    dns_outcome: Option<&DnsDiagOutcome>,
+) {
+    let exit_ip = match exit_result {
+        Ok(probe) => serde_json::json!({
+            "ip": probe.ip.to_string(),
+            "latency_ms": probe.latency_ms,
+            "status": "ok",
+        }),
+        Err(error) => serde_json::json!({
+            "status": "error",
+            "error": error.to_string(),
+        }),
+    };
+    let dns = match dns_outcome {
+        None => serde_json::Value::Null,
+        Some(DnsDiagOutcome::Probe(Ok(probe))) => serde_json::json!({
+            "server": probe.server.to_string(),
+            "domain": probe.domain,
+            "record_type": probe.record_type.as_str(),
+            "ips": probe.ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "latency_ms": probe.latency_ms,
+            "status": "ok",
+        }),
+        Some(DnsDiagOutcome::Probe(Err(error))) => serde_json::json!({
+            "status": "error",
+            "error": error.to_string(),
+        }),
+        Some(DnsDiagOutcome::Leak(report)) => dns_leak_json(report),
+    };
+    println!(
+        "{}",
+        serde_json::json!({
+            "exit_ip": exit_ip,
+            "dns": dns,
+        })
+    );
+}
+
+/// Renders one leak-check report as the `dns` member of the JSON
+/// output: the verdict, whichever side answered, and the error
+/// text on failure.
+fn dns_leak_json(report: &DnsLeakReport) -> serde_json::Value {
+    let side = |result: &Option<DnsProbeResult>| match result {
+        Some(probe) => serde_json::json!({
+            "server": probe.server.to_string(),
+            "ips": probe.ips.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "latency_ms": probe.latency_ms,
+        }),
+        None => serde_json::Value::Null,
+    };
+    serde_json::json!({
+        "server": report.server.to_string(),
+        "domain": report.domain,
+        "record_type": report.record_type.as_str(),
+        "status": report.status.as_str(),
+        "target": side(&report.target),
+        "baseline": side(&report.baseline),
+        "error": report.error,
+    })
 }
 
 /// Verifies every bundle, extracts its entrypoint, and builds the
@@ -1327,6 +1747,9 @@ struct TunOptions {
     fwmark: Option<u32>,
     /// Bypass CIDRs, in argument order.
     bypass_cidrs: Vec<String>,
+    /// Explicit resolver config from `--dns-config`, already loaded
+    /// and validated during resolution, when given.
+    dns_config: Option<DnsConfig>,
 }
 
 /// How `up` exposes the connected chain, after mode/listener/TUN
@@ -1342,8 +1765,9 @@ enum ResolvedUp {
     },
     /// A TUN device opened through `corsax-netd`.
     Tun {
-        /// Resolved TUN settings.
-        options: TunOptions,
+        /// Resolved TUN settings. Boxed because the settings (a full
+        /// `DnsConfig` among them) dwarf the proxy variant.
+        options: Box<TunOptions>,
         /// LAN sharing port, when `--lan-port` was explicitly given:
         /// in TUN mode that port also gets a LAN proxy listener, which
         /// is the only listener shape `corsax-net` supports alongside
@@ -1379,6 +1803,8 @@ struct ModeFlags {
     fwmark: Option<u32>,
     /// Bypass CIDRs (`--bypass-cidr`), in argument order.
     bypass_cidr: Vec<String>,
+    /// DNS config file (`--dns-config`), if given.
+    dns_config: Option<PathBuf>,
 }
 
 /// Resolves `--mode`, `--listen`/`--lan-port`, and the TUN-only flags
@@ -1415,6 +1841,7 @@ fn resolve_up_options(flags: ModeFlags) -> Result<ResolvedUp, CliError> {
         tun_cidr,
         fwmark,
         bypass_cidr: bypass_cidrs,
+        dns_config,
     } = flags;
     match mode {
         UpMode::Tun => {
@@ -1425,23 +1852,31 @@ fn resolve_up_options(flags: ModeFlags) -> Result<ResolvedUp, CliError> {
                 return Err(CliError::ZeroFwmark);
             }
             let tun_cidr = tun_cidr.as_deref().map(parse_tun_cidr).transpose()?;
+            // Fail fast: a `--dns-config` that cannot be read, parsed,
+            // or applied over the tunnelled path is rejected here,
+            // before any bundle is verified or plugin started.
+            let dns_config = dns_config.as_deref().map(load_dns_config).transpose()?;
             let options = TunOptions {
                 netd_socket: netd_socket.unwrap_or_else(default_netd_socket_path),
                 interface_name: tun_name,
                 tun_cidr,
                 fwmark,
                 bypass_cidrs,
+                dns_config,
             };
             #[cfg(unix)]
             let setup = build_tun_setup_config(&options)?;
             #[cfg(unix)]
             return Ok(ResolvedUp::Tun {
-                options,
+                options: Box::new(options),
                 lan_port,
                 setup,
             });
             #[cfg(not(unix))]
-            return Ok(ResolvedUp::Tun { options, lan_port });
+            return Ok(ResolvedUp::Tun {
+                options: Box::new(options),
+                lan_port,
+            });
         }
         UpMode::LocalProxy | UpMode::SystemProxy => {
             let misuse = |flag: &'static str| CliError::TunFlagWithNonTunMode { flag, mode };
@@ -1459,6 +1894,9 @@ fn resolve_up_options(flags: ModeFlags) -> Result<ResolvedUp, CliError> {
             }
             if !bypass_cidrs.is_empty() {
                 return Err(misuse("--bypass-cidr"));
+            }
+            if dns_config.is_some() {
+                return Err(misuse("--dns-config"));
             }
             let tunnel_mode = match mode {
                 UpMode::LocalProxy => TunnelMode::LocalProxy,
@@ -1527,6 +1965,82 @@ fn parse_fwmark(text: &str) -> Result<u32, String> {
         text.parse()
             .map_err(|_| format!("invalid fwmark {text:?} (expected e.g. 51717 or 0xCA05)"))
     }
+}
+
+/// Loads and validates one `--dns-config` file.
+///
+/// The read is bounded like the hop-config reads, the JSON must be a
+/// [`DnsConfig`], and the result must be applicable over the
+/// `SOCKS5`-tunnelled path TUN mode always selects (see
+/// [`validate_dns_config`]). All of this runs during option
+/// resolution, before any bundle is verified.
+///
+/// # Errors
+///
+/// Returns [`CliError::ReadFile`] when the file cannot be read,
+/// [`CliError::DnsConfigTooLarge`] when it exceeds
+/// [`MAX_DNS_CONFIG_BYTES`], [`CliError::InvalidDnsConfigJson`] when
+/// it is not a valid `DnsConfig`, or [`CliError::InvalidDnsConfig`]
+/// when the daemon could not apply it.
+fn load_dns_config(path: &Path) -> Result<DnsConfig, CliError> {
+    let file = File::open(path).map_err(|source| CliError::ReadFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let limit = u64::try_from(MAX_DNS_CONFIG_BYTES).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| CliError::ReadFile {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if bytes.len() > MAX_DNS_CONFIG_BYTES {
+        return Err(CliError::DnsConfigTooLarge {
+            path: path.to_path_buf(),
+            max_bytes: MAX_DNS_CONFIG_BYTES,
+            actual_bytes: bytes.len(),
+        });
+    }
+    let config: DnsConfig =
+        serde_json::from_slice(&bytes).map_err(|source| CliError::InvalidDnsConfigJson {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    validate_dns_config(path, &config)?;
+    Ok(config)
+}
+
+/// Checks one loaded DNS config against the rules the daemon applies
+/// on `SetDns`, using the same validator the DNS server binds with.
+///
+/// TUN mode always applies the config over `Socks5(exit)`, so `DoQ`
+/// is rejected up front with a TUN-specific reason (the shared
+/// validator would name only the placeholder proxy address used for
+/// the check). The remaining rules — no `System` mode, at least one
+/// usable server after IPv6 filtering, a parseable endpoint — come
+/// from [`corsax_dns::DnsRoutingState::validate`] so the CLI cannot
+/// drift from what `corsax-netd` would accept.
+///
+/// # Errors
+///
+/// Returns [`CliError::InvalidDnsConfig`] describing the rejection.
+fn validate_dns_config(path: &Path, config: &DnsConfig) -> Result<(), CliError> {
+    let invalid = |reason: String| CliError::InvalidDnsConfig {
+        path: path.to_path_buf(),
+        reason,
+    };
+    if matches!(config.mode, DnsMode::DoQ) {
+        return Err(invalid(
+            "DNS mode doq cannot be tunnelled through SOCKS5 in --mode tun; choose plain, doh, or dot"
+                .to_owned(),
+        ));
+    }
+    let state = corsax_dns::DnsRoutingState::new(
+        config.clone(),
+        corsax_dns::DnsUpstreamPath::Socks5(SocketAddr::from(([127, 0, 0, 1], 1080))),
+    );
+    state.validate().map_err(|error| invalid(error.to_string()))
 }
 
 /// Builds the `corsax-netd` setup config from the resolved TUN options
@@ -1679,6 +2193,37 @@ fn spawn_lan_proxy(
     }
 }
 
+/// Builds the TUN forwarder on `tun_fd` and binds the optional LAN
+/// listener, as one startup step.
+///
+/// A LAN bind failure drops the forwarder before returning, keeping
+/// the stop-the-data-plane-before-close ordering the caller's
+/// rollback relies on (the descriptor is released before the TUN is
+/// closed daemon-side).
+///
+/// # Errors
+///
+/// Returns the TUN construction error, or the LAN bind error.
+#[cfg(unix)]
+async fn start_tun_data_plane(
+    tun_fd: OwnedFd,
+    tun_config: corsax_net::TunConfig,
+    speedometer: &Speedometer,
+    lan_port: Option<u16>,
+    exit_addr: SocketAddr,
+) -> Result<(TunForwarder, Option<LocalProxyServer>), CliError> {
+    let forwarder =
+        TunForwarder::from_owned_fd_with_speedometer(tun_fd, tun_config, speedometer.clone())?;
+    let lan_server = match bind_tun_lan_server(lan_port, exit_addr, speedometer).await {
+        Ok(server) => server,
+        Err(error) => {
+            drop(forwarder);
+            return Err(error);
+        }
+    };
+    Ok((forwarder, lan_server))
+}
+
 /// Runs the connected chain behind a TUN device until Ctrl+C or a
 /// data-plane task failure.
 ///
@@ -1687,7 +2232,15 @@ fn spawn_lan_proxy(
 /// (the blocking client runs via `spawn_blocking`), then start the
 /// [`TunForwarder`] on the passed descriptor pointing at the exit
 /// hop. An explicit `--lan-port` additionally binds the LAN-sharing
-/// listener `corsax-net` supports in TUN mode. Any failure after the
+/// listener `corsax-net` supports in TUN mode. When `corsax-netd`
+/// hosts DNS, a `Status` query and a `SetDns` switching the hosted
+/// server to the exit hop's `SOCKS5` path (the `--dns-config` config
+/// when given, otherwise the daemon's active one) precede the TUN
+/// open — `Direct` sockets are fwmark-stamped to bypass the tunnel
+/// once it is live, so switching afterwards would leak — and the
+/// daemon reverts the path itself when the TUN closes. A
+/// `--dns-config` against a daemon without hosting fails startup
+/// cleanly before any TUN exists. Any failure after the
 /// chain connected rolls back in reverse order (close the TUN if it
 /// was opened, then disconnect the chain) via [`rollback_tun_start`].
 /// Shutdown stops the TUN forwarder first, then the LAN listener,
@@ -1732,6 +2285,7 @@ async fn run_tun_mode(
     setup: TunSetupConfig,
     netd_socket: PathBuf,
     lan_port: Option<u16>,
+    dns_config: Option<DnsConfig>,
 ) -> Result<(), CliError> {
     let Some(exit_addr) = orchestrator.exit_listen_addr() else {
         return Err(rollback_tun_start(
@@ -1746,7 +2300,13 @@ async fn run_tun_mode(
     let tun_config = setup.tun_config(exit_addr);
     let interface_line = format!("{} ({})", setup.interface_name, setup.ipv4_cidr());
 
-    let (netd_client, tun_fd) = match connect_netd_and_open_tun(&netd_socket, setup).await {
+    // The blocking task owns the client until hosted DNS is switched
+    // (when netd reports hosting) and the TUN is open; on a failure
+    // it has already rolled its own half back (explicit DNS revert
+    // when the open fails, nothing to close before the open), so
+    // `None` here is correct — there is no client left to hand to
+    // the rollback.
+    let opened = match connect_netd_and_open_tun(&netd_socket, setup, exit_addr, dns_config).await {
         Ok(opened) => opened,
         Err(error) => {
             return Err(
@@ -1754,51 +2314,90 @@ async fn run_tun_mode(
             );
         }
     };
+    let NetdTunOpened {
+        client: netd_client,
+        fd: tun_fd,
+        dns_listen,
+    } = opened;
 
     let speedometer = Speedometer::new();
-    let forwarder =
-        match TunForwarder::from_owned_fd_with_speedometer(tun_fd, tun_config, speedometer.clone())
-        {
-            Ok(forwarder) => forwarder,
+    let (forwarder, lan_server) =
+        match start_tun_data_plane(tun_fd, tun_config, &speedometer, lan_port, exit_addr).await {
+            Ok(started) => started,
             Err(error) => {
                 return Err(rollback_tun_start(
                     orchestrator,
                     printer,
                     &extract_root,
                     Some(netd_client),
-                    error.into(),
+                    error,
                 )
                 .await);
             }
         };
-
-    let lan_server = match bind_tun_lan_server(lan_port, exit_addr, &speedometer).await {
-        Ok(server) => server,
-        Err(error) => {
-            // Release the TUN descriptor before rollback closes the
-            // device daemon-side, keeping the same stop-the-data-plane
-            // -before-close ordering as normal teardown.
-            drop(forwarder);
-            return Err(rollback_tun_start(
-                orchestrator,
-                printer,
-                &extract_root,
-                Some(netd_client),
-                error,
-            )
-            .await);
-        }
-    };
     let lan_addr = lan_server.as_ref().map(LocalProxyServer::local_addr);
 
     let (tun_shutdown_tx, tun_shutdown_rx) = watch::channel(false);
     let mut tun_task = tokio::spawn(forwarder.run(tun_shutdown_rx));
     let (lan_shutdown_tx, mut lan_task) = spawn_lan_proxy(lan_server);
 
+    print_tun_banner(
+        &interface_line,
+        &netd_socket,
+        exit_addr,
+        dns_listen,
+        lan_addr,
+    );
+
+    let telemetry_task = tokio::spawn(print_speedometer(speedometer));
+    let outcome = wait_for_tun_shutdown(&mut tun_task, &mut lan_task).await;
+
+    let (signal_result, tun_result, lan_result) = shutdown_tun_tasks(
+        outcome,
+        tun_shutdown_tx,
+        tun_task,
+        lan_task,
+        lan_shutdown_tx,
+        telemetry_task,
+    )
+    .await;
+
+    close_netd_best_effort(netd_client).await;
+    let disconnect_result = orchestrator.disconnect().await;
+    printer.abort();
+    await_aborted(printer).await;
+    cleanup_dir(&extract_root);
+
+    first_teardown_error([
+        signal_result.map_err(|source| CliError::CtrlC { source }),
+        tun_result,
+        lan_result,
+        disconnect_result.map_err(CliError::from),
+    ])?;
+    println!("disconnected");
+    Ok(())
+}
+
+/// Prints the TUN-mode startup banner: the forwarding line, the
+/// hosted-DNS line when netd switched DNS, the socket-protection
+/// warning, and the LAN listener line when one was bound.
+#[cfg(unix)]
+fn print_tun_banner(
+    interface_line: &str,
+    netd_socket: &Path,
+    exit_addr: SocketAddr,
+    dns_listen: Option<SocketAddr>,
+    lan_addr: Option<SocketAddr>,
+) {
     println!(
         "TUN forwarding on {interface_line} via netd {} to exit hop {exit_addr}",
         netd_socket.display()
     );
+    if let Some(listen_addr) = dns_listen {
+        println!(
+            "hosted DNS on {listen_addr} via corsax-netd tunnelled through SOCKS5 {exit_addr}"
+        );
+    }
     println!(
         "warning: plugin socket protection is not wired yet; if the exit plugin \
          reaches its server over a non-loopback address, bypass it with \
@@ -1810,15 +2409,29 @@ async fn run_tun_mode(
              (LAN sharing enabled: any LAN host can use this proxy without authentication)"
         );
     }
+}
 
-    let telemetry_task = tokio::spawn(print_speedometer(speedometer));
-    let outcome = wait_for_tun_shutdown(&mut tun_task, &mut lan_task).await;
-
-    // Stop the TUN forwarder and await it before closing the device
-    // or tearing the chain down: no packets may be read from a device
-    // that is being destroyed, and plugins must not stop under live
-    // traffic. A data plane that already ended on its own contributes
-    // its stored outcome instead.
+/// Stops the TUN-mode data-plane tasks and reports their outcomes.
+///
+/// The TUN forwarder stops (and is awaited) before the caller closes
+/// the device or tears the chain down: no packets may be read from a
+/// device that is being destroyed, and plugins must not stop under
+/// live traffic. A data plane that already ended on its own
+/// contributes its stored outcome instead of a fresh shutdown. The
+/// telemetry printer is aborted last, once traffic has stopped.
+///
+/// Returns the Ctrl+C result plus the TUN and LAN outcomes, in the
+/// order `first_teardown_error` should consider them.
+#[cfg(unix)]
+async fn shutdown_tun_tasks(
+    outcome: TunWaitOutcome,
+    tun_shutdown_tx: watch::Sender<bool>,
+    tun_task: tokio::task::JoinHandle<Result<(), corsax_net::TunError>>,
+    lan_task: Option<tokio::task::JoinHandle<Result<(), corsax_net::ProxyError>>>,
+    lan_shutdown_tx: Option<watch::Sender<bool>>,
+    telemetry_task: tokio::task::JoinHandle<()>,
+) -> (io::Result<()>, Result<(), CliError>, Result<(), CliError>) {
+    let signal = outcome.signal;
     let tun_result = match outcome.tun {
         Some(result) => result,
         None => shutdown_tun(tun_shutdown_tx, tun_task).await,
@@ -1829,66 +2442,228 @@ async fn run_tun_mode(
             (Some(task), Some(shutdown_tx)) => shutdown_proxy(shutdown_tx, task).await,
             // No LAN listener was bound, so there is nothing to stop.
             // (A task without its sender cannot occur: they are built
-            // together above.)
+            // together in `spawn_lan_proxy`.)
             _ => Ok(()),
         },
     };
     telemetry_task.abort();
     await_aborted(telemetry_task).await;
-
-    close_netd_best_effort(netd_client).await;
-    let disconnect_result = orchestrator.disconnect().await;
-    printer.abort();
-    await_aborted(printer).await;
-    cleanup_dir(&extract_root);
-
-    first_teardown_error([
-        outcome.signal.map_err(|source| CliError::CtrlC { source }),
-        tun_result,
-        lan_result,
-        disconnect_result.map_err(CliError::from),
-    ])?;
-    println!("disconnected");
-    Ok(())
+    (signal, tun_result, lan_result)
 }
 
-/// Connects to `corsax-netd` and opens the TUN, returning the client
-/// (kept for the later `close_tun`) and the TUN descriptor.
+/// Hosted-DNS switch applied before `open_tun`, kept inside the
+/// startup task so a failed open can put the daemon back exactly as
+/// it was found (`SetDns` always carries a full config and path, so
+/// the revert needs the snapshot taken before the switch). After a
+/// successful open the daemon owns the lifecycle: it reverts the
+/// path itself when the TUN is torn down.
+#[cfg(unix)]
+#[derive(Debug)]
+struct NetdDnsApplied {
+    /// Address the hosted DNS server listens on, from `Status`.
+    listen_addr: SocketAddr,
+    /// Hosted-DNS state from before the switch, restored verbatim
+    /// when the TUN open fails.
+    snapshot: corsax_net::NetdDnsStatus,
+}
+
+/// Everything TUN startup needs from `corsax-netd`, returned together
+/// so the forwarder, rollback, and teardown paths cannot disagree
+/// about which client owns the TUN.
+#[cfg(unix)]
+#[derive(Debug)]
+struct NetdTunOpened {
+    /// Client kept for the later `close_tun`.
+    client: NetdClient,
+    /// TUN descriptor handed over by `open_tun`.
+    fd: OwnedFd,
+    /// Hosted-DNS listen address, when the daemon reported hosting
+    /// (for the startup banner; the daemon reverts the path itself
+    /// on `close_tun`).
+    dns_listen: Option<SocketAddr>,
+}
+
+/// Why the blocking netd startup task failed.
 ///
-/// `NetdClient` is synchronous, so connect plus `open_tun` run as one
-/// blocking task instead of stalling an async worker while the daemon
-/// answers.
+/// Kept separate from [`CliError`] so the task's return type stays
+/// small; the async wrapper maps it onto the user-facing errors.
+#[cfg(unix)]
+#[derive(Debug)]
+enum NetdOpenError {
+    /// The daemon answered (or refused) with a netd error.
+    Netd(corsax_net::NetdError),
+    /// `--dns-config` was given but the daemon has no hosted DNS.
+    DnsHostingDisabled,
+    /// The daemon's active config cannot be tunnelled and no
+    /// `--dns-config` override was given.
+    IncompatibleDaemonDnsConfig,
+    /// The daemon already owns an active TUN (another `up` session),
+    /// so no hosted-DNS switch may be attempted.
+    TunAlreadyActive,
+}
+
+#[cfg(unix)]
+impl From<corsax_net::NetdError> for NetdOpenError {
+    fn from(error: corsax_net::NetdError) -> Self {
+        Self::Netd(error)
+    }
+}
+
+/// Connects to `corsax-netd`, switches hosted DNS to the tunnelled
+/// path (when the daemon reports hosting), and only then opens the
+/// TUN.
+///
+/// The ordering is load-bearing and fail-closed at both ends.
+/// `open_tun` publishes the TUN and arms the daemon's fwmark hook in
+/// the same step; from that moment `Direct` DNS sockets are stamped
+/// to bypass the tunnel, so switching to `Socks5` *after* the open
+/// would leave a window where hosted queries egress directly past
+/// the exit hop. Switching first is safe because the chain (and its
+/// exit proxy) is already connected. Symmetrically, teardown does
+/// *not* revert explicitly before `close_tun` — that would reopen
+/// the same window while routes are still live; the daemon reverts
+/// to `Direct` inside its close dispatch, after teardown, with the
+/// mark already cleared. A failed `open_tun` after a successful
+/// switch is the one case needing an explicit revert, done
+/// best-effort in the task before returning: it restores the exact
+/// pre-switch snapshot (`config` and upstream path), because the
+/// switch is global and may have replaced state another component
+/// set.
+///
+/// `NetdClient` is synchronous, so connect, `status`, `set_dns`,
+/// and `open_tun` run as one blocking task instead of stalling an
+/// async worker while the daemon answers.
 ///
 /// # Errors
 ///
-/// Returns [`CliError::Netd`] for connect/open/validation failures or
-/// [`CliError::NetdTask`] when the blocking task itself fails to join.
+/// Returns [`CliError::Netd`] for connect/status/`set_dns`/open
+/// failures, [`CliError::DnsHostingDisabled`] when `--dns-config`
+/// was given but the daemon hosts no DNS,
+/// [`CliError::IncompatibleDaemonDnsConfig`] when the daemon's own
+/// active config cannot be tunnelled and no override was given,
+/// [`CliError::TunAlreadyActive`] when another session already owns
+/// the daemon's TUN, or [`CliError::NetdTask`] when the blocking
+/// task itself fails to join.
 #[cfg(unix)]
 async fn connect_netd_and_open_tun(
     socket_path: &Path,
     setup: TunSetupConfig,
-) -> Result<(NetdClient, OwnedFd), CliError> {
+    exit_addr: SocketAddr,
+    dns_config: Option<DnsConfig>,
+) -> Result<NetdTunOpened, CliError> {
     let socket_path = socket_path.to_path_buf();
     let joined = tokio::task::spawn_blocking(move || {
         let mut client = NetdClient::connect(&socket_path)?;
-        let fd = client.open_tun(&setup)?;
-        Ok::<(NetdClient, OwnedFd), corsax_net::NetdError>((client, fd))
+        let dns_applied = wire_hosted_dns(&mut client, exit_addr, dns_config.as_ref())?;
+        let fd = match client.open_tun(&setup) {
+            Ok(fd) => fd,
+            Err(error) => {
+                if let Some(applied) = &dns_applied
+                    && let Err(revert_error) = client.set_dns(
+                        &applied.snapshot.config,
+                        applied.snapshot.upstream_path,
+                    )
+                {
+                    eprintln!(
+                        "warning: failed to restore the pre-switch hosted DNS config after failed open_tun: {revert_error}"
+                    );
+                }
+                return Err(NetdOpenError::Netd(error));
+            }
+        };
+        Ok::<NetdTunOpened, NetdOpenError>(NetdTunOpened {
+            client,
+            fd,
+            dns_listen: dns_applied.map(|applied| applied.listen_addr),
+        })
     })
     .await;
     match joined {
         Ok(Ok(opened)) => Ok(opened),
-        Ok(Err(error)) => Err(error.into()),
+        Ok(Err(NetdOpenError::DnsHostingDisabled)) => Err(CliError::DnsHostingDisabled),
+        Ok(Err(NetdOpenError::IncompatibleDaemonDnsConfig)) => {
+            Err(CliError::IncompatibleDaemonDnsConfig)
+        }
+        Ok(Err(NetdOpenError::TunAlreadyActive)) => Err(CliError::TunAlreadyActive),
+        Ok(Err(NetdOpenError::Netd(error))) => Err(error.into()),
         Err(source) => Err(CliError::NetdTask { source }),
     }
+}
+
+/// Switches the hosted DNS server to `Socks5(exit_addr)`, when the
+/// daemon reports hosting in `Status`.
+///
+/// `NetdClient::set_dns` always carries a full config, so the applied
+/// config is the caller's `--dns-config` when given and otherwise
+/// the daemon's active config from the same `Status` snapshot — the
+/// switch then changes only the path, exactly like the daemon's own
+/// revert keeps the applied config. Without hosting, a given
+/// `user_config` is an error ([`NetdOpenError::DnsHostingDisabled`])
+/// and no config is a plain `None`. A daemon config that cannot be
+/// tunnelled (only `DoQ` qualifies: it was valid over `Direct` at
+/// daemon startup) is rejected explicitly rather than failing
+/// opaquely inside `set_dns`; a `--dns-config` override makes the
+/// daemon's mode irrelevant because the user's config is validated
+/// at load time. A daemon that already reports an active TUN is
+/// refused before any `set_dns`: the switch is global, and moving it
+/// under a live session would leak that session's DNS.
+///
+/// # Errors
+///
+/// Returns [`NetdOpenError`] for a failed status/`set_dns` exchange,
+/// for `--dns-config` against a daemon without hosting, for an
+/// untunnelable daemon config without an override, or for an
+/// already-active TUN.
+#[cfg(unix)]
+fn wire_hosted_dns(
+    client: &mut NetdClient,
+    exit_addr: SocketAddr,
+    user_config: Option<&DnsConfig>,
+) -> Result<Option<NetdDnsApplied>, NetdOpenError> {
+    let status = client.status()?;
+    let Some(dns_status) = status.dns else {
+        return if user_config.is_some() {
+            Err(NetdOpenError::DnsHostingDisabled)
+        } else {
+            Ok(None)
+        };
+    };
+    // A hosted-DNS switch is global (all clients share one server),
+    // so it is only safe to move it while no other session owns a
+    // TUN: `open_tun` would be refused right after, and the
+    // incumbent's queries would then egress past its still-armed
+    // fwmark bypass. The daemon additionally refuses a cross-client
+    // switch atomically (`dns_in_use`), covering the race where a
+    // TUN becomes active between this `Status` and the `SetDns`.
+    if status.active {
+        return Err(NetdOpenError::TunAlreadyActive);
+    }
+    if user_config.is_none() && matches!(dns_status.config.mode, DnsMode::DoQ) {
+        return Err(NetdOpenError::IncompatibleDaemonDnsConfig);
+    }
+    let config = user_config
+        .cloned()
+        .unwrap_or_else(|| dns_status.config.clone());
+    client.set_dns(&config, NetdDnsPath::Socks5(exit_addr))?;
+    Ok(Some(NetdDnsApplied {
+        listen_addr: dns_status.listen_addr,
+        snapshot: dns_status,
+    }))
 }
 
 /// Closes the TUN through `corsax-netd`, logging any failure instead
 /// of returning it.
 ///
-/// Teardown is best-effort here: the chain disconnect that follows
-/// (and the daemon's own rollback when this connection drops) still
-/// applies, and a close failure must not mask the result the caller
-/// is already tearing down for.
+/// Deliberately *no* explicit hosted-DNS revert before the close:
+/// while the TUN is still live, `Direct` DNS sockets are
+/// fwmark-stamped to bypass it, so reverting first would reopen a
+/// direct-egress window. The daemon reverts to `Direct` itself
+/// inside its close dispatch — after TUN teardown, with the mark
+/// cleared, still in the `Closing` state — which is the
+/// fail-closed ordering. Teardown stays best-effort: the chain
+/// disconnect that follows (and the daemon's own rollback when this
+/// connection drops) still applies, and a close failure must not
+/// mask the result the caller is already tearing down for.
 #[cfg(unix)]
 async fn close_netd_best_effort(mut client: NetdClient) {
     let joined = tokio::task::spawn_blocking(move || client.close_tun()).await;
@@ -1900,8 +2675,9 @@ async fn close_netd_best_effort(mut client: NetdClient) {
 }
 
 /// Rolls a failed TUN startup back and returns the original error:
-/// closes the TUN when one was opened, then disconnects the chain
-/// and cleans up the event printer and extraction directory.
+/// closes the TUN when one was opened (the daemon reverts hosted
+/// DNS as part of that close), then disconnects the chain and
+/// cleans up the event printer and extraction directory.
 #[cfg(unix)]
 async fn rollback_tun_start(
     orchestrator: ChainOrchestrator,
@@ -2662,6 +3438,10 @@ mod tests {
                     "no --bypass-cidr means no bypass routes"
                 );
                 assert_eq!(lan_port, None, "no --lan-port means no LAN listener");
+                assert_eq!(
+                    options.dns_config, None,
+                    "no --dns-config means the daemon's active config is kept"
+                );
             }
             other @ ResolvedUp::Proxy { .. } => {
                 panic!("expected a resolved TUN configuration, got {other:?}")
@@ -2770,6 +3550,14 @@ mod tests {
                     ..ModeFlags::default()
                 }),
             ),
+            (
+                "--dns-config",
+                resolve_up_options(ModeFlags {
+                    mode: UpMode::SystemProxy,
+                    dns_config: Some(PathBuf::from("/tmp/dns.json")),
+                    ..ModeFlags::default()
+                }),
+            ),
         ];
         for (flag, result) in cases {
             let error = result.expect_err("a TUN-only flag outside tun mode should be rejected");
@@ -2868,6 +3656,7 @@ mod tests {
             tun_cidr: None,
             fwmark: None,
             bypass_cidrs: Vec::new(),
+            dns_config: None,
         }
     }
 
@@ -2939,5 +3728,183 @@ mod tests {
                 "{context} should give a netd validation error, got {error:?}"
             );
         }
+    }
+
+    /// A valid plain-DNS `--dns-config` document for the tests below.
+    const VALID_DNS_CONFIG_JSON: &str =
+        r#"{"mode":"plain","servers":["192.0.2.53"],"endpoint":null,"enable_ipv6":false}"#;
+
+    #[test]
+    fn load_dns_config_accepts_valid_and_rejects_invalid_files() {
+        let temp = TempDir::new("dns-config-load");
+        let valid = temp.write("dns.json", VALID_DNS_CONFIG_JSON);
+        let config = load_dns_config(&valid).expect("valid DNS config should load");
+        assert_eq!(config.mode, DnsMode::Plain);
+        assert_eq!(
+            config.servers,
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))]
+        );
+        assert!(!config.enable_ipv6);
+
+        let invalid_json = temp.write("bad.json", "{ not json");
+        let error = load_dns_config(&invalid_json).expect_err("invalid JSON should be rejected");
+        assert!(
+            matches!(error, CliError::InvalidDnsConfigJson { .. }),
+            "expected InvalidDnsConfigJson, got {error:?}"
+        );
+
+        for (name, contents) in [
+            (
+                "system.json",
+                r#"{"mode":"system","servers":["192.0.2.53"],"endpoint":null,"enable_ipv6":true}"#,
+            ),
+            (
+                "empty.json",
+                r#"{"mode":"plain","servers":[],"endpoint":null,"enable_ipv6":true}"#,
+            ),
+            (
+                "doq.json",
+                r#"{"mode":"doq","servers":["192.0.2.53"],"endpoint":null,"enable_ipv6":true}"#,
+            ),
+        ] {
+            let path = temp.write(name, contents);
+            let error = load_dns_config(&path)
+                .expect_err("a config the daemon cannot apply should be rejected");
+            assert!(
+                matches!(error, CliError::InvalidDnsConfig { .. }),
+                "config {name} should give InvalidDnsConfig, got {error:?}"
+            );
+        }
+
+        let missing = temp.path.join("missing.json");
+        let error = load_dns_config(&missing).expect_err("a missing file should be rejected");
+        assert!(
+            matches!(error, CliError::ReadFile { .. }),
+            "expected ReadFile, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_up_options_loads_dns_config_only_in_tun_mode() {
+        let temp = TempDir::new("dns-config-resolve");
+        let dns_path = temp.write("dns.json", VALID_DNS_CONFIG_JSON);
+
+        // The clap wiring carries the path into the up command.
+        match parse_up(&["--mode", "tun", "--dns-config", "dns.json"]) {
+            Command::Up { dns_config, .. } => {
+                assert_eq!(dns_config, Some(PathBuf::from("dns.json")));
+            }
+            other => panic!("expected the up subcommand, got {other:?}"),
+        }
+
+        let resolved = resolve_up_options(ModeFlags {
+            mode: UpMode::Tun,
+            dns_config: Some(dns_path.clone()),
+            ..ModeFlags::default()
+        })
+        .expect("tun mode with a valid --dns-config should resolve");
+        match resolved {
+            ResolvedUp::Tun { options, .. } => {
+                let config = options
+                    .dns_config
+                    .expect("the loaded DNS config should be carried");
+                assert_eq!(config.mode, DnsMode::Plain);
+                assert_eq!(
+                    config.servers,
+                    vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))]
+                );
+            }
+            other @ ResolvedUp::Proxy { .. } => {
+                panic!("expected a resolved TUN configuration, got {other:?}")
+            }
+        }
+
+        // An inapplicable config fails resolution itself, i.e. before
+        // verification would ever run.
+        let system_path = temp.write(
+            "system.json",
+            r#"{"mode":"system","servers":[],"endpoint":null,"enable_ipv6":true}"#,
+        );
+        let error = resolve_up_options(ModeFlags {
+            mode: UpMode::Tun,
+            dns_config: Some(system_path),
+            ..ModeFlags::default()
+        })
+        .expect_err("tun mode with a System --dns-config should be rejected");
+        assert!(
+            matches!(error, CliError::InvalidDnsConfig { .. }),
+            "expected InvalidDnsConfig, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn diag_flags_default_to_safe_endpoints_and_parse_overrides() {
+        let parsed = Cli::try_parse_from(["corsax", "diag"])
+            .expect("bare diag invocation should parse")
+            .command;
+        match parsed {
+            Command::Diag {
+                socks,
+                exit_ip_url,
+                dns_server,
+                baseline_server,
+                probe_domain,
+                json,
+            } => {
+                assert_eq!(socks, None);
+                assert_eq!(exit_ip_url, DEFAULT_EXIT_IP_URL);
+                assert_eq!(probe_domain, DEFAULT_PROBE_DOMAIN);
+                assert_eq!(dns_server, None);
+                assert_eq!(baseline_server, None);
+                assert!(!json);
+            }
+            other => panic!("expected the diag subcommand, got {other:?}"),
+        }
+
+        let parsed = Cli::try_parse_from([
+            "corsax",
+            "diag",
+            "--socks",
+            "127.0.0.1:1080",
+            "--exit-ip-url",
+            "http://127.0.0.1:9000/ip",
+            "--dns-server",
+            "127.0.0.1:5353",
+            "--probe-domain",
+            "probe.example.test",
+            "--json",
+        ])
+        .expect("fully specified diag invocation should parse")
+        .command;
+        match parsed {
+            Command::Diag {
+                socks,
+                exit_ip_url,
+                dns_server,
+                baseline_server,
+                probe_domain,
+                json,
+            } => {
+                assert_eq!(
+                    socks,
+                    Some("127.0.0.1:1080".parse().expect("socks fixture parses"))
+                );
+                assert_eq!(exit_ip_url, "http://127.0.0.1:9000/ip");
+                assert_eq!(
+                    dns_server,
+                    Some("127.0.0.1:5353".parse().expect("dns fixture parses"))
+                );
+                assert_eq!(baseline_server, None);
+                assert_eq!(probe_domain, "probe.example.test");
+                assert!(json);
+            }
+            other => panic!("expected the diag subcommand, got {other:?}"),
+        }
+
+        let rejected = Cli::try_parse_from(["corsax", "diag", "--baseline-server", "1.1.1.1:53"]);
+        assert!(
+            rejected.is_err(),
+            "--baseline-server without --dns-server should be rejected"
+        );
     }
 }

@@ -15,9 +15,11 @@
 use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 #[cfg(unix)]
 use std::os::fd::AsFd as _;
+#[cfg(unix)]
+use std::os::fd::BorrowedFd;
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -665,6 +667,21 @@ fn parse_listening_addr(line: &str) -> SocketAddr {
         .unwrap_or_else(|| panic!("listening line should carry a socket address: {line}"))
 }
 
+/// Extracts the exit-hop address from the collected TUN banner.
+#[cfg(unix)]
+fn exit_addr_from_banner(collected: &[String]) -> SocketAddr {
+    let tun_line = collected
+        .iter()
+        .find(|line| line.contains("TUN forwarding on"))
+        .unwrap_or_else(|| panic!("TUN forwarding line should have been collected: {collected:?}"));
+    tun_line
+        .split("to exit hop ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|text| text.parse().ok())
+        .unwrap_or_else(|| panic!("TUN line should carry the exit hop: {tun_line}"))
+}
+
 /// Sends `payload` to the echo server at `addr` and asserts it returns intact.
 fn assert_echo_round_trip(addr: SocketAddr, payload: &[u8]) {
     let mut stream = TcpStream::connect(addr).expect("client should connect to the echo server");
@@ -770,6 +787,30 @@ fn wait_for_up_exit(child: &mut ManagedChild, collected: &[String]) -> ExitStatu
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Sends SIGINT to a running `up`, asserts it exits successfully, and
+/// collects the disconnect banner.
+#[cfg(unix)]
+fn interrupt_up_and_expect_success(
+    child: &mut ManagedChild,
+    lines: &mpsc::Receiver<String>,
+    collected: &mut Vec<String>,
+) {
+    let pid = child.0.id();
+    let kill = Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .expect("kill command should run");
+    assert!(kill.success(), "kill -INT should be delivered to up");
+
+    let status = wait_for_up_exit(child, collected);
+    assert!(
+        status.success(),
+        "up --mode tun should exit successfully after SIGINT, got {status}; collected:\n{}",
+        collected.join("\n")
+    );
+    up_collect_until(lines, collected, &["disconnected"]);
 }
 
 #[test]
@@ -912,32 +953,249 @@ fn up_tun_rejects_invalid_bypass_cidr_before_verification() {
     );
 }
 
+/// One lifecycle event the mock `corsax-netd` served, in arrival
+/// order. `DnsRevertToDirect` is recorded by the mock itself when it
+/// handles `CloseTun`, mirroring the real daemon's revert inside its
+/// close dispatch.
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MockNetdEvent {
+    /// An `open_tun` request was served.
+    OpenTun,
+    /// An `open_tun` request was refused with a backend error.
+    OpenTunFailed,
+    /// A `set_dns` request was accepted with this config and path.
+    SetDns {
+        /// Config the daemon now reports as active.
+        config: corsax_domain::DnsConfig,
+        /// Upstream path the request asked for.
+        upstream_path: corsax_net::DnsUpstreamPath,
+    },
+    /// A `close_tun` request was served.
+    CloseTun,
+    /// The mock reverted the hosted path to `Direct` while handling
+    /// `close_tun` (the real daemon's fail-closed teardown order).
+    DnsRevertToDirect,
+}
+
 /// Events recorded by the mock `corsax-netd` server in TUN tests.
 #[cfg(unix)]
 #[derive(Debug, Default)]
 struct MockNetdState {
-    /// How many `open_tun` requests were served.
-    open_count: usize,
-    /// How many `close_tun` requests were served.
-    close_count: usize,
+    /// Lifecycle events in arrival order, so tests can assert exact
+    /// request ordering instead of only counts.
+    events: Vec<MockNetdEvent>,
     /// Setup config of the most recent `open_tun`.
     last_config: Option<corsax_net::TunSetupConfig>,
     /// Marks handed to `protect_socket` requests, in order.
     protected_marks: Vec<u32>,
+    /// Address the mock reports as its hosted DNS listen address.
+    dns_listen_addr: Option<SocketAddr>,
+    /// Config the mock reports as its initial hosted DNS config.
+    initial_dns_config: Option<corsax_domain::DnsConfig>,
+    /// Whether `open_tun` answers a backend error instead of
+    /// creating a session (models a daemon whose backend failed).
+    fail_open: bool,
+    /// Whether the mock starts with a TUN already active (another
+    /// `up` session owns it), so `Status` reports `active: true`.
+    initially_active: bool,
+}
+
+#[cfg(unix)]
+impl MockNetdState {
+    /// How many `open_tun` requests were served.
+    fn open_count(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|event| matches!(event, MockNetdEvent::OpenTun))
+            .count()
+    }
+
+    /// How many `close_tun` requests were served.
+    fn close_count(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|event| matches!(event, MockNetdEvent::CloseTun))
+            .count()
+    }
+
+    /// `(config, upstream path)` pairs from accepted `set_dns`
+    /// requests, in order.
+    fn dns_updates(&self) -> Vec<(corsax_domain::DnsConfig, corsax_net::DnsUpstreamPath)> {
+        self.events
+            .iter()
+            .filter_map(|event| match event {
+                MockNetdEvent::SetDns {
+                    config,
+                    upstream_path,
+                } => Some((config.clone(), *upstream_path)),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 /// Spawns the mock netd server thread on `socket_path` and returns its
 /// recording state.
 #[cfg(unix)]
 fn spawn_mock_netd(socket_path: &Path) -> Arc<Mutex<MockNetdState>> {
+    spawn_mock_netd_inner(socket_path, None, None)
+}
+
+/// Spawns the mock netd with DNS hosting enabled at `dns_listen` over
+/// `initial_config`, mirroring a daemon started with `--dns-listen`.
+#[cfg(unix)]
+fn spawn_mock_netd_with_dns(
+    socket_path: &Path,
+    dns_listen: SocketAddr,
+    initial_config: corsax_domain::DnsConfig,
+) -> Arc<Mutex<MockNetdState>> {
+    spawn_mock_netd_inner(socket_path, Some(dns_listen), Some(initial_config))
+}
+
+/// Spawns the DNS-hosting mock with `open_tun` refusing every request
+/// like a daemon backend failure.
+///
+/// The flag is set before the client can connect (the child process
+/// starts after this returns), so no request observes it mid-flight.
+#[cfg(unix)]
+fn spawn_mock_netd_failing_open(
+    socket_path: &Path,
+    dns_listen: SocketAddr,
+    initial_config: corsax_domain::DnsConfig,
+) -> Arc<Mutex<MockNetdState>> {
+    let state = spawn_mock_netd_inner(socket_path, Some(dns_listen), Some(initial_config));
+    state
+        .lock()
+        .expect("mock netd state lock poisoned")
+        .fail_open = true;
+    state
+}
+
+/// Spawns the DNS-hosting mock with a TUN already active, as if
+/// another `up` session owned the daemon (models a concurrent run).
+#[cfg(unix)]
+fn spawn_mock_netd_with_active_tun(
+    socket_path: &Path,
+    dns_listen: SocketAddr,
+    initial_config: corsax_domain::DnsConfig,
+) -> Arc<Mutex<MockNetdState>> {
+    let state = spawn_mock_netd_inner(socket_path, Some(dns_listen), Some(initial_config));
+    state
+        .lock()
+        .expect("mock netd state lock poisoned")
+        .initially_active = true;
+    state
+}
+
+/// Shared mock-netd spawn behind both hosting modes.
+#[cfg(unix)]
+fn spawn_mock_netd_inner(
+    socket_path: &Path,
+    dns_listen: Option<SocketAddr>,
+    initial_config: Option<corsax_domain::DnsConfig>,
+) -> Arc<Mutex<MockNetdState>> {
     if socket_path.exists() {
         fs::remove_file(socket_path).expect("stale mock netd socket should be removable");
     }
     let listener = UnixListener::bind(socket_path).expect("mock netd listener should bind");
-    let state = Arc::new(Mutex::new(MockNetdState::default()));
+    let state = Arc::new(Mutex::new(MockNetdState {
+        dns_listen_addr: dns_listen,
+        initial_dns_config: initial_config,
+        ..MockNetdState::default()
+    }));
     let thread_state = Arc::clone(&state);
     std::thread::spawn(move || serve_mock_netd(&listener, &thread_state));
     state
+}
+
+/// Builds a plain-DNS config pointing at `server` for the DNS tests.
+#[cfg(unix)]
+fn plain_dns_config(server: Ipv4Addr) -> corsax_domain::DnsConfig {
+    let mut config = corsax_domain::DnsConfig::default();
+    config.mode = corsax_domain::DnsMode::Plain;
+    config.servers = vec![std::net::IpAddr::V4(server)];
+    config.enable_ipv6 = false;
+    config
+}
+
+/// Applies one mock `SetDns` request to the session snapshot,
+/// recording it, or refuses it when hosting is disabled.
+#[cfg(unix)]
+fn mock_set_dns(
+    state: &Arc<Mutex<MockNetdState>>,
+    session_dns: &mut Option<corsax_net::NetdDnsStatus>,
+    config: &corsax_domain::DnsConfig,
+    upstream_path: corsax_net::DnsUpstreamPath,
+) -> corsax_net::NetdResponse {
+    if let Some(dns) = session_dns {
+        dns.config.clone_from(config);
+        dns.upstream_path = upstream_path;
+        state
+            .lock()
+            .expect("mock netd state lock poisoned")
+            .events
+            .push(MockNetdEvent::SetDns {
+                config: config.clone(),
+                upstream_path,
+            });
+        corsax_net::NetdResponse::DnsUpdated {
+            config: config.clone(),
+            upstream_path,
+        }
+    } else {
+        corsax_net::NetdResponse::Error {
+            code: corsax_net::ERROR_CODE_DNS_NOT_ENABLED.to_owned(),
+            message: "mock netd was started without DNS hosting".to_owned(),
+        }
+    }
+}
+
+/// Serves one mock `open_tun`: a configured failure answers a backend
+/// error (recorded, so tests can prove it happened after the DNS
+/// switch), otherwise a socketpair stands in for the TUN descriptor
+/// and the handed-out end is returned for descriptor passing.
+#[cfg(unix)]
+fn mock_open_tun<'a>(
+    state: &Arc<Mutex<MockNetdState>>,
+    config: &corsax_net::TunSetupConfig,
+    session: &'a mut Option<(UnixStream, UnixStream)>,
+    session_config: &mut Option<corsax_net::TunSetupConfig>,
+) -> (corsax_net::NetdResponse, Option<BorrowedFd<'a>>) {
+    let mut recorded = state.lock().expect("mock netd state lock poisoned");
+    if recorded.fail_open {
+        recorded.events.push(MockNetdEvent::OpenTunFailed);
+        return (
+            corsax_net::NetdResponse::Error {
+                code: corsax_net::ERROR_CODE_BACKEND_ERROR.to_owned(),
+                message: "mock open_tun backend failure".to_owned(),
+            },
+            None,
+        );
+    }
+    let Ok((handed, held)) = UnixStream::pair() else {
+        return (
+            corsax_net::NetdResponse::Error {
+                code: corsax_net::ERROR_CODE_BACKEND_ERROR.to_owned(),
+                message: "mock socketpair failed".to_owned(),
+            },
+            None,
+        );
+    };
+    // Replace any previous session ends, dropping the superseded
+    // pair (a second open never happens in these tests, but keep it
+    // sound).
+    drop(session.replace((handed, held)));
+    session_config.replace(config.clone());
+    recorded.events.push(MockNetdEvent::OpenTun);
+    recorded.last_config = Some(config.clone());
+    drop(recorded);
+    (
+        corsax_net::NetdResponse::TunOpened {
+            interface_name: config.interface_name.clone(),
+        },
+        session.as_ref().map(|(handed, _held)| handed.as_fd()),
+    )
 }
 
 /// Serves one mock netd connection on a thread.
@@ -954,7 +1212,26 @@ fn serve_mock_netd(listener: &UnixListener, state: &Arc<Mutex<MockNetdState>>) {
     };
     // (handed-out end, held peer end) plus the active setup config.
     let mut session: Option<(UnixStream, UnixStream)> = None;
-    let mut session_config: Option<corsax_net::TunSetupConfig> = None;
+    let mut session_config: Option<corsax_net::TunSetupConfig> = {
+        let recorded = state.lock().expect("mock netd state lock poisoned");
+        recorded
+            .initially_active
+            .then(corsax_net::TunSetupConfig::default)
+    };
+    // Hosted-DNS snapshot, seeded from the spawn-time hosting mode:
+    // `Some` only when this mock was started with DNS hosting, and
+    // kept across TUN cycles like the real daemon's listener.
+    let mut session_dns: Option<corsax_net::NetdDnsStatus> = {
+        let recorded = state.lock().expect("mock netd state lock poisoned");
+        match (&recorded.dns_listen_addr, &recorded.initial_dns_config) {
+            (Some(listen_addr), Some(config)) => Some(corsax_net::NetdDnsStatus::new(
+                *listen_addr,
+                config.clone(),
+                corsax_net::DnsUpstreamPath::Direct,
+            )),
+            _ => None,
+        }
+    };
     loop {
         let Ok((payload, _fds)) = corsax_net::recv_message(&stream) else {
             return;
@@ -966,37 +1243,29 @@ fn serve_mock_netd(listener: &UnixListener, state: &Arc<Mutex<MockNetdState>>) {
             return;
         };
 
-        let mut fd_to_pass = None;
+        let mut fd_to_pass: Option<BorrowedFd<'_>> = None;
         let mut drop_session = false;
         let response = match &request {
-            corsax_net::NetdRequest::OpenTun { config } => match UnixStream::pair() {
-                Ok((handed, held)) => {
-                    // Replace any previous session ends, dropping the
-                    // superseded pair (a second open never happens in
-                    // these tests, but keep it sound).
-                    drop(session.replace((handed, held)));
-                    session_config = Some(config.clone());
-                    {
-                        let mut recorded = state.lock().expect("mock netd state lock poisoned");
-                        recorded.open_count += 1;
-                        recorded.last_config = Some(config.clone());
-                    }
-                    if let Some((handed, _held)) = &session {
-                        fd_to_pass = Some(handed.as_fd());
-                    }
-                    corsax_net::NetdResponse::TunOpened {
-                        interface_name: config.interface_name.clone(),
-                    }
-                }
-                Err(error) => corsax_net::NetdResponse::Error {
-                    code: corsax_net::ERROR_CODE_BACKEND_ERROR.to_owned(),
-                    message: format!("mock socketpair failed: {error}"),
-                },
-            },
+            corsax_net::NetdRequest::OpenTun { config } => {
+                let (response, fd) =
+                    mock_open_tun(state, config, &mut session, &mut session_config);
+                fd_to_pass = fd;
+                response
+            }
             corsax_net::NetdRequest::CloseTun => {
                 {
                     let mut recorded = state.lock().expect("mock netd state lock poisoned");
-                    recorded.close_count += 1;
+                    recorded.events.push(MockNetdEvent::CloseTun);
+                    // Like the real daemon, closing the TUN reverts
+                    // the hosted path to Direct (the listener and
+                    // config stay), recorded in the same ordered log
+                    // so tests can prove no pre-close switch was sent.
+                    if session_dns.is_some() {
+                        recorded.events.push(MockNetdEvent::DnsRevertToDirect);
+                    }
+                }
+                if let Some(dns) = &mut session_dns {
+                    dns.upstream_path = corsax_net::DnsUpstreamPath::Direct;
                 }
                 drop_session = true;
                 corsax_net::NetdResponse::TunClosed
@@ -1008,12 +1277,19 @@ fn serve_mock_netd(listener: &UnixListener, state: &Arc<Mutex<MockNetdState>>) {
                 }
                 corsax_net::NetdResponse::SocketProtected { fwmark: *fwmark }
             }
-            corsax_net::NetdRequest::Status => corsax_net::NetdResponse::Status {
-                status: match &session_config {
+            corsax_net::NetdRequest::Status => {
+                let base = match &session_config {
                     Some(config) => corsax_net::NetdStatus::from_config(config),
                     None => corsax_net::NetdStatus::inactive(),
-                },
-            },
+                };
+                corsax_net::NetdResponse::Status {
+                    status: base.with_dns(session_dns.clone()),
+                }
+            }
+            corsax_net::NetdRequest::SetDns {
+                config,
+                upstream_path,
+            } => mock_set_dns(state, &mut session_dns, config, *upstream_path),
             _other => corsax_net::NetdResponse::Error {
                 code: corsax_net::ERROR_CODE_INVALID_REQUEST.to_owned(),
                 message: "unsupported mock netd request".to_owned(),
@@ -1187,7 +1463,6 @@ fn up_tun_mock_netd_round_trip_and_sigint_teardown() {
         &socket_path,
         &tun_args,
     );
-    let pid = child.0.id();
 
     let mut collected: Vec<String> = Vec::new();
     up_collect_until(
@@ -1211,7 +1486,7 @@ fn up_tun_mock_netd_round_trip_and_sigint_teardown() {
 
     // The mock daemon saw exactly the configured setup arrive.
     wait_for_mock_netd(&netd_state, "the mock netd open_tun", |recorded| {
-        recorded.open_count == 1
+        recorded.open_count() == 1
     });
     {
         let recorded = netd_state.lock().expect("mock netd state lock poisoned");
@@ -1242,26 +1517,17 @@ fn up_tun_mock_netd_round_trip_and_sigint_teardown() {
 
     // SIGINT tears the forwarder down, closes the TUN through the
     // mock daemon, disconnects the chain, and exits successfully.
-    let kill = Command::new("kill")
-        .args(["-INT", &pid.to_string()])
-        .status()
-        .expect("kill command should run");
-    assert!(kill.success(), "kill -INT should be delivered to up");
-
-    let status = wait_for_up_exit(&mut child, &collected);
-    assert!(
-        status.success(),
-        "up --mode tun should exit successfully after SIGINT, got {status}; collected:\n{}",
-        collected.join("\n")
-    );
-    up_collect_until(&lines, &mut collected, &["disconnected"]);
+    interrupt_up_and_expect_success(&mut child, &lines, &mut collected);
 
     wait_for_mock_netd(&netd_state, "the mock netd close_tun", |recorded| {
-        recorded.close_count == 1
+        recorded.close_count() == 1
     });
     let recorded = netd_state.lock().expect("mock netd state lock poisoned");
-    assert_eq!(recorded.open_count, 1, "exactly one TUN should be opened");
-    assert_eq!(recorded.close_count, 1, "exactly one TUN should be closed");
+    assert_eq!(
+        (recorded.open_count(), recorded.close_count()),
+        (1, 1),
+        "exactly one TUN should be opened and closed"
+    );
     // Socket protection is deferred (see `run_tun_mode` in the CLI):
     // the loopback exit hop needs no marking, and no other socket is
     // ever handed to the daemon by this CLI today.
@@ -1345,7 +1611,955 @@ fn up_tun_lan_port_bind_failure_rolls_back_open_tun_and_plugin() {
         "rollback should stop the started plugin; stdout:\n{stdout}\nstderr:\n{stderr}"
     );
     wait_for_mock_netd(&netd_state, "the rollback close_tun", |recorded| {
-        recorded.open_count == 1 && recorded.close_count == 1
+        recorded.open_count() == 1 && recorded.close_count() == 1
     });
     drop(blocker);
+}
+
+#[test]
+fn up_tun_rejects_invalid_dns_config_before_verification() {
+    let temp = TempDir::new("up-tun-bad-dns-config");
+    let keys_dir = temp.join("keys");
+    keygen_into(&keys_dir);
+    let bundle = pack_fixture_bundle(&temp.path, &keys_dir);
+    let dns_config = temp.join("dns.json");
+    fs::write(
+        &dns_config,
+        r#"{"mode":"system","servers":[],"endpoint":null,"enable_ipv6":true}"#,
+    )
+    .expect("fixture DNS config should be writable");
+
+    let dns_text = dns_config.to_string_lossy().into_owned();
+    let output = run_up(
+        &bundle,
+        &keys_dir.join("verifying.pub"),
+        &["--mode", "tun", "--dns-config", &dns_text],
+    );
+    assert_up_rejected_before_verification(
+        &output,
+        "invalid DNS config",
+        "up --mode tun with a System-mode --dns-config",
+    );
+}
+
+/// Spawns a plain-HTTP echo mock on a loopback port answering `body`.
+fn spawn_http_echo_mock(body: String) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("HTTP echo mock should bind");
+    let addr = listener.local_addr().expect("HTTP echo mock addr");
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else {
+                continue;
+            };
+            let body = body.clone();
+            std::thread::spawn(move || {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let mut raw = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => {
+                            raw.extend_from_slice(&chunk[..read]);
+                            if raw.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            });
+        }
+    });
+    addr
+}
+
+/// Spawns a no-auth `SOCKS5` mock forwarding to whatever it is asked
+/// for and recording each `CONNECT` destination as `ip:port`.
+fn spawn_socks5_mock() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("SOCKS5 mock should bind");
+    let addr = listener.local_addr().expect("SOCKS5 mock addr");
+    let targets = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&targets);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(client) = stream else {
+                continue;
+            };
+            let recorded = Arc::clone(&recorded);
+            std::thread::spawn(move || serve_socks5_connection(client, &recorded));
+        }
+    });
+    (addr, targets)
+}
+
+/// Serves one `SOCKS5` mock connection: greeting, `CONNECT`, reply,
+/// then bidirectional forwarding until either side closes.
+fn serve_socks5_connection(mut client: TcpStream, recorded: &Arc<Mutex<Vec<String>>>) {
+    let mut head = [0u8; 2];
+    if client.read_exact(&mut head).is_err() {
+        return;
+    }
+    let mut methods = vec![0u8; usize::from(head[1])];
+    if client.read_exact(&mut methods).is_err() {
+        return;
+    }
+    if client.write_all(&[5, 0]).is_err() {
+        return;
+    }
+    let mut request = [0u8; 4];
+    if client.read_exact(&mut request).is_err() {
+        return;
+    }
+    let target: SocketAddr = match request[3] {
+        1 => {
+            let mut octets = [0u8; 4];
+            if client.read_exact(&mut octets).is_err() {
+                return;
+            }
+            let mut port_buf = [0u8; 2];
+            if client.read_exact(&mut port_buf).is_err() {
+                return;
+            }
+            SocketAddr::new(
+                std::net::IpAddr::V4(Ipv4Addr::from(octets)),
+                u16::from_be_bytes(port_buf),
+            )
+        }
+        3 => {
+            let mut len_buf = [0u8; 1];
+            if client.read_exact(&mut len_buf).is_err() {
+                return;
+            }
+            let mut name = vec![0u8; usize::from(len_buf[0])];
+            if client.read_exact(&mut name).is_err() {
+                return;
+            }
+            let mut port_buf = [0u8; 2];
+            if client.read_exact(&mut port_buf).is_err() {
+                return;
+            }
+            let host = String::from_utf8_lossy(&name).into_owned();
+            // Deterministic stand-in for proxy-side DNS.
+            let ip: std::net::IpAddr = if host == "localhost" {
+                std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
+            } else {
+                match host.parse() {
+                    Ok(ip) => ip,
+                    Err(_) => return,
+                }
+            };
+            SocketAddr::new(ip, u16::from_be_bytes(port_buf))
+        }
+        _ => return,
+    };
+    recorded
+        .lock()
+        .expect("SOCKS5 target log lock poisoned")
+        .push(target.to_string());
+    let Ok(mut upstream) = TcpStream::connect(target) else {
+        let _ = client.write_all(&[5, 5, 0, 1, 0, 0, 0, 0, 0, 0]);
+        return;
+    };
+    let bound: SocketAddr = upstream.local_addr().unwrap_or(target);
+    let mut reply = vec![5, 0, 0, 1];
+    match bound.ip() {
+        std::net::IpAddr::V4(ip) => reply.extend_from_slice(&ip.octets()),
+        std::net::IpAddr::V6(ip) => {
+            reply[3] = 4;
+            reply.extend_from_slice(&ip.octets());
+        }
+    }
+    reply.extend_from_slice(&bound.port().to_be_bytes());
+    if client.write_all(&reply).is_err() {
+        return;
+    }
+    let Ok(mut client_read) = client.try_clone() else {
+        return;
+    };
+    let Ok(mut upstream_write) = upstream.try_clone() else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let _ = std::io::copy(&mut client_read, &mut upstream_write);
+    });
+    let _ = std::io::copy(&mut upstream, &mut client);
+}
+
+/// Builds one DNS response echoing the question with a single `A`
+/// answer carrying `answer_ip`.
+fn dns_mock_response(query: &[u8], answer_ip: Ipv4Addr) -> Vec<u8> {
+    assert!(query.len() >= 12, "DNS mock received a truncated query");
+    let mut offset = 12;
+    while offset < query.len() && query[offset] != 0 {
+        offset += usize::from(query[offset]) + 1;
+    }
+    let question_end = offset + 5;
+    assert!(
+        question_end <= query.len(),
+        "DNS mock received a malformed question"
+    );
+    let mut response = query[..12].to_vec();
+    response[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+    response[6..8].copy_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&query[12..question_end]);
+    response.extend_from_slice(&0xC00Cu16.to_be_bytes());
+    response.extend_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&1u16.to_be_bytes());
+    response.extend_from_slice(&60u32.to_be_bytes());
+    response.extend_from_slice(&4u16.to_be_bytes());
+    response.extend_from_slice(&answer_ip.octets());
+    response
+}
+
+/// Spawns a DNS mock answering `A` queries with `answer_ip` over both
+/// UDP and TCP on one loopback port (TCP carries the `SOCKS5` case).
+///
+/// The two listeners must share a port, but a UDP ephemeral port is
+/// not reserved for TCP, so the pair is retried until both binds
+/// succeed (tests run concurrently in one process).
+fn spawn_dns_mock(answer_ip: Ipv4Addr) -> SocketAddr {
+    for _ in 0..32 {
+        let Ok(udp) = UdpSocket::bind("127.0.0.1:0") else {
+            continue;
+        };
+        let addr = udp.local_addr().expect("DNS mock addr");
+        let Ok(listener) = TcpListener::bind(addr) else {
+            continue;
+        };
+        let udp_thread = udp.try_clone().expect("DNS UDP mock should clone");
+        std::thread::spawn(move || {
+            let mut buffer = vec![0u8; 4096];
+            while let Ok((len, peer)) = udp_thread.recv_from(&mut buffer) {
+                let response = dns_mock_response(&buffer[..len], answer_ip);
+                let _ = udp_thread.send_to(&response, peer);
+            }
+        });
+        drop(udp);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else {
+                    continue;
+                };
+                std::thread::spawn(move || {
+                    loop {
+                        let mut len_buf = [0u8; 2];
+                        if stream.read_exact(&mut len_buf).is_err() {
+                            break;
+                        }
+                        let len = usize::from(u16::from_be_bytes(len_buf));
+                        let mut message = vec![0u8; len];
+                        if stream.read_exact(&mut message).is_err() {
+                            break;
+                        }
+                        let response = dns_mock_response(&message, answer_ip);
+                        let mut framed = u16::try_from(response.len())
+                            .expect("mock response fits framing")
+                            .to_be_bytes()
+                            .to_vec();
+                        framed.extend_from_slice(&response);
+                        if stream.write_all(&framed).is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        return addr;
+    }
+    panic!("could not bind one UDP+TCP loopback port for the DNS mock");
+}
+
+#[test]
+fn diag_json_and_human_output_via_socks5_against_local_mocks() {
+    let http_addr = spawn_http_echo_mock("203.0.113.7\n".to_owned());
+    let dns_addr = spawn_dns_mock(Ipv4Addr::new(192, 0, 2, 1));
+    let (socks_addr, socks_targets) = spawn_socks5_mock();
+
+    let socks_text = socks_addr.to_string();
+    let http_url = format!("http://{http_addr}/ip");
+    let dns_text = dns_addr.to_string();
+
+    let json_output = run_cli(&[
+        "diag",
+        "--socks",
+        &socks_text,
+        "--exit-ip-url",
+        &http_url,
+        "--dns-server",
+        &dns_text,
+        "--probe-domain",
+        "example.test",
+        "--json",
+    ]);
+    assert_success(&json_output, "diag --json via local mocks");
+    let stdout = String::from_utf8_lossy(&json_output.stdout).into_owned();
+    let value: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("diag --json should emit one JSON object");
+    assert_eq!(value["exit_ip"]["status"], "ok", "diag JSON: {value}");
+    assert_eq!(value["exit_ip"]["ip"], "203.0.113.7", "diag JSON: {value}");
+    assert_eq!(value["dns"]["status"], "ok", "diag JSON: {value}");
+    assert_eq!(value["dns"]["record_type"], "A", "diag JSON: {value}");
+    assert_eq!(value["dns"]["domain"], "example.test", "diag JSON: {value}");
+    assert_eq!(
+        value["dns"]["ips"],
+        serde_json::json!(["192.0.2.1"]),
+        "diag JSON: {value}"
+    );
+
+    let recorded = socks_targets
+        .lock()
+        .expect("SOCKS5 target log lock poisoned");
+    assert!(
+        recorded.contains(&http_addr.to_string()),
+        "the SOCKS5 mock should have tunnelled the exit-IP probe to {http_addr}, got {recorded:?}"
+    );
+    assert!(
+        recorded.contains(&dns_addr.to_string()),
+        "the SOCKS5 mock should have tunnelled the DNS probe to {dns_addr}, got {recorded:?}"
+    );
+    drop(recorded);
+
+    let human_output = run_cli(&[
+        "diag",
+        "--socks",
+        &socks_text,
+        "--exit-ip-url",
+        &http_url,
+        "--dns-server",
+        &dns_text,
+        "--probe-domain",
+        "example.test",
+    ]);
+    assert_success(&human_output, "diag (human) via local mocks");
+    let stdout = String::from_utf8_lossy(&human_output.stdout).into_owned();
+    assert!(
+        stdout.contains("exit-ip: ip=203.0.113.7"),
+        "human diag should print the exit IP: {stdout}"
+    );
+    assert!(
+        stdout.contains("dns:") && stdout.contains("192.0.2.1") && stdout.contains("status=ok"),
+        "human diag should print the DNS result with a bare-probe ok status: {stdout}"
+    );
+}
+
+#[test]
+fn diag_baseline_comparison_reports_leak_verdict() {
+    let http_addr = spawn_http_echo_mock("203.0.113.7\n".to_owned());
+    let target_dns = spawn_dns_mock(Ipv4Addr::new(192, 0, 2, 1));
+    let matching_baseline = spawn_dns_mock(Ipv4Addr::new(192, 0, 2, 1));
+    let mismatching_baseline = spawn_dns_mock(Ipv4Addr::new(192, 0, 2, 2));
+    let (socks_addr, _socks_targets) = spawn_socks5_mock();
+
+    let socks_text = socks_addr.to_string();
+    let http_url = format!("http://{http_addr}/ip");
+    let target_text = target_dns.to_string();
+    let matching_text = matching_baseline.to_string();
+    let mismatching_text = mismatching_baseline.to_string();
+
+    // Equal address sets: the verdict is a real pass.
+    let passing = run_cli(&[
+        "diag",
+        "--socks",
+        &socks_text,
+        "--exit-ip-url",
+        &http_url,
+        "--dns-server",
+        &target_text,
+        "--baseline-server",
+        &matching_text,
+        "--probe-domain",
+        "example.test",
+        "--json",
+    ]);
+    assert_success(&passing, "diag --baseline-server with matching answers");
+    let stdout = String::from_utf8_lossy(&passing.stdout).into_owned();
+    let value: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("diag --json should emit one JSON object");
+    assert_eq!(value["dns"]["status"], "pass", "diag JSON: {value}");
+    assert_eq!(
+        value["dns"]["target"]["ips"],
+        serde_json::json!(["192.0.2.1"]),
+        "diag JSON: {value}"
+    );
+    assert_eq!(
+        value["dns"]["baseline"]["ips"],
+        serde_json::json!(["192.0.2.1"]),
+        "diag JSON: {value}"
+    );
+    assert!(value["dns"]["error"].is_null(), "diag JSON: {value}");
+
+    // Different address sets: the run fails, but the JSON verdict is
+    // still emitted first so scripts can read it.
+    let mismatching = run_cli(&[
+        "diag",
+        "--socks",
+        &socks_text,
+        "--exit-ip-url",
+        &http_url,
+        "--dns-server",
+        &target_text,
+        "--baseline-server",
+        &mismatching_text,
+        "--probe-domain",
+        "example.test",
+        "--json",
+    ]);
+    assert!(
+        !mismatching.status.success(),
+        "a mismatching baseline comparison should exit non-zero: {}",
+        output_text(&mismatching)
+    );
+    let stdout = String::from_utf8_lossy(&mismatching.stdout).into_owned();
+    let value: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("diag --json should emit one JSON object");
+    assert_eq!(value["dns"]["status"], "mismatch", "diag JSON: {value}");
+    assert_eq!(
+        value["dns"]["target"]["ips"],
+        serde_json::json!(["192.0.2.1"]),
+        "diag JSON: {value}"
+    );
+    assert_eq!(
+        value["dns"]["baseline"]["ips"],
+        serde_json::json!(["192.0.2.2"]),
+        "diag JSON: {value}"
+    );
+    let stderr = String::from_utf8_lossy(&mismatching.stderr).into_owned();
+    assert!(
+        stderr.contains("DNS leak check mismatch"),
+        "the failure should describe the mismatch: {stderr}"
+    );
+}
+
+#[test]
+fn diag_probe_failure_prints_json_and_exits_non_zero() {
+    // Nothing listens on port 1: the exit-IP probe fails immediately,
+    // while `--json` output must still be one parseable object.
+    let output = run_cli(&["diag", "--exit-ip-url", "http://127.0.0.1:1/ip", "--json"]);
+    assert!(
+        !output.status.success(),
+        "a failed probe should exit non-zero: {}",
+        output_text(&output)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let value: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("failed diag --json should still emit JSON");
+    assert_eq!(value["exit_ip"]["status"], "error", "diag JSON: {value}");
+    assert!(
+        value["exit_ip"]["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty()),
+        "the JSON error should describe the failure: {value}"
+    );
+    assert!(value["dns"].is_null(), "diag JSON: {value}");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr.contains("exit IP probe failed"),
+        "stderr should explain the failed probe: {stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn up_tun_with_dns_config_switches_before_open_and_reverts_on_sigint() {
+    let temp = TempDir::new("up-tun-dns-config");
+    let keys_dir = temp.join("keys");
+    keygen_into(&keys_dir);
+    let bundle = pack_fake_plugin_bundle(&temp.path, &keys_dir);
+
+    let config = temp.join("hop.json");
+    fs::write(&config, r#"{"endpoint":"one.example:51820"}"#)
+        .expect("fixture config should be writable");
+    let dns_config_path = temp.join("dns.json");
+    fs::write(
+        &dns_config_path,
+        r#"{"mode":"plain","servers":["192.0.2.53"],"endpoint":null,"enable_ipv6":false}"#,
+    )
+    .expect("fixture DNS config should be writable");
+    let user_dns_config = plain_dns_config(Ipv4Addr::new(192, 0, 2, 53));
+
+    let socket_path = temp.join("netd.sock");
+    let dns_listen: SocketAddr = "127.0.0.1:5353".parse().expect("DNS listen parses");
+    let netd_state = spawn_mock_netd_with_dns(
+        &socket_path,
+        dns_listen,
+        plain_dns_config(Ipv4Addr::new(192, 0, 2, 54)),
+    );
+
+    let tun_args: Vec<String> = vec![
+        "--dns-config".to_owned(),
+        dns_config_path.to_string_lossy().into_owned(),
+    ];
+    let (mut child, lines) = spawn_up_tun(
+        &bundle,
+        &keys_dir.join("verifying.pub"),
+        &config,
+        &socket_path,
+        &tun_args,
+    );
+
+    let mut collected: Vec<String> = Vec::new();
+    up_collect_until(
+        &lines,
+        &mut collected,
+        &["TUN forwarding on", "hosted DNS on 127.0.0.1:5353"],
+    );
+    let exit_addr = exit_addr_from_banner(&collected);
+
+    // The hosted-DNS switch precedes the TUN open: opening the TUN
+    // arms the daemon's fwmark hook, from which point Direct DNS
+    // sockets bypass the tunnel, so the path must already be
+    // `Socks5` before the TUN goes live.
+    wait_for_mock_netd(
+        &netd_state,
+        "the mock netd SetDns and open_tun",
+        |recorded| recorded.open_count() == 1,
+    );
+    {
+        let recorded = netd_state.lock().expect("mock netd state lock poisoned");
+        assert_eq!(
+            recorded.events,
+            vec![
+                MockNetdEvent::SetDns {
+                    config: user_dns_config.clone(),
+                    upstream_path: corsax_net::DnsUpstreamPath::Socks5(exit_addr),
+                },
+                MockNetdEvent::OpenTun,
+            ],
+            "SetDns must carry the --dns-config over Socks5(exit), before open_tun"
+        );
+    }
+
+    interrupt_up_and_expect_success(&mut child, &lines, &mut collected);
+
+    // Teardown sends only `close_tun`; the daemon reverts the hosted
+    // path to `Direct` inside its own close dispatch, after the TUN
+    // is down and the fwmark cleared. An explicit pre-close
+    // `SetDns(Direct)` would reopen a direct-egress window, so the
+    // absence of a second `SetDns` is the point of this assertion.
+    wait_for_mock_netd(&netd_state, "the mock netd close_tun", |recorded| {
+        recorded.close_count() == 1
+    });
+    let recorded = netd_state.lock().expect("mock netd state lock poisoned");
+    assert_eq!(
+        recorded.events,
+        vec![
+            MockNetdEvent::SetDns {
+                config: user_dns_config,
+                upstream_path: corsax_net::DnsUpstreamPath::Socks5(exit_addr),
+            },
+            MockNetdEvent::OpenTun,
+            MockNetdEvent::CloseTun,
+            MockNetdEvent::DnsRevertToDirect,
+        ],
+        "teardown must rely on the daemon's own revert, not a pre-close SetDns"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn up_tun_dns_config_without_hosting_fails_and_rolls_back() {
+    let temp = TempDir::new("up-tun-dns-no-hosting");
+    let keys_dir = temp.join("keys");
+    keygen_into(&keys_dir);
+    let bundle = pack_fake_plugin_bundle(&temp.path, &keys_dir);
+
+    let marker = temp.join("plugin-stopped.txt");
+    let config = temp.join("hop.json");
+    fs::write(
+        &config,
+        format!(
+            r#"{{"endpoint":"one.example:51820","stop_marker":"{}"}}"#,
+            marker.display()
+        ),
+    )
+    .expect("fixture config should be writable");
+    let dns_config_path = temp.join("dns.json");
+    fs::write(
+        &dns_config_path,
+        r#"{"mode":"plain","servers":["192.0.2.53"],"endpoint":null,"enable_ipv6":false}"#,
+    )
+    .expect("fixture DNS config should be writable");
+
+    let socket_path = temp.join("netd.sock");
+    let netd_state = spawn_mock_netd(&socket_path);
+
+    let config_text = config.to_string_lossy().into_owned();
+    let socket_text = socket_path.to_string_lossy().into_owned();
+    let dns_text = dns_config_path.to_string_lossy().into_owned();
+    let output = run_up(
+        &bundle,
+        &keys_dir.join("verifying.pub"),
+        &[
+            "--config",
+            &config_text,
+            "--mode",
+            "tun",
+            "--netd-socket",
+            &socket_text,
+            "--dns-config",
+            &dns_text,
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "up --mode tun with --dns-config against a hosting-disabled netd should fail: {}",
+        output_text(&output)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr.contains("does not have DNS hosting enabled"),
+        "failure should explain that netd has no DNS hosting: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout.contains("connected; press Ctrl+C to disconnect"),
+        "the chain connects before netd DNS is consulted: {stdout}"
+    );
+    assert!(
+        !stdout.contains("TUN forwarding"),
+        "TUN forwarding must not start when the DNS switch is refused: {stdout}"
+    );
+    assert!(
+        marker.exists(),
+        "rollback should stop the started plugin; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    // The refusal lands before `open_tun`, so no TUN is ever created
+    // and the rollback has nothing to close.
+    let recorded = netd_state.lock().expect("mock netd state lock poisoned");
+    assert_eq!(
+        recorded.open_count(),
+        0,
+        "the TUN must not open before the hosted-DNS switch is known to work"
+    );
+    assert_eq!(
+        recorded.close_count(),
+        0,
+        "no TUN exists to close in the rollback"
+    );
+    assert!(
+        recorded.dns_updates().is_empty(),
+        "no SetDns should be applied when hosting is disabled, got {:?}",
+        recorded.dns_updates()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn up_tun_without_dns_config_keeps_daemon_config_over_socks5() {
+    let temp = TempDir::new("up-tun-dns-daemon-config");
+    let keys_dir = temp.join("keys");
+    keygen_into(&keys_dir);
+    let bundle = pack_fake_plugin_bundle(&temp.path, &keys_dir);
+
+    let config = temp.join("hop.json");
+    fs::write(&config, r#"{"endpoint":"one.example:51820"}"#)
+        .expect("fixture config should be writable");
+
+    let socket_path = temp.join("netd.sock");
+    let dns_listen: SocketAddr = "127.0.0.1:5353".parse().expect("DNS listen parses");
+    let daemon_config = plain_dns_config(Ipv4Addr::new(192, 0, 2, 54));
+    let netd_state = spawn_mock_netd_with_dns(&socket_path, dns_listen, daemon_config.clone());
+
+    // No `--dns-config`: the daemon's own active config must be
+    // re-sent over the tunnelled path, because `set_dns` always
+    // carries a full config.
+    let (mut child, lines) = spawn_up_tun(
+        &bundle,
+        &keys_dir.join("verifying.pub"),
+        &config,
+        &socket_path,
+        &[],
+    );
+
+    let mut collected: Vec<String> = Vec::new();
+    up_collect_until(
+        &lines,
+        &mut collected,
+        &["TUN forwarding on", "hosted DNS on 127.0.0.1:5353"],
+    );
+    let exit_addr = exit_addr_from_banner(&collected);
+
+    wait_for_mock_netd(
+        &netd_state,
+        "the mock netd SetDns and open_tun",
+        |recorded| recorded.open_count() == 1,
+    );
+    {
+        let recorded = netd_state.lock().expect("mock netd state lock poisoned");
+        assert_eq!(
+            recorded.events,
+            vec![
+                MockNetdEvent::SetDns {
+                    config: daemon_config.clone(),
+                    upstream_path: corsax_net::DnsUpstreamPath::Socks5(exit_addr),
+                },
+                MockNetdEvent::OpenTun,
+            ],
+            "the daemon's active config should be tunnelled before open_tun"
+        );
+    }
+
+    interrupt_up_and_expect_success(&mut child, &lines, &mut collected);
+
+    wait_for_mock_netd(&netd_state, "the mock netd close_tun", |recorded| {
+        recorded.close_count() == 1
+    });
+    let recorded = netd_state.lock().expect("mock netd state lock poisoned");
+    assert_eq!(
+        recorded.events,
+        vec![
+            MockNetdEvent::SetDns {
+                config: daemon_config,
+                upstream_path: corsax_net::DnsUpstreamPath::Socks5(exit_addr),
+            },
+            MockNetdEvent::OpenTun,
+            MockNetdEvent::CloseTun,
+            MockNetdEvent::DnsRevertToDirect,
+        ],
+        "teardown must rely on the daemon's own revert, not a pre-close SetDns"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn up_tun_rejects_doq_daemon_dns_config_without_override() {
+    let temp = TempDir::new("up-tun-dns-daemon-doq");
+    let keys_dir = temp.join("keys");
+    keygen_into(&keys_dir);
+    let bundle = pack_fake_plugin_bundle(&temp.path, &keys_dir);
+
+    let marker = temp.join("plugin-stopped.txt");
+    let config = temp.join("hop.json");
+    fs::write(
+        &config,
+        format!(
+            r#"{{"endpoint":"one.example:51820","stop_marker":"{}"}}"#,
+            marker.display()
+        ),
+    )
+    .expect("fixture config should be writable");
+
+    let socket_path = temp.join("netd.sock");
+    let dns_listen: SocketAddr = "127.0.0.1:5353".parse().expect("DNS listen parses");
+    let mut doq_config = plain_dns_config(Ipv4Addr::new(192, 0, 2, 53));
+    doq_config.mode = corsax_domain::DnsMode::DoQ;
+    doq_config.endpoint = Some("dns.example.test".to_owned());
+    let netd_state = spawn_mock_netd_with_dns(&socket_path, dns_listen, doq_config);
+
+    let config_text = config.to_string_lossy().into_owned();
+    let socket_text = socket_path.to_string_lossy().into_owned();
+    let output = run_up(
+        &bundle,
+        &keys_dir.join("verifying.pub"),
+        &[
+            "--config",
+            &config_text,
+            "--mode",
+            "tun",
+            "--netd-socket",
+            &socket_text,
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "a DoQ daemon config cannot ride SOCKS5 and should fail startup: {}",
+        output_text(&output)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr.contains("DNS-over-QUIC") && stderr.contains("--dns-config"),
+        "the failure should name the incompatible daemon config and the override: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        !stdout.contains("TUN forwarding"),
+        "no TUN may open when the daemon's config cannot be tunnelled: {stdout}"
+    );
+    assert!(
+        marker.exists(),
+        "rollback should stop the started plugin; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let recorded = netd_state.lock().expect("mock netd state lock poisoned");
+    assert_eq!(recorded.open_count(), 0, "the TUN must not open");
+    assert!(
+        recorded.dns_updates().is_empty(),
+        "no SetDns should be attempted for a DoQ config, got {:?}",
+        recorded.dns_updates()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn up_tun_failed_open_restores_pre_switch_dns_snapshot() {
+    let temp = TempDir::new("up-tun-dns-failed-open");
+    let keys_dir = temp.join("keys");
+    keygen_into(&keys_dir);
+    let bundle = pack_fake_plugin_bundle(&temp.path, &keys_dir);
+
+    let marker = temp.join("plugin-stopped.txt");
+    let config = temp.join("hop.json");
+    fs::write(
+        &config,
+        format!(
+            r#"{{"endpoint":"one.example:51820","stop_marker":"{}"}}"#,
+            marker.display()
+        ),
+    )
+    .expect("fixture config should be writable");
+    let dns_config_path = temp.join("dns.json");
+    fs::write(
+        &dns_config_path,
+        r#"{"mode":"plain","servers":["192.0.2.53"],"endpoint":null,"enable_ipv6":false}"#,
+    )
+    .expect("fixture DNS config should be writable");
+    let user_dns_config = plain_dns_config(Ipv4Addr::new(192, 0, 2, 53));
+    let daemon_config = plain_dns_config(Ipv4Addr::new(192, 0, 2, 54));
+
+    let socket_path = temp.join("netd.sock");
+    let dns_listen: SocketAddr = "127.0.0.1:5353".parse().expect("DNS listen parses");
+    let netd_state = spawn_mock_netd_failing_open(&socket_path, dns_listen, daemon_config.clone());
+
+    let config_text = config.to_string_lossy().into_owned();
+    let socket_text = socket_path.to_string_lossy().into_owned();
+    let dns_text = dns_config_path.to_string_lossy().into_owned();
+    let output = run_up(
+        &bundle,
+        &keys_dir.join("verifying.pub"),
+        &[
+            "--config",
+            &config_text,
+            "--mode",
+            "tun",
+            "--netd-socket",
+            &socket_text,
+            "--dns-config",
+            &dns_text,
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "a daemon backend failure on open_tun should fail startup: {}",
+        output_text(&output)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr.contains("mock open_tun backend failure"),
+        "the daemon's open failure should be surfaced: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        !stdout.contains("TUN forwarding"),
+        "no TUN exists when open_tun failed: {stdout}"
+    );
+    assert!(
+        marker.exists(),
+        "rollback should stop the started plugin; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    // The switch is global, so a failed open must put back the exact
+    // pre-switch snapshot (daemon config over Direct), not a guessed
+    // `Direct` with the never-active override config.
+    let recorded = netd_state.lock().expect("mock netd state lock poisoned");
+    match recorded.events.as_slice() {
+        [
+            MockNetdEvent::SetDns {
+                config: applied,
+                upstream_path: corsax_net::DnsUpstreamPath::Socks5(_),
+            },
+            MockNetdEvent::OpenTunFailed,
+            MockNetdEvent::SetDns {
+                config: restored,
+                upstream_path: corsax_net::DnsUpstreamPath::Direct,
+            },
+        ] => {
+            assert_eq!(
+                applied, &user_dns_config,
+                "the --dns-config override should be applied first"
+            );
+            assert_eq!(
+                restored, &daemon_config,
+                "the failed open should restore the daemon's pre-switch config"
+            );
+        }
+        other => panic!(
+            "expected [SetDns(user, Socks5), OpenTunFailed, SetDns(snapshot, Direct)], got {other:?}"
+        ),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn up_tun_refuses_when_netd_already_has_an_active_tun() {
+    let temp = TempDir::new("up-tun-dns-already-active");
+    let keys_dir = temp.join("keys");
+    keygen_into(&keys_dir);
+    let bundle = pack_fake_plugin_bundle(&temp.path, &keys_dir);
+
+    let marker = temp.join("plugin-stopped.txt");
+    let config = temp.join("hop.json");
+    fs::write(
+        &config,
+        format!(
+            r#"{{"endpoint":"one.example:51820","stop_marker":"{}"}}"#,
+            marker.display()
+        ),
+    )
+    .expect("fixture config should be writable");
+
+    let socket_path = temp.join("netd.sock");
+    let dns_listen: SocketAddr = "127.0.0.1:5353".parse().expect("DNS listen parses");
+    let netd_state = spawn_mock_netd_with_active_tun(
+        &socket_path,
+        dns_listen,
+        plain_dns_config(Ipv4Addr::new(192, 0, 2, 54)),
+    );
+
+    let config_text = config.to_string_lossy().into_owned();
+    let socket_text = socket_path.to_string_lossy().into_owned();
+    let output = run_up(
+        &bundle,
+        &keys_dir.join("verifying.pub"),
+        &[
+            "--config",
+            &config_text,
+            "--mode",
+            "tun",
+            "--netd-socket",
+            &socket_text,
+        ],
+    );
+    assert!(
+        !output.status.success(),
+        "a second up must not disturb the daemon's live TUN: {}",
+        output_text(&output)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr.contains("already has an active TUN"),
+        "the failure should name the live TUN: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        !stdout.contains("TUN forwarding"),
+        "TUN forwarding must not start while another session owns it: {stdout}"
+    );
+    assert!(
+        marker.exists(),
+        "rollback should stop the started plugin; stdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    // The incumbent session must be untouched: no `SetDns` (the
+    // switch is global) and no second `open_tun`.
+    let recorded = netd_state.lock().expect("mock netd state lock poisoned");
+    assert!(
+        recorded.events.is_empty(),
+        "no DNS switch or open may be attempted under a live TUN, got {:?}",
+        recorded.events
+    );
 }

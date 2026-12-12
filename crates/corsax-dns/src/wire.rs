@@ -1,6 +1,8 @@
 //! DNS wire helpers: message validation, error responses, TCP-style
 //! length-prefixed framing, and the small `HTTP`/1.1 subset `DoH` needs.
 
+use std::fmt;
+
 use hickory_proto::op::{Edns, Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::serialize::binary::DecodeError;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -322,8 +324,8 @@ fn parse_doh_response(
             Ok(decoded) => Some(Ok(decoded)),
             // Truncation may just mean "not all bytes arrived yet"; every
             // other decode failure is definitive no matter what follows.
-            Err(error) if !eof && is_incomplete_chunk_error(&error) => None,
-            Err(error) => Some(Err(upstream(error))),
+            Err(ChunkDecodeError::Truncated(_)) if !eof => None,
+            Err(error) => Some(Err(upstream(error.to_string()))),
         };
     }
     match content_length {
@@ -357,24 +359,47 @@ fn parse_doh_response(
     }
 }
 
-/// Whether a chunked-decoding failure can be cured by more bytes.
-fn is_incomplete_chunk_error(error: &str) -> bool {
-    error == "chunked body truncated" || error == "chunked body missing chunk size line"
-}
-
-fn find_header_end(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn find_header_end(bytes: &[u8]) -> Option<usize> {
     bytes.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
-fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
+/// Why chunked-body decoding failed.
+///
+/// `Truncated` means more bytes could complete the body (the caller
+/// reading a stream treats it as "not yet" unless at EOF); `Invalid`
+/// is definitive no matter what follows. Keeping this typed —
+/// instead of matching on error strings across modules — makes the
+/// truncated/definitive boundary a compile-time contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChunkDecodeError {
+    /// The body ended mid-chunk; the detail names what is missing.
+    Truncated(&'static str),
+    /// The body is malformed in a way more bytes cannot cure.
+    Invalid(String),
+}
+
+impl fmt::Display for ChunkDecodeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Truncated(detail) => formatter.write_str(detail),
+            Self::Invalid(reason) => formatter.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for ChunkDecodeError {}
+
+pub(crate) fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, ChunkDecodeError> {
     let mut decoded = Vec::new();
     let mut rest = body;
     loop {
-        let line_end = find_crlf(rest).ok_or("chunked body missing chunk size line")?;
+        let line_end = find_crlf(rest).ok_or(ChunkDecodeError::Truncated(
+            "chunked body missing chunk size line",
+        ))?;
         let size_text = String::from_utf8_lossy(&rest[..line_end]);
         let size_text = size_text.split(';').next().unwrap_or_default().trim();
         let size = usize::from_str_radix(size_text, 16)
-            .map_err(|_| format!("invalid chunk size {size_text:?}"))?;
+            .map_err(|_| ChunkDecodeError::Invalid(format!("invalid chunk size {size_text:?}")))?;
         rest = &rest[line_end + 2..];
         if size == 0 {
             return Ok(decoded);
@@ -384,15 +409,19 @@ fn decode_chunked(body: &[u8]) -> Result<Vec<u8>, String> {
         // framing CRLF after the chunk data is mandatory too.
         let data_end = size
             .checked_add(2)
-            .ok_or_else(|| "chunk size overflow".to_owned())?;
+            .ok_or_else(|| ChunkDecodeError::Invalid("chunk size overflow".to_owned()))?;
         if rest.len() < data_end {
-            return Err("chunked body truncated".to_owned());
+            return Err(ChunkDecodeError::Truncated("chunked body truncated"));
         }
         if &rest[size..data_end] != b"\r\n" {
-            return Err("chunked body missing CRLF after chunk data".to_owned());
+            return Err(ChunkDecodeError::Invalid(
+                "chunked body missing CRLF after chunk data".to_owned(),
+            ));
         }
         if size > MAX_MESSAGE_BYTES - decoded.len() {
-            return Err("chunked body exceeds maximum DNS message size".to_owned());
+            return Err(ChunkDecodeError::Invalid(
+                "chunked body exceeds maximum DNS message size".to_owned(),
+            ));
         }
         decoded.extend_from_slice(&rest[..size]);
         rest = &rest[data_end..];
@@ -411,7 +440,7 @@ mod tests {
     fn chunked_size_overflow_is_an_error_not_a_panic() {
         assert_eq!(
             decode_chunked(b"ffffffffffffffff\r\nabc\r\n0\r\n\r\n"),
-            Err("chunk size overflow".to_owned())
+            Err(ChunkDecodeError::Invalid("chunk size overflow".to_owned()))
         );
         assert!(
             decode_chunked(b"3\r\nabcXX0\r\n\r\n").is_err(),

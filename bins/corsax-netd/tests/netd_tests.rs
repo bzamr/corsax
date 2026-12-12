@@ -1227,6 +1227,73 @@ async fn set_dns_to_socks5_routes_queries_through_mock_proxy() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn set_dns_to_socks5_is_refused_while_another_client_owns_the_path() {
+    let dir = TempDir::new("dns-in-use");
+    let socket_path = dir.join("netd.sock");
+    let plain = spawn_plain_dns_mock().await;
+    let socks = spawn_socks5_mock().await;
+    let config = plain_dns_config();
+    let daemon = spawn_daemon_with_dns(
+        &socket_path,
+        current_uid(),
+        None,
+        "127.0.0.1:0".parse().expect("dns listen parses"),
+        config.clone(),
+        dns_options_for(&plain),
+    )
+    .await;
+
+    // The first client owns the TUN and moves hosted DNS onto its
+    // exit proxy.
+    let mut owner = connect_client(&socket_path);
+    let fd = owner
+        .open_tun(&TunSetupConfig::default())
+        .expect("open_tun should succeed");
+    drop(fd);
+    owner
+        .set_dns(&config, DnsUpstreamPath::Socks5(socks.addr))
+        .expect("the owning client should apply the SOCKS5 path");
+
+    // A second client cannot re-point the shared DNS server mid-TUN:
+    // the owner's queries would leave through the wrong proxy, and
+    // the newcomer's rollback would then strand it on Direct while
+    // the fwmark bypass is still armed.
+    let mut intruder = connect_client(&socket_path);
+    match intruder.set_dns(&config, DnsUpstreamPath::Socks5(socks.addr)) {
+        Err(NetdError::Daemon { code, .. }) => assert_eq!(
+            code,
+            corsax_net::ERROR_CODE_DNS_IN_USE,
+            "a cross-client SOCKS5 switch should be refused"
+        ),
+        other => panic!("cross-client SOCKS5 SetDns should be refused, got {other:?}"),
+    }
+    // The owner's path survived the attempt, and re-applying it is
+    // still allowed (same client, same path).
+    let status = intruder.status().expect("status should answer");
+    assert_eq!(
+        status
+            .dns
+            .expect("daemon should report hosted DNS")
+            .upstream_path,
+        DnsUpstreamPath::Socks5(socks.addr),
+        "the refused switch must not disturb the owner's path"
+    );
+    owner
+        .set_dns(&config, DnsUpstreamPath::Socks5(socks.addr))
+        .expect("the owner should be able to re-apply its own path");
+
+    // Reverting to Direct is not ownership-checked: it is the
+    // fail-closed direction every teardown path uses.
+    intruder
+        .set_dns(&config, DnsUpstreamPath::Direct)
+        .expect("Direct should stay available to any client");
+
+    drop(owner);
+    drop(intruder);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn close_tun_reverts_dns_to_direct() {
     let dir = TempDir::new("dns-close-revert");
     let socket_path = dir.join("netd.sock");

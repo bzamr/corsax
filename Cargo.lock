@@ -643,6 +643,7 @@ version = "0.10.0"
 dependencies = [
  "clap",
  "corsax-core",
+ "corsax-dns",
  "corsax-domain",
  "corsax-net",
  "corsax-plugin-sdk",
@@ -679,6 +680,7 @@ dependencies = [
  "quinn",
  "rcgen",
  "rustls",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
