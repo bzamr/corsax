@@ -1,0 +1,59 @@
+# Reference systemd unit for corsax-netd (privileged TUN + DNS helper).
+#
+# This file is documentation for packagers/operators: it is NOT installed
+# by the build. Install it manually (e.g. copy to /etc/systemd/system/)
+# only on hosts where you intend to run the daemon, after adjusting
+# --allowed-uid / --allowed-gid below to the desktop user that runs the
+# Corsax Host.
+#
+# Capabilities:
+#   CAP_NET_ADMIN       - create the TUN device, install policy routes,
+#                         and stamp SO_MARK on upstream/DNS sockets.
+#   CAP_NET_BIND_SERVICE - bind the always-on DNS listener below TCP/UDP
+#                         1024 (127.0.0.1:53). Drop this capability (and
+#                         the value) if --dns-listen uses a high port such
+#                         as 127.0.0.1:5353.
+#
+# The daemon still runs as root: SO_PEERCRED on the control socket —
+# not Unix file permissions alone — is what authorizes clients
+# (see --allowed-uid). RuntimeDirectory creates /run/corsax for the
+# control socket.
+
+[Unit]
+Description=Corsax privileged TUN and DNS helper (corsax-netd)
+After=network-pre.target
+Before=network.target
+Wants=network-pre.target
+
+[Service]
+Type=simple
+User=root
+RuntimeDirectory=corsax
+RuntimeDirectoryMode=0755
+# No --dns-config: the daemon's safe default (plain DNS over the
+# system resolvers in /etc/resolv.conf, falling back to public
+# resolvers) applies. To override it, ship a JSON DnsConfig (see
+# dns.example.json next to this unit) at /etc/corsax/dns.json and
+# add `--dns-config /etc/corsax/dns.json` to ExecStart.
+ExecStart=/usr/local/bin/corsax-netd \
+    --socket /run/corsax/netd.sock \
+    --allowed-uid 1000 \
+    --dns-listen 127.0.0.1:53
+Restart=on-failure
+RestartSec=2s
+
+# Ambient capabilities survive the root exec; NoNewPrivileges would
+# clear them, so it must stay off for this daemon.
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+NoNewPrivileges=false
+
+# Avoid taking the unit down for transient routing races, but fail
+# loudly on a hard startup error (bad socket path, unbindable DNS).
+# The stop budget must cover the daemon's worst-case shutdown:
+# handler threads are joined for up to 15s, then the hosted DNS
+# server is stopped for up to another 15s, plus routing rollback.
+TimeoutStopSec=40s
+
+[Install]
+WantedBy=multi-user.target
