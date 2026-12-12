@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.8.0](https://github.com/bzamr/corsax/compare/fd096572426c9f3febdccb2d5a4d212427789a0a..v0.8.0) - 2026-12-12
+#### Features
+- (**cli**) wire Linux TUN mode and corsax-netd IPC into corsax-cli up - ([fd09657](https://github.com/bzamr/corsax/commit/fd096572426c9f3febdccb2d5a4d212427789a0a)) - Amirreza
+
+- - -
+
 ## [v0.7.0](https://github.com/bzamr/corsax/compare/5483f0cadf33fb38257a57d432231d18285bd3b3..v0.7.0) - 2026-12-12
 #### Features
 - (**netd**) add Linux privileged TUN helper and Unix-socket IPC - ([5483f0c](https://github.com/bzamr/corsax/commit/5483f0cadf33fb38257a57d432231d18285bd3b3)) - Amirreza

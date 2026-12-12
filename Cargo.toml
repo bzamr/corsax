@@ -1,6 +1,6 @@
 [package]
 name = "nsh-app-corsax"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "Apache-2.0"
 publish = false
@@ -21,7 +21,7 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
-version = "0.7.0"
+version = "0.8.0"
 license = "Apache-2.0"
 
 [workspace.lints.rust]
