@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.11.0](https://github.com/bzamr/corsax/compare/0db40998d17a8a24437cd9499f24b6ba8f87f859..v0.11.0) - 2026-12-12
+#### Features
+- (**dns,cli**) add exit-IP and DNS leak diagnostics and CLI SetDns wiring - ([0db4099](https://github.com/bzamr/corsax/commit/0db40998d17a8a24437cd9499f24b6ba8f87f859)) - Amirreza
+
+- - -
+
 ## [v0.10.0](https://github.com/bzamr/corsax/compare/dfec2da93662256ef7d9a90eab4089060dcc322a..v0.10.0) - 2026-12-12
 #### Features
 - (**netd**) host always-on corsax-dns server with hot-swappable upstreams - ([dfec2da](https://github.com/bzamr/corsax/commit/dfec2da93662256ef7d9a90eab4089060dcc322a)) - Amirreza
