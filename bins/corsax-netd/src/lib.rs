@@ -8,7 +8,11 @@
 //! uid it authorizes with `SO_PEERCRED`, hands TUN descriptors
 //! back with `SCM_RIGHTS`, stamps `SO_MARK` on client sockets for
 //! `fwmark` loop prevention, and rolls device and routes back on
-//! close, disconnect, or shutdown. See ADR-002
+//! close, disconnect, or shutdown. Optionally it also hosts the
+//! always-on local DNS server (`--dns-listen`), hot-swapping its
+//! config and Direct/SOCKS5 upstream path over the same IPC and
+//! reverting to Direct whenever the TUN is successfully torn
+//! down. See ADR-002
 //! (`docs/adr/002-tun-privilege-separation.md`).
 
 /// TUN creation and routing backends (production and mock).
@@ -19,4 +23,6 @@ pub mod daemon;
 pub use backend::{
     BackendError, LinuxBackend, MockBackend, MockEvent, TunBackend, TunSession, apply_socket_mark,
 };
-pub use daemon::{DEFAULT_SOCKET_MODE, NetdDaemon, NetdDaemonError};
+pub use daemon::{
+    DEFAULT_SOCKET_MODE, NetdDaemon, NetdDaemonError, default_dns_config, load_dns_config_file,
+};

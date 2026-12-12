@@ -10,7 +10,24 @@
 //! * `CloseTun` tears it down (only the connection that opened it
 //!   may), rolling routes back through the backend session;
 //! * `ProtectSocket` stamps `SO_MARK` on the passed socket;
-//! * `Status` reports the active configuration.
+//! * `Status` reports the active configuration;
+//! * `SetDns` hot-swaps the always-on DNS server's configuration
+//!   and upstream path (see below).
+//!
+//! When configured with [`NetdDaemon::set_dns_hosting`], the daemon
+//! also binds a `corsax_dns::DnsServer` at startup — in
+//! [`corsax_dns::DnsUpstreamPath::Direct`] mode — and keeps it
+//! running across TUN open/close cycles. An authorized client
+//! switches it to `Socks5` while the tunnel is up; whenever the TUN
+//! is successfully closed or its owning client disconnects
+//! (tearing it down), the daemon automatically reverts the path
+//! to `Direct`, so system DNS never deadlocks on a closed SOCKS5
+//! port. Direct upstream DNS sockets are stamped with the active
+//! TUN's `fwmark` through a [`corsax_dns::SocketHook`] while the
+//! TUN captures the default route, keeping lookups out of the
+//! tunnel. (`QUIC`/`DoQ` upstream sockets are owned by `quinn` inside
+//! `corsax-dns` and never pass through that hook, so `DoQ` lookups
+//! cannot be marked this way.)
 //!
 //! Rollback is guaranteed on every exit path, not just `CloseTun`:
 //! when the owning client disconnects (cleanly or not), when the
@@ -22,23 +39,31 @@
 //! async so [`NetdDaemon::run`] composes with signal handling in
 //! the binary.
 
+use std::fmt;
 use std::io;
-use std::os::fd::AsFd;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use corsax_dns::{
+    DnsConfig, DnsError, DnsMode, DnsRoutingState, DnsServer, DnsServerHandle, DnsServerOptions,
+    SocketHook,
+};
 use corsax_net::{
-    ERROR_CODE_ALREADY_ACTIVE, ERROR_CODE_BACKEND_ERROR, ERROR_CODE_INVALID_CONFIG,
-    ERROR_CODE_INVALID_REQUEST, ERROR_CODE_NOT_ACTIVE, ERROR_CODE_SHUTTING_DOWN,
-    ERROR_CODE_UNAUTHORIZED, NetdError, NetdRequest, NetdResponse, NetdStatus, TunSetupConfig,
-    decode_frame, encode_frame, recv_message, send_message,
+    DnsUpstreamPath as NetdDnsUpstreamPath, ERROR_CODE_ALREADY_ACTIVE, ERROR_CODE_BACKEND_ERROR,
+    ERROR_CODE_DNS_NOT_ENABLED, ERROR_CODE_INVALID_CONFIG, ERROR_CODE_INVALID_REQUEST,
+    ERROR_CODE_NOT_ACTIVE, ERROR_CODE_SHUTTING_DOWN, ERROR_CODE_UNAUTHORIZED, NetdDnsStatus,
+    NetdError, NetdRequest, NetdResponse, NetdStatus, TunSetupConfig, decode_frame, encode_frame,
+    recv_message, send_message,
 };
 use thiserror::Error;
 use tokio::net::UnixListener;
+use tokio::net::{TcpSocket, UdpSocket};
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
@@ -59,6 +84,9 @@ const UNAUTHORIZED_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pause after a failed `accept` so a persistent error (for
 /// example file-descriptor exhaustion) cannot spin the loop.
 const ACCEPT_ERROR_PAUSE: Duration = Duration::from_millis(10);
+/// How often the accept loop wakes just to check whether the
+/// hosted DNS server task has ended unexpectedly.
+const DNS_LIVENESS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// How long shutdown waits for handler threads to finish after
 /// their streams are shut down. Handlers blocked in `recvmsg` wake
 /// immediately; a handler inside a backend call is bounded by the
@@ -133,6 +161,33 @@ pub enum NetdDaemonError {
     /// A backend constructor failed (for example no `ip` binary).
     #[error("backend error: {0}")]
     Backend(#[from] BackendError),
+    /// The DNS config file could not be read.
+    #[error("failed to read DNS config file {path}: {source}")]
+    DnsConfigRead {
+        /// File that was read.
+        path: PathBuf,
+        /// Underlying I/O error.
+        #[source]
+        source: io::Error,
+    },
+    /// The DNS config file did not contain a valid `DnsConfig`.
+    #[error("failed to parse DNS config file {path}: {source}")]
+    DnsConfigParse {
+        /// File that was parsed.
+        path: PathBuf,
+        /// JSON error.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// The hosted DNS server could not bind its listener.
+    #[error("failed to start hosted DNS server on {addr}: {source}")]
+    DnsBind {
+        /// Address the DNS server was asked to bind.
+        addr: SocketAddr,
+        /// Why binding or initial validation failed.
+        #[source]
+        source: DnsError,
+    },
 }
 
 /// Lifecycle of the single TUN slot.
@@ -181,6 +236,10 @@ struct DaemonState {
     /// Set once shutdown begins: no session may publish as active
     /// afterwards, and new opens are refused.
     shutting_down: bool,
+    /// Connection that last applied a `Socks5` DNS upstream path,
+    /// if the current path is `Socks5`. Its disconnect reverts the
+    /// path to `Direct`, exactly like a TUN-owner disconnect.
+    dns_socks_owner: Option<u64>,
 }
 
 /// State shared between the accept loop, shutdown, and handlers.
@@ -193,6 +252,13 @@ struct SharedState {
     /// Cloned handler streams by owner token, so shutdown can wake
     /// threads blocked in `recvmsg` via `shutdown(2)`.
     handler_streams: Mutex<Vec<(u64, UnixStream)>>,
+    /// Handle of the hosted DNS server, once bound at startup;
+    /// `None` when DNS hosting is disabled (or not yet bound).
+    dns_handle: Mutex<Option<DnsServerHandle>>,
+    /// `fwmark` the DNS socket hook stamps on upstream sockets:
+    /// the active TUN's mark while it captures the default route,
+    /// and `0` (no marking) otherwise.
+    dns_fwmark: Arc<AtomicU32>,
 }
 
 impl SharedState {
@@ -228,6 +294,80 @@ impl SharedState {
     }
 }
 
+impl SharedState {
+    fn lock_dns_handle(&self) -> std::sync::MutexGuard<'_, Option<DnsServerHandle>> {
+        self.dns_handle
+            .lock()
+            .expect("netd DNS handle lock poisoned")
+    }
+
+    /// Returns the hosted DNS handle, if DNS hosting is bound.
+    fn dns_handle(&self) -> Option<DnsServerHandle> {
+        self.lock_dns_handle().clone()
+    }
+}
+
+/// [`SocketHook`] stamping the active TUN's `fwmark` on upstream
+/// DNS sockets, so `Direct` lookups bypass the TUN through the
+/// preserved-default table instead of looping into it.
+///
+/// The mark comes from a shared cell the daemon updates on TUN
+/// publish/teardown: zero while no TUN captures the default route
+/// (marking is then unnecessary and the hook is a no-op), the
+/// TUN's `fwmark` otherwise. Application goes through the TUN
+/// backend's `protect_socket`, so production gets a real
+/// `setsockopt(SO_MARK)` and the mock backend records the mark
+/// without privilege. The hook also fires for the (loopback)
+/// SOCKS5 proxy socket; the local routing table precedes the
+/// fwmark rule for loopback destinations, so marking it is
+/// harmless. It never fires for `DoQ`: `QUIC` sockets are owned by
+/// `quinn` inside `corsax-dns`, so `DoQ` lookups stay unmarked
+/// (protect them at the routing layer instead).
+#[derive(Clone)]
+struct FwmarkSocketHook {
+    /// Backend applying the mark.
+    backend: Arc<dyn TunBackend>,
+    /// Active `fwmark` cell (0 = inactive).
+    fwmark: Arc<AtomicU32>,
+}
+
+impl FwmarkSocketHook {
+    /// Stamps the active mark on `fd`, when one is active.
+    ///
+    /// # Errors
+    ///
+    /// Returns an I/O error wrapping the backend's refusal; the
+    /// DNS server then fails the upstream attempt closed rather
+    /// than sending over an unprotected socket.
+    fn apply_mark(&self, fd: BorrowedFd<'_>) -> io::Result<()> {
+        let fwmark = self.fwmark.load(Ordering::SeqCst);
+        if fwmark == 0 {
+            return Ok(());
+        }
+        self.backend
+            .protect_socket(fd, fwmark)
+            .map_err(io::Error::other)
+    }
+}
+
+impl fmt::Debug for FwmarkSocketHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FwmarkSocketHook")
+            .field("fwmark", &self.fwmark.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+impl SocketHook for FwmarkSocketHook {
+    fn on_udp_socket(&self, socket: &UdpSocket) -> io::Result<()> {
+        self.apply_mark(socket.as_fd())
+    }
+
+    fn on_tcp_socket(&self, socket: &TcpSocket) -> io::Result<()> {
+        self.apply_mark(socket.as_fd())
+    }
+}
+
 /// Unregisters a handler stream on drop, including panic unwinds,
 /// so shutdown never wakes (or leaks) streams of dead handlers.
 struct HandlerStreamGuard<'a> {
@@ -243,6 +383,19 @@ impl Drop for HandlerStreamGuard<'_> {
     }
 }
 
+/// Requested always-on DNS hosting, applied when [`NetdDaemon::run`]
+/// binds the DNS server before its first accept.
+#[derive(Debug)]
+struct DnsHosting {
+    /// Address to bind the DNS server on.
+    listen_addr: SocketAddr,
+    /// Initial resolver configuration, applied over `Direct`.
+    config: DnsConfig,
+    /// Server options (ports, timeouts, optional socket hook). When
+    /// no hook is supplied the daemon installs its fwmark hook.
+    options: DnsServerOptions,
+}
+
 /// Privileged `corsax-netd` daemon; see the module documentation.
 #[non_exhaustive]
 pub struct NetdDaemon {
@@ -252,6 +405,7 @@ pub struct NetdDaemon {
     socket_mode: u32,
     backend: Arc<dyn TunBackend>,
     shared: Arc<SharedState>,
+    dns_hosting: Option<DnsHosting>,
 }
 
 impl std::fmt::Debug for NetdDaemon {
@@ -261,6 +415,7 @@ impl std::fmt::Debug for NetdDaemon {
             .field("allowed_uid", &self.allowed_uid)
             .field("allowed_gid", &self.allowed_gid)
             .field("socket_mode", &self.socket_mode)
+            .field("dns_hosting", &self.dns_hosting)
             .finish_non_exhaustive()
     }
 }
@@ -282,6 +437,7 @@ impl NetdDaemon {
             socket_mode: DEFAULT_SOCKET_MODE,
             backend,
             shared: Arc::new(SharedState::default()),
+            dns_hosting: None,
         }
     }
 
@@ -343,6 +499,63 @@ impl NetdDaemon {
         self.allowed_gid
     }
 
+    /// Requests always-on DNS hosting: when [`NetdDaemon::run`]
+    /// starts, it binds a DNS server on `listen_addr` with
+    /// `config` over the `Direct` upstream path and keeps it
+    /// running across TUN open/close cycles. `SetDns` requests
+    /// later hot-swap the config and path. Without this call (the
+    /// default, and the behavior of existing invocations) DNS
+    /// hosting stays disabled and `SetDns` is refused with
+    /// `dns_not_enabled`.
+    ///
+    /// `options` carries the server ports and timeouts; production
+    /// callers pass [`DnsServerOptions::default`] (plain DNS on
+    /// port 53). When `options.socket_hook` is `None`, the daemon
+    /// installs its fwmark hook, which stamps the active TUN's
+    /// `fwmark` on upstream sockets while the TUN captures the
+    /// default route. A caller-supplied hook replaces it entirely.
+    ///
+    /// Binding a privileged port (below 1024) additionally needs
+    /// `CAP_NET_BIND_SERVICE`; see
+    /// `contrib/systemd/corsax-netd.service`.
+    pub fn set_dns_hosting(
+        &mut self,
+        listen_addr: SocketAddr,
+        config: DnsConfig,
+        options: DnsServerOptions,
+    ) {
+        self.dns_hosting = Some(DnsHosting {
+            listen_addr,
+            config,
+            options,
+        });
+    }
+
+    /// Returns the requested DNS listen address, if DNS hosting
+    /// was enabled with [`NetdDaemon::set_dns_hosting`]. The
+    /// address a `0` port was actually bound to is reported by
+    /// `Status` once the daemon is running.
+    #[must_use]
+    pub fn dns_listen_addr(&self) -> Option<SocketAddr> {
+        self.dns_hosting.as_ref().map(|hosting| hosting.listen_addr)
+    }
+
+    /// Returns a snapshot of the hosted DNS server's current
+    /// state, for `Status` responses.
+    fn dns_status_snapshot(&self) -> Option<NetdDnsStatus> {
+        self.shared.dns_handle().map(|handle| {
+            // One watch snapshot for both fields: separate
+            // `config()`/`upstream_path()` borrows could pair a
+            // config with a path that never coexisted.
+            let state = handle.state();
+            NetdDnsStatus::new(
+                handle.local_addr(),
+                state.config,
+                backend_path_to_wire(state.upstream_path),
+            )
+        })
+    }
+
     /// Returns the socket path this daemon serves.
     #[must_use]
     pub fn socket_path(&self) -> &Path {
@@ -368,17 +581,39 @@ impl NetdDaemon {
     ///
     /// Returns [`NetdDaemonError`] when the socket path cannot be
     /// prepared, is already serving, cannot be bound, or cannot be
-    /// chmodded. Per-connection failures are logged and answered
-    /// to the peer; they do not fail the daemon.
+    /// chmodded, or when DNS hosting was requested but the DNS
+    /// server cannot bind or its initial config is invalid.
+    /// Per-connection failures are logged and answered to the
+    /// peer; they do not fail the daemon.
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<(), NetdDaemonError> {
         let daemon = Arc::new(self);
-        let (listener, identity) = bind_listener(&daemon)?;
+
+        // Bind hosted DNS before the control socket: a daemon
+        // that cannot start DNS (bad address, invalid initial
+        // config) must fail loudly instead of serving TUN
+        // requests with no resolver behind them. The server then
+        // runs for the daemon's whole lifetime, across TUN
+        // open/close cycles, in Direct mode until SetDns says
+        // otherwise.
+        let (mut dns_shutdown_tx, mut dns_task) = start_dns_hosting(&daemon).await?;
+
+        let (listener, identity) = match bind_listener(&daemon) {
+            Ok(bound) => bound,
+            Err(error) => {
+                // Nothing was served yet, but the DNS server is
+                // already bound and running: stop it before
+                // reporting the startup failure.
+                stop_dns_server(&mut dns_shutdown_tx, &mut dns_task).await;
+                return Err(error);
+            }
+        };
 
         let mut handlers = tokio::task::JoinSet::new();
         loop {
             if *shutdown.borrow() {
                 break;
             }
+            reap_finished_dns_server(&daemon, &mut dns_shutdown_tx, &mut dns_task).await;
             tokio::select! {
                 // `changed()` (unlike `wait_for`) yields no lock
                 // guard, keeping this future `Send` for `tokio::spawn`.
@@ -388,6 +623,9 @@ impl NetdDaemon {
                     debug!("netd shutdown requested");
                     break;
                 }
+                // Periodic wake-up so the liveness check above
+                // runs even on an otherwise idle daemon.
+                _tick = tokio::time::sleep(DNS_LIVENESS_POLL_INTERVAL) => {}
                 accepted = listener.accept() => {
                     match accepted {
                         Ok((stream, _peer_addr)) => {
@@ -465,11 +703,233 @@ impl NetdDaemon {
             warn!("timed out waiting for netd handlers to finish during shutdown; detaching them");
             drop(handlers);
         }
+        // Handlers are joined (or detached past their bound — a
+        // detached handler's late SetDns then fails against the
+        // stopped server): stop the hosted DNS server and await
+        // it, so its listeners are released before `run` returns.
+        stop_dns_server(&mut dns_shutdown_tx, &mut dns_task).await;
         drop(listener);
         remove_socket_file(&daemon.socket_path, Some(identity));
         info!("corsax-netd stopped");
         Ok(())
     }
+}
+
+/// Converts a wire upstream path into the DNS server's path type.
+///
+/// Everything that is not `Socks5` — `Direct`, plus any unknown
+/// future wire variant (which a current client cannot produce:
+/// serde rejects unknown tags first) — falls back to the
+/// always-safe direct path rather than guessing.
+fn wire_path_to_backend(path: NetdDnsUpstreamPath) -> corsax_dns::DnsUpstreamPath {
+    match path {
+        NetdDnsUpstreamPath::Socks5(addr) => corsax_dns::DnsUpstreamPath::Socks5(addr),
+        _ => corsax_dns::DnsUpstreamPath::Direct,
+    }
+}
+
+/// Converts the DNS server's path type into its wire mirror.
+///
+/// A future backend path with no wire representation is reported
+/// as `Direct`; current backends have no such path.
+fn backend_path_to_wire(path: corsax_dns::DnsUpstreamPath) -> NetdDnsUpstreamPath {
+    match path {
+        corsax_dns::DnsUpstreamPath::Socks5(addr) => NetdDnsUpstreamPath::Socks5(addr),
+        _ => NetdDnsUpstreamPath::Direct,
+    }
+}
+
+/// Signals the hosted DNS server (if running) to shut down and
+/// awaits its task, bounded by [`HANDLER_JOIN_TIMEOUT`]; failures
+/// are logged, never propagated, because callers are already on
+/// shutdown or startup-failure paths.
+async fn stop_dns_server(
+    shutdown_tx: &mut Option<watch::Sender<bool>>,
+    task: &mut Option<tokio::task::JoinHandle<Result<(), DnsError>>>,
+) {
+    if let Some(shutdown_tx) = shutdown_tx.take()
+        && let Err(error) = shutdown_tx.send(true)
+    {
+        debug!(%error, "hosted DNS server was already stopping");
+    }
+    if let Some(task) = task.take() {
+        match tokio::time::timeout(HANDLER_JOIN_TIMEOUT, task).await {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => {
+                warn!(%error, "hosted DNS server stopped with an error");
+            }
+            Ok(Err(error)) => {
+                warn!(%error, "hosted DNS server task failed to join");
+            }
+            Err(_elapsed) => {
+                warn!("timed out waiting for hosted DNS server to stop; detaching it");
+            }
+        }
+    }
+}
+
+/// Reaps the hosted DNS server task if it ended unexpectedly
+/// while the daemon keeps serving: logs loudly, clears the
+/// recorded handle so `Status` stops reporting the dead server
+/// as live, and awaits the task so its outcome is logged. A
+/// no-op while the task is still running (or absent).
+async fn reap_finished_dns_server(
+    daemon: &NetdDaemon,
+    shutdown_tx: &mut Option<watch::Sender<bool>>,
+    task: &mut Option<tokio::task::JoinHandle<Result<(), DnsError>>>,
+) {
+    if task
+        .as_ref()
+        .is_some_and(tokio::task::JoinHandle::is_finished)
+    {
+        error!("hosted DNS server ended unexpectedly; clearing its handle");
+        *daemon.shared.lock_dns_handle() = None;
+        stop_dns_server(shutdown_tx, task).await;
+    }
+}
+
+/// Binds the hosted DNS server (when requested) in `Direct` mode
+/// with the initial config, records its handle for handlers, and
+/// spawns its run task, returning the shutdown sender and task
+/// for [`stop_dns_server`]. With DNS hosting disabled both are
+/// `None`.
+///
+/// # Errors
+///
+/// Returns [`NetdDaemonError::DnsBind`] when the listener cannot
+/// be bound or the initial config fails the DNS server's
+/// validation.
+async fn start_dns_hosting(
+    daemon: &NetdDaemon,
+) -> Result<
+    (
+        Option<watch::Sender<bool>>,
+        Option<tokio::task::JoinHandle<Result<(), DnsError>>>,
+    ),
+    NetdDaemonError,
+> {
+    let Some(hosting) = &daemon.dns_hosting else {
+        return Ok((None, None));
+    };
+    if !hosting.listen_addr.ip().is_loopback() {
+        warn!(
+            dns_listen = %hosting.listen_addr,
+            "hosting DNS on a non-loopback address exposes an unauthenticated DNS forwarder there"
+        );
+    }
+    let mut options = hosting.options.clone();
+    if options.socket_hook.is_none() {
+        options.socket_hook = Some(Arc::new(FwmarkSocketHook {
+            backend: Arc::clone(&daemon.backend),
+            fwmark: Arc::clone(&daemon.shared.dns_fwmark),
+        }));
+    } else {
+        warn!(
+            "a caller-supplied DNS socket hook replaces the daemon's fwmark hook; \
+             Direct upstream DNS sockets will not be SO_MARKed for loop prevention"
+        );
+    }
+    let server = DnsServer::bind(
+        hosting.listen_addr,
+        DnsRoutingState::new(hosting.config.clone(), corsax_dns::DnsUpstreamPath::Direct),
+        options,
+    )
+    .await
+    .map_err(|source| NetdDaemonError::DnsBind {
+        addr: hosting.listen_addr,
+        source,
+    })?;
+    let handle = server.handle();
+    info!(
+        dns_listen = %handle.local_addr(),
+        "corsax-netd hosted DNS listening in Direct mode"
+    );
+    *daemon.shared.lock_dns_handle() = Some(handle);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let task = tokio::spawn(server.run(shutdown_rx));
+    Ok((Some(shutdown_tx), Some(task)))
+}
+
+/// Returns the safe default DNS configuration used when
+/// `--dns-listen` is given without `--dns-config`: plain DNS over
+/// the `nameserver` addresses from `/etc/resolv.conf` when that
+/// file yields any, falling back to Cloudflare's and Google's
+/// public resolvers. The result always binds successfully, unlike
+/// the domain default (`System` mode), which the DNS server
+/// rejects by design.
+#[must_use]
+pub fn default_dns_config() -> DnsConfig {
+    let contents = std::fs::read_to_string("/etc/resolv.conf").ok();
+    dns_config_from_resolv_conf(contents.as_deref())
+}
+
+/// Builds the default config from optional `resolv.conf` contents;
+/// see [`default_dns_config`].
+fn dns_config_from_resolv_conf(resolv_conf: Option<&str>) -> DnsConfig {
+    let servers = resolv_conf
+        .map(parse_resolv_conf_nameservers)
+        .filter(|servers| !servers.is_empty())
+        .unwrap_or_else(|| {
+            vec![
+                IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            ]
+        });
+    let mut config = DnsConfig::default();
+    config.mode = DnsMode::Plain;
+    config.servers = servers;
+    config
+}
+
+/// Parses `nameserver` addresses from `resolv.conf` contents, in
+/// order, with duplicates removed. Comments (`#` and `;`) and all
+/// other directives are ignored; unparsable values are skipped.
+fn parse_resolv_conf_nameservers(contents: &str) -> Vec<IpAddr> {
+    let mut servers: Vec<IpAddr> = Vec::new();
+    for line in contents.lines() {
+        let line = line.split(['#', ';']).next().unwrap_or_default().trim();
+        let mut fields = line.split_whitespace();
+        if fields.next() != Some("nameserver") {
+            continue;
+        }
+        if let Some(value) = fields.next()
+            && let Ok(addr) = value.parse::<IpAddr>()
+            && !servers.contains(&addr)
+        {
+            servers.push(addr);
+        }
+    }
+    servers
+}
+
+/// Loads a [`DnsConfig`] from the JSON file at `path` (the
+/// `--dns-config` file format).
+///
+/// Unknown JSON fields are ignored (`DnsConfig` does not deny
+/// them): a misspelled field name therefore fails only when the
+/// resulting config is unusable (for example no servers), not at
+/// parse time. Double-check field names against `DnsConfig`
+/// (`mode`, `servers`, `endpoint`, `enable_ipv6`) when a file
+/// behaves unexpectedly.
+///
+/// # Errors
+///
+/// Returns [`NetdDaemonError::DnsConfigRead`] when the file cannot
+/// be read and [`NetdDaemonError::DnsConfigParse`] when its
+/// contents are not a valid `DnsConfig`. Semantic validity (for
+/// example no usable servers) is checked when the DNS server
+/// binds.
+pub fn load_dns_config_file(path: impl AsRef<Path>) -> Result<DnsConfig, NetdDaemonError> {
+    let path = path.as_ref();
+    let contents =
+        std::fs::read_to_string(path).map_err(|source| NetdDaemonError::DnsConfigRead {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    serde_json::from_str(&contents).map_err(|source| NetdDaemonError::DnsConfigParse {
+        path: path.to_path_buf(),
+        source,
+    })
 }
 
 /// Prepares the socket path, binds the listener, and applies
@@ -812,6 +1272,65 @@ fn finish_opening(shared: &SharedState, owner: u64) {
     }
 }
 
+/// Clears the fwmark cell the DNS socket hook reads, so upstream
+/// DNS sockets stop being marked (no TUN captures traffic anymore).
+fn clear_dns_fwmark(shared: &SharedState) {
+    shared.dns_fwmark.store(0, Ordering::SeqCst);
+}
+
+/// Reverts the hosted DNS server's upstream path to `Direct` and
+/// forgets which connection applied a `Socks5` path.
+///
+/// This is the safety fallback that keeps system DNS from
+/// deadlocking on a closed SOCKS5 port: it runs whenever the TUN
+/// is torn down (close, owner disconnect), because the exit proxy
+/// the path points at usually dies with the tunnel. The resolver
+/// config is kept — only the path reverts. A failed revert (the
+/// just-applied config somehow no longer validates over `Direct`)
+/// is logged loudly rather than propagated: the previous path
+/// stays in effect and `Status` keeps reporting it truthfully.
+///
+/// The caller must hold the state lock: clearing the Socks5-owner
+/// record and publishing `Direct` are then atomic against
+/// `SetDns` (which takes the same lock across its update), so a
+/// `Socks5` applied concurrently with a teardown can neither land
+/// after the revert (aiming DNS at a dead proxy) nor leave a stale
+/// owner record against a `Direct` path. Lock order is state →
+/// DNS update lock; no path takes them in reverse.
+fn revert_dns_to_direct_locked(shared: &SharedState, state: &mut DaemonState) {
+    state.dns_socks_owner = None;
+    let Some(handle) = shared.dns_handle() else {
+        return;
+    };
+    if matches!(handle.upstream_path(), corsax_dns::DnsUpstreamPath::Direct) {
+        return;
+    }
+    match handle.set_upstream_path(corsax_dns::DnsUpstreamPath::Direct) {
+        Ok(()) => info!("hosted DNS upstream reverted to Direct after TUN teardown"),
+        Err(error) => {
+            warn!(%error, "failed to revert hosted DNS upstream to Direct after TUN teardown");
+        }
+    }
+}
+
+/// Reverts the hosted path to `Direct`; see
+/// [`revert_dns_to_direct_locked`].
+fn revert_dns_to_direct(shared: &SharedState) {
+    let mut state = shared.lock_state();
+    revert_dns_to_direct_locked(shared, &mut state);
+}
+
+/// Reverts the hosted path to `Direct` when `owner` was the
+/// connection that applied the current `Socks5` path (its
+/// disconnect may have taken the proxy down). The check and the
+/// revert happen under one state-lock hold.
+fn revert_dns_for_socks_owner(shared: &SharedState, owner: u64) {
+    let mut state = shared.lock_state();
+    if state.dns_socks_owner == Some(owner) {
+        revert_dns_to_direct_locked(shared, &mut state);
+    }
+}
+
 /// Marks shutdown, then tears down the active session, if any, and
 /// logs the outcome. A session still being opened is left to its
 /// opener, which sees `shutting_down` at publish time and rolls
@@ -821,22 +1340,44 @@ fn rollback_active(shared: &SharedState) {
         let mut state = shared.lock_state();
         state.shutting_down = true;
     }
-    if let Some((owner, mut session)) = begin_teardown(shared, None) {
-        if let Err(error) = session.teardown() {
-            warn!(%error, "failed to roll back active TUN during cleanup");
+    match begin_teardown(shared, None) {
+        Some((owner, mut session)) => {
+            if let Err(error) = session.teardown() {
+                warn!(%error, "failed to roll back active TUN during cleanup");
+            }
+            // Teardown first (routes stay live while they are
+            // being removed), then stop marking and revert DNS,
+            // and only then free the slot: an opener can never
+            // publish into the window and have its mark stomped.
+            clear_dns_fwmark(shared);
+            revert_dns_to_direct(shared);
+            finish_teardown(shared, owner);
         }
-        finish_teardown(shared, owner);
+        None => clear_dns_fwmark(shared),
     }
 }
 
-/// Tears down the active session only when `owner` owns it.
-fn rollback_owned(shared: &SharedState, owner: u64) {
-    if let Some((_, mut session)) = begin_teardown(shared, Some(owner)) {
-        if let Err(error) = session.teardown() {
+/// Tears down the active session only when `owner` owns it,
+/// returning whether a session was taken (torn down above).
+fn rollback_owned(shared: &SharedState, owner: u64) -> bool {
+    let Some((_, mut session)) = begin_teardown(shared, Some(owner)) else {
+        return false;
+    };
+    let torn_down = match session.teardown() {
+        Ok(()) => true,
+        Err(error) => {
             warn!(%error, "failed to roll back TUN after client disconnect");
+            false
         }
-        finish_teardown(shared, owner);
+    };
+    if torn_down {
+        // Still `Closing`, so no new TUN can publish yet: stop
+        // marking and revert DNS before the slot is freed.
+        clear_dns_fwmark(shared);
+        revert_dns_to_direct(shared);
     }
+    finish_teardown(shared, owner);
+    true
 }
 
 /// Verifies the peer of `stream` against the daemon's allowed uid
@@ -985,7 +1526,15 @@ fn handle_connection(daemon: &Arc<NetdDaemon>, stream: &UnixStream, owner: u64) 
     }
 
     // A disconnecting owner must not leak its TUN or routes.
-    rollback_owned(&daemon.shared, owner);
+    // `rollback_owned` already cleared the fwmark and reverted
+    // DNS when it tore the TUN down (see `revert_dns_to_direct`).
+    let was_tun_owner = rollback_owned(&daemon.shared, owner);
+    if !was_tun_owner {
+        // No TUN was ours to tear down, but this connection may
+        // have been the one that pointed DNS at its SOCKS5 proxy:
+        // going away may have taken that proxy down with it.
+        revert_dns_for_socks_owner(&daemon.shared, owner);
+    }
 }
 
 /// Executes one decoded request and builds its response.
@@ -1016,8 +1565,16 @@ fn dispatch(
                     TunState::Active { session, .. } => NetdStatus::from_config(session.config()),
                 }
             };
+            let status = status.with_dns(daemon.dns_status_snapshot());
             (NetdResponse::Status { status }, None)
         }
+        NetdRequest::SetDns {
+            config,
+            upstream_path,
+        } => (
+            dispatch_set_dns(daemon, owner, config, *upstream_path),
+            None,
+        ),
         _ => (
             error_response(
                 ERROR_CODE_INVALID_REQUEST,
@@ -1026,6 +1583,26 @@ fn dispatch(
             None,
         ),
     }
+}
+
+/// Arms the DNS socket hook for a TUN being published as active:
+/// while the TUN captures the default route, its `fwmark` is what
+/// the hook stamps on Direct upstream DNS sockets so they bypass
+/// the tunnel. Called with the state lock held, in the same hold
+/// that publishes the TUN, so a Direct query arriving right after
+/// publish is already marked (never sent unmarked into the
+/// just-installed tunnel) and a shutdown rollback intervening
+/// afterwards clears it again. A TUN that does not capture the
+/// default route installs no fwmark rule, so its mark is 0.
+fn arm_dns_fwmark(daemon: &NetdDaemon, config: &TunSetupConfig) {
+    daemon.shared.dns_fwmark.store(
+        if config.install_default_route {
+            config.fwmark
+        } else {
+            0
+        },
+        Ordering::SeqCst,
+    );
 }
 
 /// Handles `OpenTun`: exclusive single active TUN, owned by the
@@ -1107,6 +1684,9 @@ fn dispatch_open(
                 owner,
                 session: published,
             };
+            // Arm the DNS socket hook in the same lock hold that
+            // publishes the TUN (see `arm_dns_fwmark`).
+            arm_dns_fwmark(daemon, config);
             None
         } else {
             if reserved {
@@ -1180,13 +1760,28 @@ fn dispatch_close(daemon: &NetdDaemon, owner: u64) -> (NetdResponse, Option<std:
             None,
         );
     };
+    let mut torn_down = false;
     let response = match session.teardown() {
-        Ok(()) => NetdResponse::TunClosed,
+        Ok(()) => {
+            torn_down = true;
+            NetdResponse::TunClosed
+        }
         Err(error) => {
             warn!(%error, "TUN teardown reported an error on close_tun");
             backend_error_response(&error)
         }
     };
+    if torn_down {
+        // The tunnel (and usually the exit proxy behind it) is
+        // gone: stop marking DNS sockets and point DNS back at
+        // the direct path before answering, so a resolver query
+        // racing this response never hits a dead SOCKS5 port.
+        // This happens while the slot is still `Closing`, so a
+        // new `OpenTun` cannot publish (and arm its own mark)
+        // into the window and then be stomped by this handler.
+        clear_dns_fwmark(&daemon.shared);
+        revert_dns_to_direct(&daemon.shared);
+    }
     finish_teardown(&daemon.shared, owner);
     (response, None)
 }
@@ -1213,6 +1808,79 @@ fn dispatch_protect(
     match daemon.backend.protect_socket(fd.as_fd(), fwmark) {
         Ok(()) => NetdResponse::SocketProtected { fwmark },
         Err(error) => backend_error_response(&error),
+    }
+}
+
+/// Handles `SetDns`: atomically applies a resolver config and an
+/// upstream path to the hosted DNS server, which was validated at
+/// its peer-credential check before dispatch (the same
+/// `SO_PEERCRED` authorization as `OpenTun`/`CloseTun`).
+///
+/// A rejected config (the DNS server's own validation: `System`
+/// mode, no usable servers, a mode the path cannot carry) leaves
+/// the running configuration untouched and answers
+/// `invalid_config`. The applying connection is remembered while
+/// the path is `Socks5` so its disconnect can revert the path
+/// (see [`revert_dns_to_direct`]).
+fn dispatch_set_dns(
+    daemon: &NetdDaemon,
+    owner: u64,
+    config: &DnsConfig,
+    upstream_path: NetdDnsUpstreamPath,
+) -> NetdResponse {
+    // The state guard is held across the update and the owner
+    // bookkeeping: a concurrent TUN-teardown revert (which takes
+    // the same lock in `revert_dns_to_direct_locked`) can then
+    // neither be overwritten by this update nor leave a stale
+    // owner record behind. Early returns drop the guard.
+    let mut state = daemon.shared.lock_state();
+    if state.shutting_down {
+        return error_response(
+            ERROR_CODE_SHUTTING_DOWN,
+            "daemon is shutting down".to_owned(),
+        );
+    }
+    let Some(handle) = daemon.shared.dns_handle() else {
+        // Hosting asked for but no live handle: the DNS task
+        // ended and was reaped (handlers only run after a
+        // successful bind). Hosting never requested is the
+        // operator-facing `dns_not_enabled`.
+        return if daemon.dns_hosting.is_some() {
+            error_response(
+                ERROR_CODE_BACKEND_ERROR,
+                "hosted DNS server is no longer running".to_owned(),
+            )
+        } else {
+            error_response(
+                ERROR_CODE_DNS_NOT_ENABLED,
+                "DNS hosting is not enabled on this daemon (start it with --dns-listen)".to_owned(),
+            )
+        };
+    };
+    let new_state = DnsRoutingState::new(config.clone(), wire_path_to_backend(upstream_path));
+    if let Err(error) = handle.update_state(new_state) {
+        return if matches!(error, DnsError::RoutingChannelClosed) {
+            error_response(
+                ERROR_CODE_BACKEND_ERROR,
+                format!("hosted DNS server is no longer running: {error}"),
+            )
+        } else {
+            error_response(
+                ERROR_CODE_INVALID_CONFIG,
+                format!("invalid DNS configuration: {error}"),
+            )
+        };
+    }
+    state.dns_socks_owner = match upstream_path {
+        NetdDnsUpstreamPath::Socks5(_) => Some(owner),
+        _ => None,
+    };
+    // One snapshot for the reply (see `dns_status_snapshot`): the
+    // client strict-matches both fields against its request.
+    let applied = handle.state();
+    NetdResponse::DnsUpdated {
+        config: applied.config,
+        upstream_path: backend_path_to_wire(applied.upstream_path),
     }
 }
 
@@ -1265,5 +1933,121 @@ mod tests {
             ),
             "expected MissingSocketGid, got {error:?}"
         );
+    }
+
+    #[test]
+    fn resolv_conf_nameservers_are_parsed_in_order_with_dedup() {
+        let contents = "\
+            # a comment\n\
+            nameserver 192.0.2.53\n\
+            search example.test\n\
+            nameserver 2606:4700:4700::1111 # trailing comment\n\
+            nameserver 192.0.2.53\n\
+            nameserver not-an-ip\n\
+            options edns0 ; semicolon comment\n\
+            ;full-line semicolon comment\n\
+            nameserver\n";
+        assert_eq!(
+            parse_resolv_conf_nameservers(contents),
+            vec![
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53)),
+                IpAddr::V6(std::net::Ipv6Addr::new(
+                    0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111
+                )),
+            ]
+        );
+        assert_eq!(parse_resolv_conf_nameservers(""), Vec::<IpAddr>::new());
+        assert_eq!(
+            parse_resolv_conf_nameservers("search x.test\n"),
+            Vec::<IpAddr>::new()
+        );
+    }
+
+    #[test]
+    fn default_dns_config_uses_resolv_conf_then_public_fallback() {
+        let from_file = dns_config_from_resolv_conf(Some("nameserver 192.0.2.53\n"));
+        assert_eq!(from_file.mode, DnsMode::Plain);
+        assert_eq!(
+            from_file.servers,
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))]
+        );
+        assert!(from_file.enable_ipv6);
+
+        for contents in [None, Some(""), Some("search only.test\n")] {
+            let fallback = dns_config_from_resolv_conf(contents);
+            assert_eq!(fallback.mode, DnsMode::Plain);
+            assert_eq!(
+                fallback.servers,
+                vec![
+                    IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+                    IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+                ],
+                "contents {contents:?} should fall back to public resolvers"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_upstream_path_conversions_round_trip() {
+        let socks: SocketAddr = "127.0.0.1:1080".parse().expect("addr parses");
+        assert_eq!(
+            wire_path_to_backend(NetdDnsUpstreamPath::Direct),
+            corsax_dns::DnsUpstreamPath::Direct
+        );
+        assert_eq!(
+            wire_path_to_backend(NetdDnsUpstreamPath::Socks5(socks)),
+            corsax_dns::DnsUpstreamPath::Socks5(socks)
+        );
+        assert_eq!(
+            backend_path_to_wire(corsax_dns::DnsUpstreamPath::Direct),
+            NetdDnsUpstreamPath::Direct
+        );
+        assert_eq!(
+            backend_path_to_wire(corsax_dns::DnsUpstreamPath::Socks5(socks)),
+            NetdDnsUpstreamPath::Socks5(socks)
+        );
+    }
+
+    /// Counter keeping temporary DNS-config files unique.
+    static DNS_CONFIG_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    #[test]
+    fn load_dns_config_file_reads_valid_json_and_reports_bad_files() {
+        let ordinal = DNS_CONFIG_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = std::env::temp_dir().join(format!(
+            "corsax-netd-dns-config-{}-{ordinal}.json",
+            std::process::id()
+        ));
+        let write = |contents: &str| {
+            std::fs::write(&path, contents).expect("dns config fixture should write");
+        };
+
+        write(r#"{"mode":"plain","servers":["192.0.2.53"],"endpoint":null,"enable_ipv6":false}"#);
+        let config = load_dns_config_file(&path).expect("valid dns config should load");
+        assert_eq!(config.mode, DnsMode::Plain);
+        assert_eq!(
+            config.servers,
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 53))]
+        );
+        assert!(!config.enable_ipv6);
+
+        write("this is not json");
+        let error = load_dns_config_file(&path).expect_err("garbage should be a parse error");
+        assert!(
+            matches!(error, NetdDaemonError::DnsConfigParse { .. }),
+            "expected DnsConfigParse, got {error:?}"
+        );
+
+        let missing = path.with_extension("missing.json");
+        let error =
+            load_dns_config_file(&missing).expect_err("missing file should be a read error");
+        assert!(
+            matches!(error, NetdDaemonError::DnsConfigRead { .. }),
+            "expected DnsConfigRead, got {error:?}"
+        );
+
+        match std::fs::remove_file(&path) {
+            Ok(()) | Err(_) => {}
+        }
     }
 }

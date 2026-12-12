@@ -36,6 +36,7 @@ pedantic = "warn"
 [workspace.dependencies]
 clap = { version = "4.6.10", features = ["derive"] }
 corsax-core = { path = "crates/corsax-core" }
+corsax-dns = { path = "crates/corsax-dns" }
 corsax-domain = { path = "crates/corsax-domain" }
 corsax-net = { path = "crates/corsax-net" }
 corsax-plugin-sdk = { path = "crates/corsax-plugin-sdk" }

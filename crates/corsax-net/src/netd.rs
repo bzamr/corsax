@@ -33,11 +33,21 @@
 //! every connecting peer with `SO_PEERCRED` before serving requests
 //! (see ADR-002). This client is Unix-only and synchronous; async
 //! callers can run it with `spawn_blocking`.
+//!
+//! The daemon may also host the always-on local DNS server (started
+//! with `--dns-listen`): [`NetdRequest::SetDns`] hot-swaps its
+//! resolver configuration and upstream path ([`DnsUpstreamPath::Direct`]
+//! while the tunnel is down, [`DnsUpstreamPath::Socks5`] while it is
+//! up), and [`NetdStatus::dns`] reports the hosted state. The path
+//! type here is the wire mirror of the DNS crate's routing path;
+//! keeping it local keeps this crate free of the DNS server's
+//! transport dependencies, and the daemon converts between the two.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use corsax_domain::DnsConfig;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 
@@ -85,6 +95,9 @@ pub const ERROR_CODE_BACKEND_ERROR: &str = "backend_error";
 /// Daemon error code for a request refused because the daemon is
 /// shutting down.
 pub const ERROR_CODE_SHUTTING_DOWN: &str = "shutting_down";
+/// Daemon error code for `SetDns` when the daemon was not started
+/// with DNS hosting enabled (no `--dns-listen`).
+pub const ERROR_CODE_DNS_NOT_ENABLED: &str = "dns_not_enabled";
 
 /// Longest tolerated interface name (Linux `IFNAMSIZ` minus the NUL).
 const MAX_INTERFACE_NAME_LEN: usize = 15;
@@ -482,6 +495,61 @@ fn parse_bypass_cidr(cidr: &str) -> Result<(Ipv4Addr, u8), NetdError> {
     Ok((network, prefix_len))
 }
 
+/// Path a hosted-DNS query takes from the daemon to its upstream
+/// resolvers, as carried on the wire.
+///
+/// This is the IPC mirror of the DNS server's routing path: it is
+/// defined here so this crate does not depend on the DNS server
+/// crate (and its TLS/QUIC transports). The daemon converts between
+/// the two representations; [`DnsUpstreamPath::Socks5`] tunnels the
+/// query through the exit proxy's local SOCKS5 listener so no DNS
+/// traffic leaks outside the tunnel while the VPN is up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum DnsUpstreamPath {
+    /// Connect to upstream resolvers directly.
+    Direct,
+    /// Tunnel queries through the SOCKS5 proxy listening at this
+    /// address.
+    Socks5(SocketAddr),
+}
+
+impl Default for DnsUpstreamPath {
+    /// Defaults to [`DnsUpstreamPath::Direct`].
+    fn default() -> Self {
+        Self::Direct
+    }
+}
+
+/// Snapshot of the daemon's hosted DNS server, reported in
+/// [`NetdStatus::dns`] and carried nowhere else: [`NetdResponse::DnsUpdated`]
+/// echoes only the applied config and path, and the listen address
+/// is learned from [`NetdStatus`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(deny_unknown_fields)]
+pub struct NetdDnsStatus {
+    /// Address the DNS server listens on (UDP and TCP).
+    pub listen_addr: SocketAddr,
+    /// Resolver configuration currently applied.
+    pub config: DnsConfig,
+    /// Upstream path currently applied.
+    pub upstream_path: DnsUpstreamPath,
+}
+
+impl NetdDnsStatus {
+    /// Creates a DNS snapshot from its parts.
+    #[must_use]
+    pub fn new(listen_addr: SocketAddr, config: DnsConfig, upstream_path: DnsUpstreamPath) -> Self {
+        Self {
+            listen_addr,
+            config,
+            upstream_path,
+        }
+    }
+}
+
 /// One request from the Host to `corsax-netd`.
 ///
 /// Serialized adjacently tagged (`{"type": ..., "payload": ...}`).
@@ -513,6 +581,20 @@ pub enum NetdRequest {
     /// Report the daemon's active TUN state.
     #[serde(rename = "status")]
     Status,
+    /// Hot-swap the hosted DNS server's resolver configuration and
+    /// upstream path without rebinding its listener. Requires the
+    /// daemon to have been started with `--dns-listen`; when the
+    /// TUN is successfully closed (or its owner disconnects,
+    /// tearing it down) the daemon automatically reverts the
+    /// upstream path to [`DnsUpstreamPath::Direct`], keeping the
+    /// applied config.
+    #[serde(rename = "set_dns")]
+    SetDns {
+        /// Resolver configuration to apply.
+        config: DnsConfig,
+        /// Upstream path to apply.
+        upstream_path: DnsUpstreamPath,
+    },
 }
 
 /// One response from `corsax-netd` to a [`NetdRequest`].
@@ -545,6 +627,14 @@ pub enum NetdResponse {
         /// Snapshot of the active TUN, if any.
         status: NetdStatus,
     },
+    /// The hosted DNS configuration and upstream path were applied.
+    #[serde(rename = "dns_updated")]
+    DnsUpdated {
+        /// Resolver configuration now applied.
+        config: DnsConfig,
+        /// Upstream path now applied.
+        upstream_path: DnsUpstreamPath,
+    },
     /// The request failed; `code` is stable for programmatic
     /// matching (see the `ERROR_CODE_*` constants).
     #[serde(rename = "error")]
@@ -558,6 +648,13 @@ pub enum NetdResponse {
 
 /// Snapshot of the daemon's TUN state, returned by
 /// [`NetdResponse::Status`].
+///
+/// Host and daemon ship in lockstep from one release. To keep
+/// that compatible in the common case, the `dns` field is omitted
+/// from the wire while hosting is disabled
+/// (`skip_serializing_if`), so a hosting-disabled daemon still
+/// answers status a pre-DNS client can decode; a hosting-enabled
+/// daemon requires a same-version client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(deny_unknown_fields)]
@@ -578,6 +675,11 @@ pub struct NetdStatus {
     pub fwmark_table: Option<u32>,
     /// Whether the default route is captured into the TUN.
     pub install_default_route: bool,
+    /// Hosted DNS state, when the daemon was started with DNS
+    /// hosting enabled; `None` when it was not (or, for peers from
+    /// an older daemon, when the field is absent on the wire).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<NetdDnsStatus>,
 }
 
 impl NetdStatus {
@@ -592,6 +694,7 @@ impl NetdStatus {
             fwmark: None,
             fwmark_table: None,
             install_default_route: false,
+            dns: None,
         }
     }
 
@@ -606,7 +709,16 @@ impl NetdStatus {
             fwmark: Some(config.fwmark),
             fwmark_table: Some(config.fwmark_table),
             install_default_route: config.install_default_route,
+            dns: None,
         }
+    }
+
+    /// Returns this status with its hosted-DNS snapshot attached
+    /// (or cleared, when `dns` is `None`).
+    #[must_use]
+    pub fn with_dns(mut self, dns: Option<NetdDnsStatus>) -> Self {
+        self.dns = dns;
+        self
     }
 }
 
@@ -1011,6 +1123,54 @@ impl NetdClient {
         }
     }
 
+    /// Asks the daemon to hot-swap its hosted DNS server to
+    /// `config` over `upstream_path`, without rebinding the DNS
+    /// listener. The typical sequence is
+    /// [`DnsUpstreamPath::Socks5`] once the exit proxy is up and
+    /// [`DnsUpstreamPath::Direct`] when it goes away; the daemon
+    /// also reverts to `Direct` itself when the TUN it owns is
+    /// closed or its owner disconnects, so system DNS never points
+    /// at a dead SOCKS5 port.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetdError::Daemon`] with code
+    /// [`ERROR_CODE_DNS_NOT_ENABLED`] when the daemon was not
+    /// started with `--dns-listen`, with code
+    /// [`ERROR_CODE_INVALID_CONFIG`] when the daemon rejects the
+    /// configuration (for example `System` mode, no usable
+    /// servers, or a mode the path cannot carry), and with code
+    /// [`ERROR_CODE_UNAUTHORIZED`] when the caller is not
+    /// authorized.
+    pub fn set_dns(
+        &mut self,
+        config: &DnsConfig,
+        upstream_path: DnsUpstreamPath,
+    ) -> Result<(), NetdError> {
+        self.ensure_usable()?;
+        let (response, _) = self.request(
+            &NetdRequest::SetDns {
+                config: config.clone(),
+                upstream_path,
+            },
+            None,
+        )?;
+        match response {
+            NetdResponse::DnsUpdated {
+                config: applied_config,
+                upstream_path: applied_path,
+            } if applied_config == *config && applied_path == upstream_path => Ok(()),
+            NetdResponse::DnsUpdated {
+                config: applied_config,
+                upstream_path: applied_path,
+            } => self.protocol_failure(format!(
+                "daemon applied DNS config {applied_config:?} over {applied_path:?}, \
+                 expected {config:?} over {upstream_path:?}"
+            )),
+            other => self.protocol_failure(format!("unexpected response to set_dns: {other:?}")),
+        }
+    }
+
     /// Sends one request (optionally with a descriptor) and decodes
     /// the response, mapping daemon errors and enforcing that
     /// responses other than `TunOpened` carry no descriptors.
@@ -1292,6 +1452,14 @@ mod tests {
         tun.validate().expect("converted config should validate");
     }
 
+    /// Builds a DNS config pointing at one plain resolver.
+    fn dns_config() -> DnsConfig {
+        let mut config = DnsConfig::default();
+        config.mode = corsax_domain::DnsMode::Plain;
+        config.servers = vec![std::net::IpAddr::from(Ipv4Addr::new(192, 0, 2, 53))];
+        config
+    }
+
     #[test]
     fn request_and_response_frames_round_trip() {
         let request = NetdRequest::OpenTun {
@@ -1314,11 +1482,71 @@ mod tests {
             NetdResponse::TunOpened {
                 interface_name: "corsax-tun".to_owned(),
             },
+            NetdResponse::DnsUpdated {
+                config: dns_config(),
+                upstream_path: DnsUpstreamPath::Socks5(
+                    "127.0.0.1:1080".parse().expect("addr parses"),
+                ),
+            },
         ] {
             let frame = encode_frame(&response).expect("response should encode");
             let decoded: NetdResponse = decode_frame(&frame).expect("response should decode");
             assert_eq!(decoded, response);
         }
+    }
+
+    #[test]
+    fn set_dns_request_round_trips_both_paths() {
+        for upstream_path in [
+            DnsUpstreamPath::Direct,
+            DnsUpstreamPath::Socks5("127.0.0.1:1080".parse().expect("addr parses")),
+        ] {
+            let request = NetdRequest::SetDns {
+                config: dns_config(),
+                upstream_path,
+            };
+            let frame = encode_frame(&request).expect("request should encode");
+            let decoded: NetdRequest = decode_frame(&frame).expect("request should decode");
+            assert_eq!(decoded, request);
+        }
+        assert_eq!(DnsUpstreamPath::default(), DnsUpstreamPath::Direct);
+    }
+
+    #[test]
+    fn dns_upstream_path_json_uses_snake_case_tags() {
+        let direct = serde_json::to_string(&DnsUpstreamPath::Direct).expect("direct serializes");
+        assert_eq!(direct, "\"direct\"");
+        let socks5 = serde_json::to_string(&DnsUpstreamPath::Socks5(
+            "127.0.0.1:1080".parse().expect("addr parses"),
+        ))
+        .expect("socks5 serializes");
+        assert_eq!(socks5, "{\"socks5\":\"127.0.0.1:1080\"}");
+    }
+
+    #[test]
+    fn status_without_dns_field_decodes_as_no_dns_hosting() {
+        // Peers from a daemon that predates DNS hosting omit the
+        // field entirely; the client must still decode the status.
+        let status: NetdStatus = serde_json::from_str(
+            r#"{"active":false,"interface_name":null,"ipv4_cidr":null,"mtu":null,"fwmark":null,"fwmark_table":null,"install_default_route":false}"#,
+        )
+        .expect("dns-less status should decode");
+        assert_eq!(status.dns, None);
+    }
+
+    #[test]
+    fn status_with_dns_snapshot_round_trips() {
+        let status = NetdStatus::inactive().with_dns(Some(NetdDnsStatus::new(
+            "127.0.0.1:53".parse().expect("addr parses"),
+            dns_config(),
+            DnsUpstreamPath::Direct,
+        )));
+        let frame = encode_frame(&NetdResponse::Status {
+            status: status.clone(),
+        })
+        .expect("status should encode");
+        let decoded: NetdResponse = decode_frame(&frame).expect("status should decode");
+        assert_eq!(decoded, NetdResponse::Status { status });
     }
 
     #[test]

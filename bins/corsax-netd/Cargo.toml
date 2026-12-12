@@ -11,8 +11,10 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+corsax-dns.workspace = true
 corsax-net.workspace = true
 nix.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["signal", "rt-multi-thread"] }
 tracing.workspace = true

@@ -11,12 +11,14 @@
 //! rolls back any active TUN and removes the socket file (see
 //! ADR-002).
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use corsax_dns::{DnsConfig, DnsServerOptions};
 use corsax_net::netd::DEFAULT_SOCKET_PATH;
-use corsax_netd::NetdDaemon;
+use corsax_netd::{NetdDaemon, default_dns_config, load_dns_config_file};
 use tokio::sync::watch;
 use tracing::{error, warn};
 use tracing_subscriber::filter::LevelFilter;
@@ -50,6 +52,28 @@ struct Cli {
     /// use a dedicated group shared by the daemon and the client.
     #[arg(long, value_name = "GID")]
     allowed_gid: Option<u32>,
+    /// Address to host the always-on local DNS server on, for
+    /// example `127.0.0.1:53` (needs `CAP_NET_BIND_SERVICE` for
+    /// the privileged port; `127.0.0.1:0` picks an ephemeral one
+    /// and reports it via `Status`).
+    ///
+    /// When omitted, DNS hosting is disabled — existing
+    /// invocations are unaffected — and `SetDns` requests are
+    /// refused. When set, the server starts in `Direct` mode and
+    /// keeps running across TUN open/close cycles; an authorized
+    /// client hot-swaps it to SOCKS5 while the tunnel is up, and
+    /// the daemon reverts it to `Direct` when the tunnel
+    /// successfully closes.
+    #[arg(long, value_name = "SOCKET_ADDR")]
+    dns_listen: Option<SocketAddr>,
+    /// Path to a JSON `DnsConfig` file used as the initial DNS
+    /// configuration, overriding the safe default (plain DNS over
+    /// the system resolvers in `/etc/resolv.conf`, falling back
+    /// to public resolvers).
+    ///
+    /// Requires `--dns-listen`.
+    #[arg(long, value_name = "PATH", requires = "dns_listen")]
+    dns_config: Option<PathBuf>,
     /// Logging verbosity: off, error, warn, info, debug, or trace.
     #[arg(long, value_name = "LEVEL", default_value = "info")]
     log_level: String,
@@ -99,6 +123,28 @@ async fn run_app() -> ExitCode {
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH));
     let allowed_uid = cli.allowed_uid.unwrap_or_else(default_allowed_uid);
 
+    // Resolve DNS hosting up front: a config file that cannot be
+    // read or parsed is a loud startup failure before anything is
+    // bound. `DnsConfig` is named here only to type the resolved
+    // pair; the daemon re-validates it when the server binds.
+    let dns_hosting: Option<(SocketAddr, DnsConfig)> = match cli.dns_listen {
+        Some(listen_addr) => {
+            let config = match cli.dns_config {
+                Some(path) => match load_dns_config_file(&path) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        error!(%error, "failed to load DNS config file");
+                        eprintln!("error: {error}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => default_dns_config(),
+            };
+            Some((listen_addr, config))
+        }
+        None => None,
+    };
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let signal_task = tokio::spawn(async move {
         wait_for_shutdown_signal().await;
@@ -116,6 +162,9 @@ async fn run_app() -> ExitCode {
         }
     };
     daemon.set_allowed_gid(cli.allowed_gid);
+    if let Some((listen_addr, config)) = dns_hosting {
+        daemon.set_dns_hosting(listen_addr, config, DnsServerOptions::default());
+    }
     let result = daemon.run(shutdown_rx).await;
     signal_task.abort();
     match result {
@@ -211,5 +260,41 @@ mod tests {
         }
         assert_eq!(parse_log_level("verbose"), None);
         assert_eq!(parse_log_level(""), None);
+    }
+
+    #[test]
+    fn cli_dns_flags_parse_and_dns_config_requires_listen() {
+        let cli = Cli::try_parse_from(["corsax-netd", "--dns-listen", "127.0.0.1:5353"])
+            .expect("dns-listen alone should parse");
+        assert_eq!(
+            cli.dns_listen,
+            Some("127.0.0.1:5353".parse().expect("addr parses"))
+        );
+        assert_eq!(cli.dns_config, None);
+
+        let cli = Cli::try_parse_from([
+            "corsax-netd",
+            "--dns-listen",
+            "127.0.0.1:53",
+            "--dns-config",
+            "/etc/corsax/dns.json",
+        ])
+        .expect("dns-listen with dns-config should parse");
+        assert_eq!(cli.dns_config, Some(PathBuf::from("/etc/corsax/dns.json")));
+
+        // DNS hosting stays opt-in: without --dns-listen both
+        // flags are absent, and a config file alone is an error.
+        let cli = Cli::try_parse_from(["corsax-netd"]).expect("bare invocation should parse");
+        assert_eq!(cli.dns_listen, None);
+        assert_eq!(cli.dns_config, None);
+        assert!(
+            Cli::try_parse_from(["corsax-netd", "--dns-config", "/etc/corsax/dns.json"]).is_err(),
+            "dns-config without dns-listen should be rejected"
+        );
+
+        assert!(
+            Cli::try_parse_from(["corsax-netd", "--dns-listen", "not-an-addr"]).is_err(),
+            "a malformed dns-listen address should be rejected"
+        );
     }
 }

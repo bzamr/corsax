@@ -10,20 +10,24 @@
 use std::env;
 use std::fs;
 use std::io::Write as _;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::id;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use corsax_dns::{DnsConfig, DnsMode, DnsServerOptions};
 use corsax_net::{
-    NetdClient, NetdError, NetdRequest, NetdResponse, TunConfig, TunForwarder, TunSetupConfig,
-    decode_frame, encode_frame, recv_message, send_message,
+    DnsUpstreamPath, NetdClient, NetdDnsStatus, NetdError, NetdRequest, NetdResponse, TunConfig,
+    TunForwarder, TunSetupConfig, decode_frame, encode_frame, recv_message, send_message,
 };
 use corsax_netd::{BackendError, MockBackend, NetdDaemon, NetdDaemonError, TunBackend, TunSession};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
@@ -115,6 +119,32 @@ async fn spawn_daemon_with_gid(
 ) -> SpawnedDaemon {
     let (mut daemon, mock) = NetdDaemon::with_mock_backend(socket_path, allowed_uid);
     daemon.set_allowed_gid(socket_gid);
+    spawn_daemon_instance(daemon, mock, socket_path).await
+}
+
+/// Spawns a mock-backed daemon with DNS hosting on `dns_listen`
+/// (the actual bound address is reported via `Status` when the
+/// requested port is `0`).
+async fn spawn_daemon_with_dns(
+    socket_path: &Path,
+    allowed_uid: u32,
+    socket_gid: Option<u32>,
+    dns_listen: SocketAddr,
+    dns_config: DnsConfig,
+    dns_options: DnsServerOptions,
+) -> SpawnedDaemon {
+    let (mut daemon, mock) = NetdDaemon::with_mock_backend(socket_path, allowed_uid);
+    daemon.set_allowed_gid(socket_gid);
+    daemon.set_dns_hosting(dns_listen, dns_config, dns_options);
+    spawn_daemon_instance(daemon, mock, socket_path).await
+}
+
+/// Runs one prepared daemon to readiness and wraps it for a test.
+async fn spawn_daemon_instance(
+    daemon: NetdDaemon,
+    mock: MockBackend,
+    socket_path: &Path,
+) -> SpawnedDaemon {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let task = tokio::spawn(daemon.run(shutdown_rx));
     wait_until_listening(socket_path).await;
@@ -445,11 +475,25 @@ async fn socket_file_is_mode_0660() {
     let socket_path = dir.join("netd.sock");
     let daemon = spawn_daemon(&socket_path, current_uid()).await;
 
-    let mode = fs::metadata(&socket_path)
-        .expect("socket metadata should be readable")
-        .permissions()
-        .mode()
-        & 0o777;
+    // The listener accepts connections (what spawn waits for)
+    // before bind_listener finishes chmodding the socket file,
+    // so poll briefly for the applied mode instead of racing it.
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    let mode = loop {
+        let mode = fs::metadata(&socket_path)
+            .expect("socket metadata should be readable")
+            .permissions()
+            .mode()
+            & 0o777;
+        if mode == 0o660 {
+            break mode;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon socket mode never became 0o660 (last {mode:o})"
+        );
+        sleep(Duration::from_millis(10)).await;
+    };
     assert_eq!(mode, 0o660, "daemon socket must be owner/group rw only");
 
     daemon.stop().await;
@@ -744,4 +788,912 @@ async fn shutdown_with_an_idle_connected_client_completes() {
     );
 
     drop(client);
+}
+
+// ---------------------------------------------------------------------------
+// Hosted-DNS tests. Every listener binds 127.0.0.1:0 (or a port
+// obtained that way): no port 53, no root, no /etc/resolv.conf.
+// The plain mock serves UDP and TCP DNS on one loopback port so
+// the daemon's `plain_port` option can target it on both the
+// Direct (UDP) and SOCKS5 (TCP) paths. Mocks answer with one A
+// record (192.0.2.1, RFC 5737 TEST-NET-1).
+// ---------------------------------------------------------------------------
+
+/// Bound for one hosted-DNS query round-trip.
+const DNS_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn build_dns_query(id: u16, name: &str) -> Vec<u8> {
+    let mut query = Vec::new();
+    query.extend_from_slice(&id.to_be_bytes());
+    query.extend_from_slice(&0x0100u16.to_be_bytes()); // RD
+    query.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT
+    query.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT
+    query.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT
+    query.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT
+    for label in name.split('.') {
+        query.push(u8::try_from(label.len()).expect("test label fits in a byte"));
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.push(0);
+    query.extend_from_slice(&1u16.to_be_bytes()); // QTYPE A
+    query.extend_from_slice(&1u16.to_be_bytes()); // QCLASS IN
+    query
+}
+
+fn mock_dns_response(query: &[u8]) -> Vec<u8> {
+    assert!(query.len() >= 12, "mock received a truncated query");
+    let mut offset = 12;
+    while offset < query.len() && query[offset] != 0 {
+        offset += usize::from(query[offset]) + 1;
+    }
+    let question_end = offset + 5;
+    assert!(
+        question_end <= query.len(),
+        "mock received a malformed question"
+    );
+    let mut response = query[..12].to_vec();
+    response[2..4].copy_from_slice(&0x8180u16.to_be_bytes()); // QR|RD|RA, no error
+    response[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT
+    response.extend_from_slice(&query[12..question_end]);
+    response.extend_from_slice(&0xC00Cu16.to_be_bytes()); // pointer to question
+    response.extend_from_slice(&1u16.to_be_bytes()); // TYPE A
+    response.extend_from_slice(&1u16.to_be_bytes()); // CLASS IN
+    response.extend_from_slice(&60u32.to_be_bytes()); // TTL
+    response.extend_from_slice(&4u16.to_be_bytes()); // RDLENGTH
+    response.extend_from_slice(&[192, 0, 2, 1]);
+    response
+}
+
+fn assert_good_dns_response(bytes: &[u8], expected_id: u16) {
+    assert!(
+        bytes.len() >= 12,
+        "response shorter than a header: {bytes:?}"
+    );
+    assert_eq!(
+        u16::from_be_bytes([bytes[0], bytes[1]]),
+        expected_id,
+        "response id must echo query id"
+    );
+    assert_eq!(bytes[3] & 0x0F, 0, "response rcode must be NoError");
+    assert_eq!(
+        &bytes[6..8],
+        &1u16.to_be_bytes(),
+        "mock adds exactly one answer"
+    );
+}
+
+async fn query_hosted_dns_udp(server: SocketAddr, query: &[u8]) -> Vec<u8> {
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral UDP query client");
+    socket
+        .connect(server)
+        .await
+        .expect("connect UDP query client");
+    socket.send(query).await.expect("send hosted DNS query");
+    let mut buffer = vec![0u8; 4096];
+    let received = timeout(DNS_RESPONSE_TIMEOUT, socket.recv(&mut buffer))
+        .await
+        .expect("hosted DNS response timed out")
+        .expect("hosted DNS recv failed");
+    buffer.truncate(received);
+    buffer
+}
+
+/// Asserts no DNS response arrives within a short window (used
+/// after daemon shutdown, when the listener must be gone).
+async fn assert_hosted_dns_silent(server: SocketAddr, query: &[u8]) {
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral UDP query client");
+    socket
+        .connect(server)
+        .await
+        .expect("connect UDP query client");
+    socket.send(query).await.expect("send hosted DNS query");
+    let mut buffer = vec![0u8; 4096];
+    let outcome = timeout(Duration::from_millis(1500), socket.recv(&mut buffer)).await;
+    match outcome {
+        // Elapsed (nobody answered) and connection-refused (the
+        // connected UDP socket hears ICMP port-unreachable from
+        // the now-closed listener) both prove the server is gone.
+        Err(_) | Ok(Err(_)) => {}
+        Ok(Ok(received)) => {
+            panic!("hosted DNS server answered after shutdown ({received} bytes)")
+        }
+    }
+}
+
+/// A plain-DNS mock serving UDP and TCP on one loopback port.
+struct PlainDnsMock {
+    /// Shared UDP/TCP address (`127.0.0.1:<ephemeral>`).
+    addr: SocketAddr,
+    /// UDP queries answered.
+    udp_queries: Arc<AtomicUsize>,
+    /// TCP queries answered.
+    tcp_queries: Arc<AtomicUsize>,
+}
+
+async fn spawn_plain_dns_mock() -> PlainDnsMock {
+    for _attempt in 0..16 {
+        let udp_socket = match UdpSocket::bind("127.0.0.1:0").await {
+            Ok(socket) => Arc::new(socket),
+            Err(_) => continue,
+        };
+        let addr = udp_socket.local_addr().expect("UDP mock addr");
+        let Ok(tcp_listener) = TcpListener::bind(addr).await else {
+            continue;
+        };
+        let udp_queries = Arc::new(AtomicUsize::new(0));
+        let tcp_queries = Arc::new(AtomicUsize::new(0));
+        {
+            let socket = Arc::clone(&udp_socket);
+            let counter = Arc::clone(&udp_queries);
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 4096];
+                while let Ok((len, peer)) = socket.recv_from(&mut buffer).await {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let response = mock_dns_response(&buffer[..len]);
+                    let _ = socket.send_to(&response, peer).await;
+                }
+            });
+        }
+        {
+            let counter = Arc::clone(&tcp_queries);
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _peer)) = tcp_listener.accept().await else {
+                        break;
+                    };
+                    let counter = Arc::clone(&counter);
+                    tokio::spawn(async move {
+                        loop {
+                            let mut len_buf = [0u8; 2];
+                            if stream.read_exact(&mut len_buf).await.is_err() {
+                                break;
+                            }
+                            let len = usize::from(u16::from_be_bytes(len_buf));
+                            let mut message = vec![0u8; len];
+                            if stream.read_exact(&mut message).await.is_err() {
+                                break;
+                            }
+                            counter.fetch_add(1, Ordering::SeqCst);
+                            let response = mock_dns_response(&message);
+                            let mut framed = u16::try_from(response.len())
+                                .expect("fits framing")
+                                .to_be_bytes()
+                                .to_vec();
+                            framed.extend_from_slice(&response);
+                            if stream.write_all(&framed).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                }
+            });
+        }
+        return PlainDnsMock {
+            addr,
+            udp_queries,
+            tcp_queries,
+        };
+    }
+    panic!("could not bind a dual UDP/TCP plain DNS mock on one port");
+}
+
+/// A no-auth SOCKS5 CONNECT mock recording its targets.
+struct Socks5Mock {
+    /// Proxy listener address.
+    addr: SocketAddr,
+    /// CONNECT tunnels established.
+    connections: Arc<AtomicUsize>,
+    /// CONNECT target addresses, in order.
+    targets: Arc<Mutex<Vec<SocketAddr>>>,
+}
+
+async fn spawn_socks5_mock() -> Socks5Mock {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind SOCKS5 mock");
+    let addr = listener.local_addr().expect("SOCKS5 mock addr");
+    let connections = Arc::new(AtomicUsize::new(0));
+    let targets = Arc::new(Mutex::new(Vec::new()));
+    let (conn_counter, target_log) = (Arc::clone(&connections), Arc::clone(&targets));
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut client, _peer)) = listener.accept().await else {
+                break;
+            };
+            let (conn_counter, target_log) = (Arc::clone(&conn_counter), Arc::clone(&target_log));
+            tokio::spawn(async move {
+                let mut head = [0u8; 2];
+                if client.read_exact(&mut head).await.is_err() {
+                    return;
+                }
+                let mut methods = vec![0u8; usize::from(head[1])];
+                if client.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                if client.write_all(&[5, 0]).await.is_err() {
+                    return;
+                }
+                let mut request = [0u8; 4];
+                if client.read_exact(&mut request).await.is_err() {
+                    return;
+                }
+                let ip: IpAddr = match request[3] {
+                    1 => {
+                        let mut octets = [0u8; 4];
+                        if client.read_exact(&mut octets).await.is_err() {
+                            return;
+                        }
+                        IpAddr::V4(Ipv4Addr::from(octets))
+                    }
+                    4 => {
+                        let mut octets = [0u8; 16];
+                        if client.read_exact(&mut octets).await.is_err() {
+                            return;
+                        }
+                        IpAddr::V6(std::net::Ipv6Addr::from(octets))
+                    }
+                    _ => return,
+                };
+                let mut port_buf = [0u8; 2];
+                if client.read_exact(&mut port_buf).await.is_err() {
+                    return;
+                }
+                let target = SocketAddr::new(ip, u16::from_be_bytes(port_buf));
+                conn_counter.fetch_add(1, Ordering::SeqCst);
+                target_log.lock().expect("target log lock").push(target);
+                let Ok(mut upstream) = TcpStream::connect(target).await else {
+                    return;
+                };
+                let bound: SocketAddr = upstream.local_addr().unwrap_or(target);
+                let mut reply = vec![5, 0, 0, 1];
+                match bound.ip() {
+                    IpAddr::V4(bound_ip) => reply.extend_from_slice(&bound_ip.octets()),
+                    IpAddr::V6(bound_ip) => {
+                        reply[3] = 4;
+                        reply.extend_from_slice(&bound_ip.octets());
+                    }
+                }
+                reply.extend_from_slice(&bound.port().to_be_bytes());
+                if client.write_all(&reply).await.is_err() {
+                    return;
+                }
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+    Socks5Mock {
+        addr,
+        connections,
+        targets,
+    }
+}
+
+/// Plain config whose upstream is the loopback mock (the mock
+/// port itself arrives via `DnsServerOptions::plain_port`).
+fn plain_dns_config() -> DnsConfig {
+    let mut config = DnsConfig::default();
+    config.mode = DnsMode::Plain;
+    config.servers = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    config.enable_ipv6 = false;
+    config
+}
+
+fn dns_options_for(mock: &PlainDnsMock) -> DnsServerOptions {
+    let mut options = DnsServerOptions::default();
+    options.plain_port = mock.addr.port();
+    options
+}
+
+/// Polls `Status` on fresh connections until the hosted DNS
+/// upstream path equals `expected`, returning that snapshot.
+async fn wait_for_dns_path(socket_path: &Path, expected: DnsUpstreamPath) -> NetdDnsStatus {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    loop {
+        let mut client = connect_client(socket_path);
+        if let Ok(status) = client.status()
+            && let Some(dns) = status.dns.clone()
+            && dns.upstream_path == expected
+        {
+            return dns;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "hosted DNS upstream never became {expected:?}"
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Returns a currently-free loopback UDP address (for tests
+/// whose client may not ask `Status` for the bound address).
+async fn free_loopback_udp_addr() -> SocketAddr {
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral UDP probe");
+    socket.local_addr().expect("probe addr")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_hosting_starts_direct_and_resolves_via_mock_upstream() {
+    let dir = TempDir::new("dns-direct");
+    let socket_path = dir.join("netd.sock");
+    let plain = spawn_plain_dns_mock().await;
+    let socks = spawn_socks5_mock().await;
+    let config = plain_dns_config();
+    let daemon = spawn_daemon_with_dns(
+        &socket_path,
+        current_uid(),
+        None,
+        "127.0.0.1:0".parse().expect("dns listen parses"),
+        config.clone(),
+        dns_options_for(&plain),
+    )
+    .await;
+
+    let mut client = connect_client(&socket_path);
+    let status = client.status().expect("status should answer");
+    let dns = status.dns.expect("daemon should report hosted DNS");
+    assert_eq!(dns.upstream_path, DnsUpstreamPath::Direct);
+    assert_eq!(dns.config, config);
+    assert_ne!(dns.listen_addr.port(), 0, "ephemeral port should be bound");
+    assert!(dns.listen_addr.ip().is_loopback());
+
+    let response =
+        query_hosted_dns_udp(dns.listen_addr, &build_dns_query(0xD001, "example.test")).await;
+    assert_good_dns_response(&response, 0xD001);
+    assert!(
+        plain.udp_queries.load(Ordering::SeqCst) >= 1,
+        "Direct query should reach the mock upstream over UDP"
+    );
+    assert_eq!(
+        socks.connections.load(Ordering::SeqCst),
+        0,
+        "Direct mode must not touch any SOCKS5 proxy"
+    );
+
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_dns_to_socks5_routes_queries_through_mock_proxy() {
+    let dir = TempDir::new("dns-socks5");
+    let socket_path = dir.join("netd.sock");
+    let plain = spawn_plain_dns_mock().await;
+    let socks = spawn_socks5_mock().await;
+    let config = plain_dns_config();
+    let daemon = spawn_daemon_with_dns(
+        &socket_path,
+        current_uid(),
+        None,
+        "127.0.0.1:0".parse().expect("dns listen parses"),
+        config.clone(),
+        dns_options_for(&plain),
+    )
+    .await;
+
+    let mut client = connect_client(&socket_path);
+    let tun_config = TunSetupConfig::default();
+    let fd = client
+        .open_tun(&tun_config)
+        .expect("open_tun should succeed");
+    drop(fd);
+
+    client
+        .set_dns(&config, DnsUpstreamPath::Socks5(socks.addr))
+        .expect("set_dns to SOCKS5 should succeed");
+    let status = client.status().expect("status should answer");
+    let dns = status.dns.expect("daemon should report hosted DNS");
+    assert_eq!(dns.upstream_path, DnsUpstreamPath::Socks5(socks.addr));
+
+    let response =
+        query_hosted_dns_udp(dns.listen_addr, &build_dns_query(0xD002, "example.test")).await;
+    assert_good_dns_response(&response, 0xD002);
+    assert_eq!(
+        socks.connections.load(Ordering::SeqCst),
+        1,
+        "query should tunnel through the mock SOCKS5 proxy exactly once"
+    );
+    assert_eq!(
+        socks.targets.lock().expect("target log lock").as_slice(),
+        [plain.addr],
+        "SOCKS5 CONNECT must target the configured upstream"
+    );
+    assert!(
+        plain.tcp_queries.load(Ordering::SeqCst) >= 1,
+        "proxied plain DNS should arrive over TCP"
+    );
+    assert_eq!(
+        plain.udp_queries.load(Ordering::SeqCst),
+        0,
+        "SOCKS5 mode must not query the upstream directly"
+    );
+    // While the TUN captures the default route, the daemon's
+    // socket hook stamps its fwmark on the upstream socket; the
+    // mock backend records that instead of a privileged setsockopt.
+    assert_eq!(
+        daemon.mock.protected_marks(),
+        vec![tun_config.fwmark],
+        "DNS socket hook should mark the SOCKS5 upstream socket"
+    );
+
+    client.close_tun().expect("close_tun should succeed");
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn close_tun_reverts_dns_to_direct() {
+    let dir = TempDir::new("dns-close-revert");
+    let socket_path = dir.join("netd.sock");
+    let plain = spawn_plain_dns_mock().await;
+    let socks = spawn_socks5_mock().await;
+    let config = plain_dns_config();
+    let daemon = spawn_daemon_with_dns(
+        &socket_path,
+        current_uid(),
+        None,
+        "127.0.0.1:0".parse().expect("dns listen parses"),
+        config.clone(),
+        dns_options_for(&plain),
+    )
+    .await;
+
+    let mut client = connect_client(&socket_path);
+    let fd = client
+        .open_tun(&TunSetupConfig::default())
+        .expect("open_tun should succeed");
+    drop(fd);
+    client
+        .set_dns(&config, DnsUpstreamPath::Socks5(socks.addr))
+        .expect("set_dns to SOCKS5 should succeed");
+    let dns_listen = client
+        .status()
+        .expect("status should answer")
+        .dns
+        .expect("dns snapshot")
+        .listen_addr;
+    let response = query_hosted_dns_udp(dns_listen, &build_dns_query(0xD003, "example.test")).await;
+    assert_good_dns_response(&response, 0xD003);
+    assert_eq!(socks.connections.load(Ordering::SeqCst), 1);
+
+    client.close_tun().expect("close_tun should succeed");
+    let status = client.status().expect("status should answer");
+    let dns = status.dns.expect("daemon should report hosted DNS");
+    assert_eq!(
+        dns.upstream_path,
+        DnsUpstreamPath::Direct,
+        "CloseTun must revert DNS to Direct"
+    );
+    assert_eq!(dns.config, config, "revert keeps the applied config");
+
+    let response =
+        query_hosted_dns_udp(dns.listen_addr, &build_dns_query(0xD004, "example.test")).await;
+    assert_good_dns_response(&response, 0xD004);
+    assert_eq!(
+        socks.connections.load(Ordering::SeqCst),
+        1,
+        "after revert, queries must bypass the SOCKS5 proxy again"
+    );
+    assert!(
+        plain.udp_queries.load(Ordering::SeqCst) >= 1,
+        "after revert, queries should go direct over UDP"
+    );
+
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_disconnect_after_set_dns_and_open_tun_reverts_dns_to_direct() {
+    let dir = TempDir::new("dns-disconnect-revert");
+    let socket_path = dir.join("netd.sock");
+    let plain = spawn_plain_dns_mock().await;
+    let socks = spawn_socks5_mock().await;
+    let config = plain_dns_config();
+    let daemon = spawn_daemon_with_dns(
+        &socket_path,
+        current_uid(),
+        None,
+        "127.0.0.1:0".parse().expect("dns listen parses"),
+        config.clone(),
+        dns_options_for(&plain),
+    )
+    .await;
+
+    let mut client = connect_client(&socket_path);
+    let fd = client
+        .open_tun(&TunSetupConfig::default())
+        .expect("open_tun should succeed");
+    drop(fd);
+    client
+        .set_dns(&config, DnsUpstreamPath::Socks5(socks.addr))
+        .expect("set_dns to SOCKS5 should succeed");
+    let dns_listen = client
+        .status()
+        .expect("status should answer")
+        .dns
+        .expect("dns snapshot")
+        .listen_addr;
+    let response = query_hosted_dns_udp(dns_listen, &build_dns_query(0xD005, "example.test")).await;
+    assert_good_dns_response(&response, 0xD005);
+    assert_eq!(socks.connections.load(Ordering::SeqCst), 1);
+
+    // Disconnect without CloseTun: the daemon must notice EOF,
+    // roll the TUN back, and revert DNS to Direct on its own.
+    drop(client);
+    let dns = wait_for_dns_path(&socket_path, DnsUpstreamPath::Direct).await;
+    assert_eq!(dns.listen_addr, dns_listen, "revert must not rebind DNS");
+
+    let response = query_hosted_dns_udp(dns_listen, &build_dns_query(0xD006, "example.test")).await;
+    assert_good_dns_response(&response, 0xD006);
+    assert_eq!(
+        socks.connections.load(Ordering::SeqCst),
+        1,
+        "after disconnect revert, queries must bypass SOCKS5"
+    );
+    assert!(
+        daemon.mock.active_config().is_none(),
+        "disconnect must also roll the TUN back"
+    );
+
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unauthorized_uid_is_rejected_on_set_dns() {
+    let dir = TempDir::new("dns-unauthorized");
+    let socket_path = dir.join("netd.sock");
+    let plain = spawn_plain_dns_mock().await;
+    let socks = spawn_socks5_mock().await;
+    let config = plain_dns_config();
+    // The unauthorized client cannot ask Status for the bound
+    // address, so pin a currently-free loopback port instead.
+    let dns_listen = free_loopback_udp_addr().await;
+    let wrong_uid = current_uid().checked_add(1).expect("uid overflow");
+    let daemon = spawn_daemon_with_dns(
+        &socket_path,
+        wrong_uid,
+        Some(current_gid()),
+        dns_listen,
+        config.clone(),
+        dns_options_for(&plain),
+    )
+    .await;
+
+    let mut client = connect_client(&socket_path);
+    match client.set_dns(&config, DnsUpstreamPath::Socks5(socks.addr)) {
+        Err(NetdError::Daemon { code, .. }) => {
+            assert_eq!(code, "unauthorized", "SetDns should be unauthorized");
+        }
+        other => panic!("unauthorized SetDns should be rejected, got {other:?}"),
+    }
+
+    // The rejected request never reached the DNS server: it
+    // still answers Direct and the proxy was never contacted.
+    let response = query_hosted_dns_udp(dns_listen, &build_dns_query(0xD007, "example.test")).await;
+    assert_good_dns_response(&response, 0xD007);
+    assert_eq!(socks.connections.load(Ordering::SeqCst), 0);
+
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_dns_without_dns_hosting_is_rejected() {
+    let dir = TempDir::new("dns-not-enabled");
+    let socket_path = dir.join("netd.sock");
+    let daemon = spawn_daemon(&socket_path, current_uid()).await;
+
+    let mut client = connect_client(&socket_path);
+    let status = client.status().expect("status should answer");
+    assert_eq!(status.dns, None, "no DNS hosting should report no DNS");
+
+    match client.set_dns(&plain_dns_config(), DnsUpstreamPath::Direct) {
+        Err(NetdError::Daemon { code, .. }) => {
+            assert_eq!(
+                code, "dns_not_enabled",
+                "SetDns without hosting should be dns_not_enabled"
+            );
+        }
+        other => panic!("SetDns without hosting should be rejected, got {other:?}"),
+    }
+
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_dns_with_invalid_config_is_rejected_and_keeps_running_config() {
+    let dir = TempDir::new("dns-invalid-config");
+    let socket_path = dir.join("netd.sock");
+    let plain = spawn_plain_dns_mock().await;
+    let socks = spawn_socks5_mock().await;
+    let config = plain_dns_config();
+    let daemon = spawn_daemon_with_dns(
+        &socket_path,
+        current_uid(),
+        None,
+        "127.0.0.1:0".parse().expect("dns listen parses"),
+        config.clone(),
+        dns_options_for(&plain),
+    )
+    .await;
+
+    let mut client = connect_client(&socket_path);
+
+    // System mode is rejected by the DNS server's validation.
+    match client.set_dns(&DnsConfig::default(), DnsUpstreamPath::Direct) {
+        Err(NetdError::Daemon { code, .. }) => {
+            assert_eq!(
+                code, "invalid_config",
+                "System mode should be invalid_config"
+            );
+        }
+        other => panic!("System-mode SetDns should be rejected, got {other:?}"),
+    }
+
+    // DoQ cannot traverse SOCKS5 CONNECT.
+    let mut doq_config = plain_dns_config();
+    doq_config.mode = DnsMode::DoQ;
+    match client.set_dns(&doq_config, DnsUpstreamPath::Socks5(socks.addr)) {
+        Err(NetdError::Daemon { code, .. }) => {
+            assert_eq!(
+                code, "invalid_config",
+                "DoQ over SOCKS5 should be invalid_config"
+            );
+        }
+        other => panic!("DoQ-over-SOCKS5 SetDns should be rejected, got {other:?}"),
+    }
+
+    // Neither rejection disturbed the running configuration.
+    let status = client.status().expect("status should answer");
+    let dns = status.dns.expect("daemon should report hosted DNS");
+    assert_eq!(dns.config, config);
+    assert_eq!(dns.upstream_path, DnsUpstreamPath::Direct);
+    let response =
+        query_hosted_dns_udp(dns.listen_addr, &build_dns_query(0xD008, "example.test")).await;
+    assert_good_dns_response(&response, 0xD008);
+    assert_eq!(socks.connections.load(Ordering::SeqCst), 0);
+
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn clean_daemon_shutdown_stops_hosted_dns_server() {
+    let dir = TempDir::new("dns-shutdown");
+    let socket_path = dir.join("netd.sock");
+    let plain = spawn_plain_dns_mock().await;
+    let daemon = spawn_daemon_with_dns(
+        &socket_path,
+        current_uid(),
+        None,
+        "127.0.0.1:0".parse().expect("dns listen parses"),
+        plain_dns_config(),
+        dns_options_for(&plain),
+    )
+    .await;
+
+    let mut client = connect_client(&socket_path);
+    let dns_listen = client
+        .status()
+        .expect("status should answer")
+        .dns
+        .expect("dns snapshot")
+        .listen_addr;
+    let response = query_hosted_dns_udp(dns_listen, &build_dns_query(0xD009, "example.test")).await;
+    assert_good_dns_response(&response, 0xD009);
+    drop(client);
+
+    daemon.stop().await;
+
+    // stop() returns only after the DNS task was awaited, so the
+    // listener is gone and queries go unanswered.
+    assert_hosted_dns_silent(dns_listen, &build_dns_query(0xD00A, "example.test")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn socks_owner_disconnect_reverts_dns_without_touching_tun() {
+    let dir = TempDir::new("dns-socks-owner-disconnect");
+    let socket_path = dir.join("netd.sock");
+    let plain = spawn_plain_dns_mock().await;
+    let socks = spawn_socks5_mock().await;
+    let config = plain_dns_config();
+    let daemon = spawn_daemon_with_dns(
+        &socket_path,
+        current_uid(),
+        None,
+        "127.0.0.1:0".parse().expect("dns listen parses"),
+        config.clone(),
+        dns_options_for(&plain),
+    )
+    .await;
+
+    // One connection owns the TUN; a second one applies the
+    // SOCKS5 DNS path. The two triggers are distinct: dropping
+    // the second must revert DNS but leave the TUN (and its
+    // owner) completely alone.
+    let mut tun_owner = connect_client(&socket_path);
+    let fd = tun_owner
+        .open_tun(&TunSetupConfig::default())
+        .expect("open_tun should succeed");
+    drop(fd);
+
+    let mut dns_client = connect_client(&socket_path);
+    dns_client
+        .set_dns(&config, DnsUpstreamPath::Socks5(socks.addr))
+        .expect("set_dns to SOCKS5 should succeed");
+    let dns_listen = dns_client
+        .status()
+        .expect("status should answer")
+        .dns
+        .expect("dns snapshot")
+        .listen_addr;
+    let response = query_hosted_dns_udp(dns_listen, &build_dns_query(0xD00B, "example.test")).await;
+    assert_good_dns_response(&response, 0xD00B);
+    assert_eq!(socks.connections.load(Ordering::SeqCst), 1);
+
+    drop(dns_client);
+    let dns = wait_for_dns_path(&socket_path, DnsUpstreamPath::Direct).await;
+    assert_eq!(dns.listen_addr, dns_listen, "revert must not rebind DNS");
+    assert!(
+        daemon.mock.active_config().is_some(),
+        "dropping the DNS-setting connection must not tear down another client's TUN"
+    );
+
+    let response = query_hosted_dns_udp(dns_listen, &build_dns_query(0xD00C, "example.test")).await;
+    assert_good_dns_response(&response, 0xD00C);
+    assert_eq!(
+        socks.connections.load(Ordering::SeqCst),
+        1,
+        "after the revert, queries must bypass SOCKS5 again"
+    );
+
+    // The TUN owner is unaffected and can still close cleanly.
+    tun_owner
+        .close_tun()
+        .expect("tun owner close should succeed");
+    drop(tun_owner);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn direct_dns_upstream_is_fwmarked_while_tun_captures_default_route() {
+    let dir = TempDir::new("dns-direct-fwmark");
+    let socket_path = dir.join("netd.sock");
+    let plain = spawn_plain_dns_mock().await;
+    let config = plain_dns_config();
+    let daemon = spawn_daemon_with_dns(
+        &socket_path,
+        current_uid(),
+        None,
+        "127.0.0.1:0".parse().expect("dns listen parses"),
+        config,
+        dns_options_for(&plain),
+    )
+    .await;
+
+    let mut client = connect_client(&socket_path);
+    let tun_config = TunSetupConfig::default();
+    assert!(tun_config.install_default_route);
+    let fd = client
+        .open_tun(&tun_config)
+        .expect("open_tun should succeed");
+    drop(fd);
+    assert!(
+        daemon.mock.protected_marks().is_empty(),
+        "no DNS socket should be marked before the first query"
+    );
+
+    // Still Direct (no SetDns): the hook's stated purpose is to
+    // stamp this UDP upstream socket so the lookup bypasses the
+    // tunnel instead of looping into it.
+    let dns_listen = client
+        .status()
+        .expect("status should answer")
+        .dns
+        .expect("dns snapshot")
+        .listen_addr;
+    let response = query_hosted_dns_udp(dns_listen, &build_dns_query(0xD00D, "example.test")).await;
+    assert_good_dns_response(&response, 0xD00D);
+    assert!(
+        plain.udp_queries.load(Ordering::SeqCst) >= 1,
+        "the Direct query should reach the mock upstream"
+    );
+    assert_eq!(
+        daemon.mock.protected_marks(),
+        vec![tun_config.fwmark],
+        "the Direct UDP upstream socket should be stamped with the TUN fwmark"
+    );
+
+    // After CloseTun the mark cell is cleared: the next Direct
+    // query goes out unmarked and records no new mark.
+    client.close_tun().expect("close_tun should succeed");
+    let response = query_hosted_dns_udp(dns_listen, &build_dns_query(0xD00E, "example.test")).await;
+    assert_good_dns_response(&response, 0xD00E);
+    assert_eq!(
+        daemon.mock.protected_marks(),
+        vec![tun_config.fwmark],
+        "no socket should be marked after CloseTun"
+    );
+
+    drop(client);
+    daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dns_bind_failure_is_loud_and_never_binds_the_control_socket() {
+    let dir = TempDir::new("dns-bind-failure");
+    let plain = spawn_plain_dns_mock().await;
+
+    // (a) The requested DNS address is already taken.
+    let blocker = std::net::UdpSocket::bind("127.0.0.1:0").expect("blocker should bind");
+    let taken: SocketAddr = blocker.local_addr().expect("blocker addr");
+    let socket_path = dir.join("netd.sock");
+    let (mut daemon, _mock) = NetdDaemon::with_mock_backend(&socket_path, current_uid());
+    daemon.set_dns_hosting(taken, plain_dns_config(), dns_options_for(&plain));
+    let (_tx, rx) = watch::channel(false);
+    let error = timeout(TEST_TIMEOUT, daemon.run(rx))
+        .await
+        .expect("run should return promptly")
+        .expect_err("occupied DNS address should fail startup");
+    assert!(
+        matches!(error, NetdDaemonError::DnsBind { .. }),
+        "expected DnsBind, got {error:?}"
+    );
+    assert!(
+        !socket_path.exists(),
+        "DNS binds first: the control socket must never appear on DNS failure"
+    );
+    drop(blocker);
+
+    // (b) The initial config is invalid (System mode cannot bind).
+    let socket_path = dir.join("netd2.sock");
+    let (mut daemon, _mock) = NetdDaemon::with_mock_backend(&socket_path, current_uid());
+    daemon.set_dns_hosting(
+        "127.0.0.1:0".parse().expect("dns listen parses"),
+        DnsConfig::default(),
+        dns_options_for(&plain),
+    );
+    let (_tx, rx) = watch::channel(false);
+    let error = timeout(TEST_TIMEOUT, daemon.run(rx))
+        .await
+        .expect("run should return promptly")
+        .expect_err("System-mode initial config should fail startup");
+    assert!(
+        matches!(error, NetdDaemonError::DnsBind { .. }),
+        "expected DnsBind, got {error:?}"
+    );
+    assert!(!socket_path.exists());
+
+    // (c) The control socket cannot bind (regular file at the
+    // path): the already-started DNS server must be stopped
+    // again, releasing its address.
+    let socket_path = dir.join("netd3.sock");
+    fs::write(&socket_path, b"precious").expect("regular file fixture should write");
+    let dns_listen = free_loopback_udp_addr().await;
+    let (mut daemon, _mock) = NetdDaemon::with_mock_backend(&socket_path, current_uid());
+    daemon.set_dns_hosting(dns_listen, plain_dns_config(), dns_options_for(&plain));
+    let (_tx, rx) = watch::channel(false);
+    let error = timeout(TEST_TIMEOUT, daemon.run(rx))
+        .await
+        .expect("run should return promptly")
+        .expect_err("non-socket control path should fail startup");
+    assert!(
+        matches!(error, NetdDaemonError::RefusingNonSocket { .. }),
+        "expected RefusingNonSocket, got {error:?}"
+    );
+    let rebound = std::net::UdpSocket::bind(dns_listen)
+        .expect("DNS address should be released after startup failure");
+    drop(rebound);
+    assert_eq!(
+        fs::read(&socket_path).expect("regular file should survive"),
+        b"precious",
+        "regular file must not be removed on startup failure"
+    );
 }
