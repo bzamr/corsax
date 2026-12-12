@@ -1,7 +1,7 @@
 {
   "name": "corsax",
   "id": "com.example.corsax",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "build": 1,
   "rust": ".",
   "root": "App"

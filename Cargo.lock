@@ -639,7 +639,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
 name = "corsax-cli"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "clap",
  "corsax-core",
@@ -656,7 +656,7 @@ dependencies = [
 
 [[package]]
 name = "corsax-core"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "corsax-domain",
  "corsax-plugin-sdk",
@@ -672,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "corsax-dns"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "corsax-domain",
  "hickory-proto",
@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "corsax-domain"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "corsax-net"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "corsax-domain",
  "getrandom 0.4.4",
@@ -714,7 +714,7 @@ dependencies = [
 
 [[package]]
 name = "corsax-netd"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "clap",
  "corsax-dns",
@@ -730,7 +730,7 @@ dependencies = [
 
 [[package]]
 name = "corsax-plugin-sdk"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2745,7 +2745,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-app-corsax"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "env_logger",
  "nsh-base",
