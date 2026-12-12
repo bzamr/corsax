@@ -13,6 +13,7 @@ members = [
     "bins/corsax-cli",
     "bins/corsax-netd",
     "crates/corsax-domain",
+    "crates/corsax-dns",
     "crates/corsax-plugin-sdk",
     "crates/corsax-core",
     "crates/corsax-net",

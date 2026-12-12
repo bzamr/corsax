@@ -1,0 +1,26 @@
+[package]
+name = "corsax-dns"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Cross-platform local DNS server for Corsax with hot-reloadable upstream routing"
+
+[lints]
+workspace = true
+
+[dependencies]
+corsax-domain.workspace = true
+hickory-proto = "0.26.4"
+quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring", "runtime-tokio"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "tls12", "logging", "std"] }
+thiserror.workspace = true
+tokio.workspace = true
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+tracing.workspace = true
+webpki-roots = "1.0.12"
+
+[dev-dependencies]
+# Integration tests also use the crate's regular dependencies (quinn,
+# rustls, tokio-rustls) for their mock servers; only rcgen is test-only.
+rcgen = "0.14.12"
