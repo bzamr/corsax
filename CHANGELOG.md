@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.9.0](https://github.com/bzamr/corsax/compare/481245cc6924c82926af205fd5f0bf5a9234ed1e..v0.9.0) - 2026-12-12
+#### Features
+- (**dns**) add cross-platform corsax-dns server with hot-swappable upstreams - ([481245c](https://github.com/bzamr/corsax/commit/481245cc6924c82926af205fd5f0bf5a9234ed1e)) - Amirreza
+
+- - -
+
 ## [v0.8.0](https://github.com/bzamr/corsax/compare/fd096572426c9f3febdccb2d5a4d212427789a0a..v0.8.0) - 2026-12-12
 #### Features
 - (**cli**) wire Linux TUN mode and corsax-netd IPC into corsax-cli up - ([fd09657](https://github.com/bzamr/corsax/commit/fd096572426c9f3febdccb2d5a4d212427789a0a)) - Amirreza
