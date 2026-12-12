@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.7.0](https://github.com/bzamr/corsax/compare/5483f0cadf33fb38257a57d432231d18285bd3b3..v0.7.0) - 2026-12-12
+#### Features
+- (**netd**) add Linux privileged TUN helper and Unix-socket IPC - ([5483f0c](https://github.com/bzamr/corsax/commit/5483f0cadf33fb38257a57d432231d18285bd3b3)) - Amirreza
+
+- - -
+
 ## [v0.6.0](https://github.com/bzamr/corsax/compare/cc595928b64baeffce06a35cecf7ff5e276469d4..v0.6.0) - 2026-12-12
 #### Features
 - (**net**) add userspace smoltcp and tun-rs TUN forwarder - ([cc59592](https://github.com/bzamr/corsax/commit/cc595928b64baeffce06a35cecf7ff5e276469d4)) - Amirreza
