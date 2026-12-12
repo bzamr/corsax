@@ -6,16 +6,26 @@
 //! through the Host's chain orchestrator. Key files hold raw key bytes
 //! (32 bytes each) so they can be inspected and copied with ordinary tools:
 //! `signing.key` is the secret seed, `verifying.pub` is the public key.
+//!
+//! The `up` subcommand runs the verified chain in one of three modes:
+//! `local-proxy` (the default) and `system-proxy` bind a local proxy
+//! listener forwarding to the exit hop, while `tun` (Unix only) asks the
+//! privileged `corsax-netd` helper over `--netd-socket` for a TUN device
+//! and runs a [`Speedometer`]-metered TUN forwarder pointed at the exit
+//! hop instead. See the `up` documentation for the TUN lifecycle.
 
 use std::env;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 use std::process::{ExitCode, id};
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use corsax_core::{
     ChainOrchestrator, CorsaxEvent, EventBus, HopCommand, TrustStore, VerifiedPlugin,
 };
@@ -23,7 +33,11 @@ use corsax_domain::{
     ConnectionChain, ConnectionState, HopConfig, LanShareConfig, LogEvent, TelemetrySnapshot,
     TunnelMode,
 };
+#[cfg(unix)]
+use corsax_net::NetdClient;
 use corsax_net::{LocalProxyConfig, LocalProxyServer, Speedometer};
+#[cfg(unix)]
+use corsax_net::{TunForwarder, TunSetupConfig};
 use corsax_plugin_sdk::{CURRENT_MANIFEST_VERSION, PluginManifest};
 use ed25519_dalek::{Signer, SigningKey};
 use thiserror::Error;
@@ -56,6 +70,28 @@ const MAX_HOP_CONFIG_BYTES: usize = 1024 * 1024;
 /// One second matches the sampling cadence the speedometer documents for
 /// stable throughput rates.
 const SPEEDOMETER_INTERVAL: Duration = Duration::from_secs(1);
+/// Default Unix socket path of the privileged `corsax-netd` helper on
+/// non-Unix platforms, where `corsax_net::DEFAULT_SOCKET_PATH` does
+/// not exist. On Unix the resolver uses the crate constant directly
+/// (see `default_netd_socket_path`); the literal stays in sync with
+/// it so `--mode tun` validation behaves the same everywhere before
+/// the unsupported-platform error.
+#[cfg(not(unix))]
+const DEFAULT_NETD_SOCKET_PATH: &str = "/run/corsax/netd.sock";
+
+/// Returns the default `corsax-netd` socket path for `--mode tun`
+/// when `--netd-socket` is not given.
+#[must_use]
+fn default_netd_socket_path() -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from(corsax_net::DEFAULT_SOCKET_PATH)
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(DEFAULT_NETD_SOCKET_PATH)
+    }
+}
 
 /// Why a CLI operation failed.
 #[derive(Debug, Error)]
@@ -266,6 +302,101 @@ enum CliError {
         #[source]
         source: tokio::task::JoinError,
     },
+    /// Talking to `corsax-netd` failed (connect, open, validate, ...).
+    #[cfg(unix)]
+    #[error("corsax-netd failed: {0}")]
+    Netd(#[from] corsax_net::NetdError),
+    /// Building or running the TUN forwarder failed.
+    #[cfg(unix)]
+    #[error("TUN forwarding failed: {0}")]
+    Tun(#[from] corsax_net::TunError),
+    /// A blocking `corsax-netd` task failed to join.
+    #[cfg(unix)]
+    #[error("netd task failed: {source}")]
+    NetdTask {
+        /// Underlying task join error.
+        #[source]
+        source: tokio::task::JoinError,
+    },
+    /// The TUN forwarder task itself failed to join.
+    #[cfg(unix)]
+    #[error("TUN forwarder task failed: {source}")]
+    TunTask {
+        /// Underlying task join error.
+        #[source]
+        source: tokio::task::JoinError,
+    },
+    /// The TUN forwarder stopped on its own before shutdown was requested.
+    #[cfg(unix)]
+    #[error("TUN forwarder exited unexpectedly")]
+    TunExited,
+    /// `--listen` was combined with `--mode tun`, which has no local
+    /// proxy listener of its own.
+    #[error(
+        "--listen cannot be combined with --mode tun; use --lan-port <PORT> for LAN sharing \
+         in TUN mode, or --mode local-proxy for a loopback proxy listener"
+    )]
+    ListenWithTunMode,
+    /// A TUN-only flag was used with a non-TUN mode.
+    #[error("{flag} is only valid with --mode tun (got --mode {mode})")]
+    TunFlagWithNonTunMode {
+        /// The offending flag, with its `--` prefix.
+        flag: &'static str,
+        /// Mode the flag was combined with.
+        mode: UpMode,
+    },
+    /// A `--tun-cidr` argument is not an IPv4 `ADDR/PREFIX` value.
+    #[error("invalid --tun-cidr {spec:?}: {reason} (expected ADDR/PREFIX, e.g. 10.200.0.1/24)")]
+    InvalidTunCidr {
+        /// Offending `--tun-cidr` argument.
+        spec: String,
+        /// Why the argument could not be read as an IPv4 CIDR.
+        reason: String,
+    },
+    /// `--fwmark 0` was given; a zero mark cannot exempt upstream
+    /// sockets from TUN routing.
+    #[error("invalid --fwmark 0: fwmark must not be zero")]
+    ZeroFwmark,
+    /// `--mode tun` was requested on a platform without Unix-socket
+    /// descriptor handoff to `corsax-netd`.
+    #[cfg(not(unix))]
+    #[error(
+        "--mode tun is only supported on Unix platforms (corsax-netd and TUN descriptor \
+         handoff are Unix-only)"
+    )]
+    UnsupportedTunPlatform,
+}
+
+/// How `up` exposes the connected chain to local traffic.
+///
+/// `LocalProxy` is the default so existing invocations keep their
+/// behavior: only the explicitly requested `Tun` mode changes how the
+/// chain is reached (and requires a Unix platform plus `corsax-netd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+enum UpMode {
+    /// Local proxy listener forwarding to the exit hop.
+    #[default]
+    LocalProxy,
+    /// System-proxy listener forwarding to the exit hop.
+    ///
+    /// `corsax-net` binds the same loopback listener shape as
+    /// `LocalProxy` for this mode; configuring operating-system proxy
+    /// settings is not implemented anywhere in the workspace yet.
+    SystemProxy,
+    /// TUN device (via `corsax-netd`) forwarding to the exit hop.
+    Tun,
+}
+
+impl fmt::Display for UpMode {
+    /// Formats the mode as its `--mode` value (`local-proxy`,
+    /// `system-proxy`, or `tun`).
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::LocalProxy => "local-proxy",
+            Self::SystemProxy => "system-proxy",
+            Self::Tun => "tun",
+        })
+    }
 }
 
 /// Corsax command-line tool for managing signed `.cxp` plugins.
@@ -331,10 +462,23 @@ enum Command {
     /// temporary directory, and all bundles are started in order through
     /// the chain orchestrator. Per-hop JSON configs given with `--config`
     /// or `--hop-config` become each hop's `params` in its `start`
-    /// request. Once connected, a local proxy forwards connections to
-    /// the exit hop and periodically prints speedometer telemetry.
-    /// Live event-bus logs, telemetry, and state changes are printed
-    /// until Ctrl+C disconnects the chain.
+    /// request. Once connected, the chosen `--mode` exposes the chain:
+    /// `local-proxy` (default) and `system-proxy` forward connections
+    /// from a local listener to the exit hop, while `tun` (Unix only)
+    /// opens a TUN device through the privileged `corsax-netd` helper
+    /// and forwards TUN-terminated TCP flows to the exit hop. Speedometer
+    /// telemetry is printed every second in every mode. Live event-bus
+    /// logs, telemetry, and state changes are printed until Ctrl+C
+    /// tears everything down.
+    ///
+    /// Plugin socket protection is not wired yet: neither the SDK nor
+    /// the orchestrator exposes a socket-protection event, and the TUN
+    /// forwarder creates its own upstream sockets internally, so the
+    /// CLI has no socket to hand to `NetdClient::protect_socket`. The
+    /// CLI's own loopback upstreams need no marking (the local routing
+    /// table wins), but a real exit plugin's egress (e.g. its server
+    /// endpoint) is rerouted into the TUN once it opens: bypass it
+    /// with `--bypass-cidr <server>/32`. See `run_tun_mode`.
     Up {
         /// One or more `.cxp` bundles to start, in chain order.
         #[arg(long = "plugin", required = true, num_args = 1.., value_name = "PATH.cxp")]
@@ -352,17 +496,80 @@ enum Command {
         /// `--config` for the same hop is an error.
         #[arg(long = "hop-config", value_name = "INDEX=PATH.json")]
         hop_config: Vec<String>,
+        /// How traffic reaches the connected chain: `local-proxy`
+        /// (default) binds a local proxy listener, `system-proxy`
+        /// currently binds the same local listener (operating-system
+        /// proxy settings are not changed yet), and `tun` captures
+        /// traffic at a TUN device opened via `corsax-netd` (Unix only).
+        #[arg(long = "mode", value_name = "MODE", default_value = "local-proxy")]
+        mode: UpMode,
         /// Socket address for the local proxy listener, e.g.
         /// `127.0.0.1:1080`. `0.0.0.0:<port>` enables LAN sharing.
-        /// Defaults to an ephemeral loopback port.
+        /// Defaults to an ephemeral loopback port. Cannot be combined
+        /// with `--mode tun`; use `--lan-port` for LAN sharing there.
         #[arg(long = "listen", value_name = "SOCKET_ADDR")]
         listen: Option<SocketAddr>,
         /// Port for LAN sharing: binds `0.0.0.0` on this port (`0` for
         /// an ephemeral port) and forwards LAN clients through the
-        /// chain. Cannot be combined with `--listen`.
+        /// chain. In `--mode tun` this is the supported way to also
+        /// serve LAN clients alongside the TUN device. Cannot be
+        /// combined with `--listen`.
         #[arg(long = "lan-port", value_name = "PORT")]
         lan_port: Option<u16>,
+        /// Unix socket of the privileged `corsax-netd` helper
+        /// (`--mode tun` only). Defaults to `/run/corsax/netd.sock`.
+        #[arg(long = "netd-socket", value_name = "PATH")]
+        netd_socket: Option<PathBuf>,
+        /// Name of the TUN interface to create (`--mode tun` only).
+        /// Defaults to `corsax-tun`.
+        #[arg(long = "tun-name", value_name = "IFACE")]
+        tun_name: Option<String>,
+        /// IPv4 CIDR (`ADDR/PREFIX`) assigned to the TUN interface
+        /// (`--mode tun` only). Defaults to `10.200.0.1/24`.
+        #[arg(long = "tun-cidr", value_name = "CIDR")]
+        tun_cidr: Option<String>,
+        /// Routing mark (`fwmark`) for protected upstream sockets
+        /// (`--mode tun` only), decimal or `0x` hex. Must not be zero.
+        /// Defaults to `0xCA05`. Nothing is stamped with it today:
+        /// socket protection is not wired yet, so prefer
+        /// `--bypass-cidr` for exit servers that must stay reachable.
+        #[arg(long = "fwmark", value_name = "U32", value_parser = parse_fwmark)]
+        fwmark: Option<u32>,
+        /// IPv4 CIDR whose traffic bypasses the TUN (`--mode tun`
+        /// only), e.g. `203.0.113.0/24`. Repeatable.
+        #[arg(long = "bypass-cidr", value_name = "CIDR")]
+        bypass_cidr: Vec<String>,
     },
+}
+
+/// Arguments of the `up` subcommand, grouped so `up` takes one value
+/// instead of a long parameter list.
+#[derive(Debug)]
+struct UpRequest {
+    /// Bundles to start, in chain order.
+    plugin: Vec<PathBuf>,
+    /// Raw verifying key (`verifying.pub`).
+    pubkey: PathBuf,
+    /// Positional per-hop JSON configs.
+    config: Vec<PathBuf>,
+    /// Indexed per-hop JSON config specs (`INDEX=PATH`).
+    hop_config: Vec<String>,
+    /// Local proxy listener address, if given.
+    listen: Option<SocketAddr>,
+    /// LAN sharing port, if given.
+    lan_port: Option<u16>,
+    /// Requested tunnel mode.
+    mode: UpMode,
+    /// Explicit `corsax-netd` socket path, if given.
+    netd_socket: Option<PathBuf>,
+    /// Explicit TUN interface name, if given.
+    tun_name: Option<String>,
+    /// Explicit TUN IPv4 CIDR text, if given.
+    tun_cidr: Option<String>,
+    /// Explicit routing mark, if given.
+    fwmark: Option<u32>,
+    /// Bypass CIDRs, in argument order.
+    bypass_cidr: Vec<String>,
 }
 
 /// Parses arguments and runs the selected subcommand.
@@ -385,9 +592,31 @@ async fn run() -> Result<(), CliError> {
             pubkey,
             config,
             hop_config,
+            mode,
             listen,
             lan_port,
-        } => up(&plugin, &pubkey, &config, &hop_config, listen, lan_port).await,
+            netd_socket,
+            tun_name,
+            tun_cidr,
+            fwmark,
+            bypass_cidr,
+        } => {
+            up(UpRequest {
+                plugin,
+                pubkey,
+                config,
+                hop_config,
+                listen,
+                lan_port,
+                mode,
+                netd_socket,
+                tun_name,
+                tun_cidr,
+                fwmark,
+                bypass_cidr,
+            })
+            .await
+        }
     }
 }
 
@@ -530,40 +759,134 @@ fn verify(bundle_path: &Path, pubkey_path: &Path) -> Result<(), CliError> {
 
 /// Implements `up`: verifies, extracts, and starts the plugin chain.
 ///
-/// Hop configs and listen options are validated before any bundle is
-/// verified, so a bad config fails loudly without starting anything.
-/// Live [`CorsaxEvent`]s are printed from a spawned task subscribed before
-/// connecting. After the chain connects, a [`LocalProxyServer`] forwards
-/// connections from the resolved listen endpoint to the exit hop's listen
-/// address, metering them into a shared [`Speedometer`] whose snapshots
-/// are printed periodically. Ctrl+C shuts the local proxy down first and
-/// only then disconnects the chain.
+/// Hop configs, listen/mode options, and (in TUN mode) the TUN setup
+/// are validated before any bundle is verified, so a bad config fails
+/// loudly without starting anything. Live [`CorsaxEvent`]s are printed
+/// from a spawned task subscribed before connecting. After the chain
+/// connects, the resolved mode exposes it: `local-proxy` and
+/// `system-proxy` forward from a [`LocalProxyServer`] listener, while
+/// `tun` opens a TUN device through `corsax-netd` and runs a TUN
+/// forwarder (see `run_tun_mode`). Both meter into a shared
+/// [`Speedometer`] whose snapshots are printed every second. Ctrl+C
+/// shuts the data plane down first and only then disconnects the
+/// chain.
 ///
 /// # Errors
 ///
-/// Returns the config or listen-option error when one is invalid, the
-/// verification error when a bundle is rejected, the orchestrator error
-/// when the chain fails to start or stop, or the local proxy error when
-/// its listener cannot be bound or fails while running.
-async fn up(
-    plugin_paths: &[PathBuf],
-    pubkey_path: &Path,
-    config_paths: &[PathBuf],
-    hop_config_specs: &[String],
-    listen: Option<SocketAddr>,
-    lan_port: Option<u16>,
-) -> Result<(), CliError> {
+/// Returns the config, listen-option, mode, or TUN-setup error when
+/// one is invalid, the verification error when a bundle is rejected,
+/// the orchestrator error when the chain fails to start or stop, or
+/// the data-plane error (local proxy, `corsax-netd`, or TUN forwarder)
+/// when it cannot start or fails while running.
+async fn up(request: UpRequest) -> Result<(), CliError> {
+    let UpRequest {
+        plugin: plugin_paths,
+        pubkey: pubkey_path,
+        config: config_paths,
+        hop_config: hop_config_specs,
+        listen,
+        lan_port,
+        mode,
+        netd_socket,
+        tun_name,
+        tun_cidr,
+        fwmark,
+        bypass_cidr,
+    } = request;
     if plugin_paths.is_empty() {
         return Err(CliError::EmptyPluginList);
     }
-    // Fail fast on user-supplied config and listen options: neither a
-    // rejected bundle nor a started plugin should be needed to surface
-    // a typo in a config path, JSON document, hop index, or address.
-    let hop_params = load_hop_params(config_paths, hop_config_specs, plugin_paths.len())?;
-    let resolved_listen = resolve_listen(listen, lan_port)?;
+    // Fail fast on user-supplied config and listen/mode/TUN options:
+    // neither a rejected bundle nor a started plugin should be needed
+    // to surface a typo in a config path, JSON document, hop index,
+    // or address. Resolving TUN mode also builds and validates the
+    // full TUN setup config here (Unix), before verification.
+    let hop_params = load_hop_params(&config_paths, &hop_config_specs, plugin_paths.len())?;
+    let resolved_up = resolve_up_options(ModeFlags {
+        mode,
+        listen,
+        lan_port,
+        netd_socket,
+        tun_name,
+        tun_cidr,
+        fwmark,
+        bypass_cidr,
+    })?;
+    // Descriptor handoff from `corsax-netd` is Unix-only; every other
+    // TUN validation above is portable and has already run by now.
+    #[cfg(not(unix))]
+    if matches!(resolved_up, ResolvedUp::Tun { .. }) {
+        return Err(CliError::UnsupportedTunPlatform);
+    }
 
+    let (chain, commands, extract_root) = prepare_chain(&plugin_paths, &pubkey_path, hop_params)?;
+
+    let event_bus = EventBus::new();
+    let mut events = event_bus.subscribe();
+    let printer = tokio::spawn(async move { print_events(&mut events).await });
+
+    let mut orchestrator = ChainOrchestrator::new(event_bus, extract_root.join("data"));
+    if let Err(error) = orchestrator.connect(&chain, &commands).await {
+        printer.abort();
+        await_aborted(printer).await;
+        cleanup_dir(&extract_root);
+        return Err(error.into());
+    }
+    println!("connected; press Ctrl+C to disconnect");
+
+    match resolved_up {
+        ResolvedUp::Proxy {
+            tunnel_mode,
+            listen: resolved_listen,
+        } => {
+            run_proxy_mode(
+                orchestrator,
+                printer,
+                extract_root,
+                tunnel_mode,
+                &resolved_listen,
+            )
+            .await
+        }
+        #[cfg(unix)]
+        ResolvedUp::Tun {
+            options,
+            lan_port,
+            setup,
+        } => {
+            run_tun_mode(
+                orchestrator,
+                printer,
+                extract_root,
+                setup,
+                options.netd_socket,
+                lan_port,
+            )
+            .await
+        }
+        #[cfg(not(unix))]
+        ResolvedUp::Tun { .. } => Err(CliError::UnsupportedTunPlatform),
+    }
+}
+
+/// Verifies every bundle, extracts its entrypoint, and builds the
+/// chain plus launch commands `up` then connects.
+///
+/// Every bundle is verified before anything is extracted, so a
+/// rejected bundle leaves no extracted files behind; a failed
+/// extraction cleans the partial tree up before returning.
+///
+/// # Errors
+///
+/// Returns [`CliError::Verify`] for a rejected bundle or unreadable
+/// key, or the extraction error for a bundle whose entrypoint cannot
+/// be unpacked.
+fn prepare_chain(
+    plugin_paths: &[PathBuf],
+    pubkey_path: &Path,
+    hop_params: Vec<serde_json::Value>,
+) -> Result<(ConnectionChain, Vec<HopCommand>, PathBuf), CliError> {
     let trust_store = load_trust_store(pubkey_path)?;
-
     let verified_plugins = verify_plugins(&trust_store, plugin_paths)?;
 
     let extract_root = env::temp_dir().join(format!("corsax-cli-up-{}", id()));
@@ -594,41 +917,47 @@ async fn up(
 
     let mut chain = ConnectionChain::default();
     chain.hops = hops;
+    Ok((chain, commands, extract_root))
+}
 
-    let event_bus = EventBus::new();
-    let mut events = event_bus.subscribe();
-    let printer = tokio::spawn(async move { print_events(&mut events).await });
-
-    let mut orchestrator = ChainOrchestrator::new(event_bus, extract_root.join("data"));
-    if let Err(error) = orchestrator.connect(&chain, &commands).await {
-        printer.abort();
-        await_aborted(printer).await;
-        cleanup_dir(&extract_root);
-        return Err(error.into());
-    }
-    println!("connected; press Ctrl+C to disconnect");
-
+/// Runs the connected chain behind a local proxy listener until Ctrl+C
+/// or listener failure.
+///
+/// The chain is up but unusable without its proxy endpoint, so a bind
+/// failure disconnects it again rather than leaving plugins running
+/// without a way to reach them. During the run, the proxy ending on
+/// its own is treated as an error: user traffic would otherwise
+/// blackhole silently until Ctrl+C.
+///
+/// # Errors
+///
+/// Returns the proxy bind/run error, the Ctrl+C listener error, or the
+/// orchestrator disconnect error, whichever teardown fails first.
+async fn run_proxy_mode(
+    mut orchestrator: ChainOrchestrator,
+    printer: tokio::task::JoinHandle<()>,
+    extract_root: PathBuf,
+    tunnel_mode: TunnelMode,
+    resolved_listen: &ResolvedListen,
+) -> Result<(), CliError> {
     let speedometer = Speedometer::new();
     let (server, exit_addr) = match bind_local_proxy(
         &orchestrator,
-        &resolved_listen,
+        tunnel_mode,
+        resolved_listen,
         speedometer.clone(),
     )
     .await
     {
         Ok(bound) => bound,
         Err(error) => {
-            // The chain is up but unusable without its proxy
-            // endpoint; tear it down rather than leaving plugins
-            // running without a way to reach them.
-            if let Err(disconnect_error) = orchestrator.disconnect().await {
-                eprintln!(
-                    "warning: failed to disconnect chain after proxy startup failure: {disconnect_error}"
-                );
-            }
-            printer.abort();
-            await_aborted(printer).await;
-            cleanup_dir(&extract_root);
+            disconnect_and_cleanup(
+                orchestrator,
+                printer,
+                &extract_root,
+                "after proxy startup failure",
+            )
+            .await;
             return Err(error);
         }
     };
@@ -661,11 +990,11 @@ async fn up(
     await_aborted(printer).await;
     cleanup_dir(&extract_root);
 
-    first_teardown_error(
+    first_teardown_error([
         signal_result.map_err(|source| CliError::CtrlC { source }),
         proxy_result,
         disconnect_result.map_err(CliError::from),
-    )?;
+    ])?;
     println!("disconnected");
     Ok(())
 }
@@ -710,6 +1039,11 @@ async fn wait_for_shutdown(
 ) -> (io::Result<()>, Option<Result<(), CliError>>) {
     let mut early_proxy_result: Option<Result<(), CliError>> = None;
     let signal_result = tokio::select! {
+        // Biased so a Ctrl+C racing a simultaneous clean proxy exit
+        // wins as a user-requested shutdown instead of surfacing as a
+        // spurious unexpected exit; the finished task is still
+        // awaited during teardown.
+        biased;
         result = tokio::signal::ctrl_c() => result,
         outcome = &mut *proxy_task => {
             early_proxy_result = Some(match outcome {
@@ -735,25 +1069,19 @@ async fn wait_for_shutdown(
 /// reports no exit endpoint, or the proxy bind error.
 async fn bind_local_proxy(
     orchestrator: &ChainOrchestrator,
+    tunnel_mode: TunnelMode,
     resolved_listen: &ResolvedListen,
     speedometer: Speedometer,
 ) -> Result<(LocalProxyServer, SocketAddr), CliError> {
     let exit_addr = orchestrator
         .exit_listen_addr()
         .ok_or(CliError::MissingExitListenAddr)?;
-    let mut config = LocalProxyConfig::new(TunnelMode::LocalProxy, exit_addr);
+    let mut config = LocalProxyConfig::new(tunnel_mode, exit_addr);
     match *resolved_listen {
         ResolvedListen::Loopback(port) => {
             config.listen_port = port;
         }
-        ResolvedListen::Lan(port) => {
-            // Setting both ports to the same value keeps the bind
-            // address unambiguous even when `port` is 0 (ephemeral):
-            // `corsax-net` falls back to `listen_port` when the LAN
-            // port is 0, and both are 0 here.
-            config.listen_port = port;
-            config.lan_share = lan_share_config(port);
-        }
+        ResolvedListen::Lan(port) => apply_lan_share(&mut config, port),
     }
     let server = LocalProxyServer::bind_with_speedometer(config, speedometer).await?;
     Ok((server, exit_addr))
@@ -961,6 +1289,16 @@ fn resolve_listen(
     }
 }
 
+/// Applies LAN sharing on `port` to a proxy config.
+///
+/// Setting both ports to the same value keeps the bind address
+/// unambiguous even when `port` is 0 (ephemeral): `corsax-net` falls
+/// back to `listen_port` when the LAN port is 0, and both are 0 here.
+fn apply_lan_share(config: &mut LocalProxyConfig, port: u16) {
+    config.listen_port = port;
+    config.lan_share = lan_share_config(port);
+}
+
 /// Builds an enabled [`LanShareConfig`] for `port`.
 #[must_use]
 fn lan_share_config(port: u16) -> LanShareConfig {
@@ -968,6 +1306,275 @@ fn lan_share_config(port: u16) -> LanShareConfig {
     config.enabled = true;
     config.listen_port = port;
     config
+}
+
+/// TUN-mode settings resolved from the `--mode tun` flags.
+///
+/// Fields the user did not give stay `None` here and fall back to the
+/// defaults of the daemon setup config when it is built (Unix), so the
+/// CLI never keeps a second copy of those defaults in sync. Only the
+/// socket path is defaulted during resolution, because it selects
+/// where to connect rather than what to ask the daemon for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TunOptions {
+    /// `corsax-netd` socket path (`--netd-socket` or its default).
+    netd_socket: PathBuf,
+    /// Explicit TUN interface name, if given.
+    interface_name: Option<String>,
+    /// Explicit TUN IPv4 address and prefix length, if given.
+    tun_cidr: Option<(Ipv4Addr, u8)>,
+    /// Explicit routing mark, if given.
+    fwmark: Option<u32>,
+    /// Bypass CIDRs, in argument order.
+    bypass_cidrs: Vec<String>,
+}
+
+/// How `up` exposes the connected chain, after mode/listener/TUN
+/// validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ResolvedUp {
+    /// A local proxy listener in the given tunnel mode.
+    Proxy {
+        /// Listener tunnel mode matching the `--mode` selection.
+        tunnel_mode: TunnelMode,
+        /// Resolved listen endpoint.
+        listen: ResolvedListen,
+    },
+    /// A TUN device opened through `corsax-netd`.
+    Tun {
+        /// Resolved TUN settings.
+        options: TunOptions,
+        /// LAN sharing port, when `--lan-port` was explicitly given:
+        /// in TUN mode that port also gets a LAN proxy listener, which
+        /// is the only listener shape `corsax-net` supports alongside
+        /// a TUN (`TunnelMode::Tun` without LAN sharing has none, and
+        /// `--listen` is therefore rejected in this mode).
+        lan_port: Option<u16>,
+        /// Fully built and validated daemon setup config. Built during
+        /// resolution (Unix) so an invalid TUN configuration fails
+        /// before any bundle is verified or plugin started.
+        #[cfg(unix)]
+        setup: TunSetupConfig,
+    },
+}
+
+/// The mode/listener/TUN flags of `up`, grouped by name so every
+/// resolution call site spells out which flag each value belongs to
+/// instead of passing eight positional `Option`s.
+#[derive(Debug, Default)]
+struct ModeFlags {
+    /// Requested mode (`--mode`).
+    mode: UpMode,
+    /// Local proxy listener address (`--listen`), if given.
+    listen: Option<SocketAddr>,
+    /// LAN sharing port (`--lan-port`), if given.
+    lan_port: Option<u16>,
+    /// Explicit `corsax-netd` socket path (`--netd-socket`), if given.
+    netd_socket: Option<PathBuf>,
+    /// Explicit TUN interface name (`--tun-name`), if given.
+    tun_name: Option<String>,
+    /// Explicit TUN IPv4 CIDR text (`--tun-cidr`), if given.
+    tun_cidr: Option<String>,
+    /// Explicit routing mark (`--fwmark`), if given.
+    fwmark: Option<u32>,
+    /// Bypass CIDRs (`--bypass-cidr`), in argument order.
+    bypass_cidr: Vec<String>,
+}
+
+/// Resolves `--mode`, `--listen`/`--lan-port`, and the TUN-only flags
+/// into the settings `up` runs with.
+///
+/// Every check here is portable and runs before bundle verification:
+///
+/// - `--mode tun` rejects `--listen` loudly (TUN mode has no local
+///   listener of its own; `--lan-port` is its supported LAN-sharing
+///   listener), and validates the TUN CIDR text and a non-zero
+///   `--fwmark`. On Unix the remaining TUN rules (interface name,
+///   bypass CIDRs, address usability, ...) are checked by building
+///   and validating the daemon setup config (`build_tun_setup_config`).
+/// - The proxy modes reject every explicitly given TUN-only flag
+///   (`--netd-socket`, `--tun-name`, `--tun-cidr`, `--fwmark`,
+///   `--bypass-cidr`) instead of silently ignoring it, then resolve
+///   the listen endpoint exactly as before this mode existed.
+///
+/// # Errors
+///
+/// Returns [`CliError::ListenWithTunMode`] for `--listen` with
+/// `--mode tun`, [`CliError::TunFlagWithNonTunMode`] for a TUN-only
+/// flag outside TUN mode, [`CliError::InvalidTunCidr`] or
+/// [`CliError::ZeroFwmark`] for malformed TUN values, the
+/// listen-option errors from [`resolve_listen`], or (Unix) the
+/// TUN setup validation error.
+fn resolve_up_options(flags: ModeFlags) -> Result<ResolvedUp, CliError> {
+    let ModeFlags {
+        mode,
+        listen,
+        lan_port,
+        netd_socket,
+        tun_name,
+        tun_cidr,
+        fwmark,
+        bypass_cidr: bypass_cidrs,
+    } = flags;
+    match mode {
+        UpMode::Tun => {
+            if listen.is_some() {
+                return Err(CliError::ListenWithTunMode);
+            }
+            if fwmark == Some(0) {
+                return Err(CliError::ZeroFwmark);
+            }
+            let tun_cidr = tun_cidr.as_deref().map(parse_tun_cidr).transpose()?;
+            let options = TunOptions {
+                netd_socket: netd_socket.unwrap_or_else(default_netd_socket_path),
+                interface_name: tun_name,
+                tun_cidr,
+                fwmark,
+                bypass_cidrs,
+            };
+            #[cfg(unix)]
+            let setup = build_tun_setup_config(&options)?;
+            #[cfg(unix)]
+            return Ok(ResolvedUp::Tun {
+                options,
+                lan_port,
+                setup,
+            });
+            #[cfg(not(unix))]
+            return Ok(ResolvedUp::Tun { options, lan_port });
+        }
+        UpMode::LocalProxy | UpMode::SystemProxy => {
+            let misuse = |flag: &'static str| CliError::TunFlagWithNonTunMode { flag, mode };
+            if netd_socket.is_some() {
+                return Err(misuse("--netd-socket"));
+            }
+            if tun_name.is_some() {
+                return Err(misuse("--tun-name"));
+            }
+            if tun_cidr.is_some() {
+                return Err(misuse("--tun-cidr"));
+            }
+            if fwmark.is_some() {
+                return Err(misuse("--fwmark"));
+            }
+            if !bypass_cidrs.is_empty() {
+                return Err(misuse("--bypass-cidr"));
+            }
+            let tunnel_mode = match mode {
+                UpMode::LocalProxy => TunnelMode::LocalProxy,
+                UpMode::SystemProxy => TunnelMode::SystemProxy,
+                // Handled by the TUN arm above; this match only exists
+                // to keep `mode` exhaustive without a panic path.
+                UpMode::Tun => TunnelMode::Tun,
+            };
+            Ok(ResolvedUp::Proxy {
+                tunnel_mode,
+                listen: resolve_listen(listen, lan_port)?,
+            })
+        }
+    }
+}
+
+/// Parses one `--tun-cidr` argument as an IPv4 `ADDR/PREFIX` value.
+///
+/// # Errors
+///
+/// Returns [`CliError::InvalidTunCidr`] when the `/` separator is
+/// missing or repeated, the address is not an IPv4 address, or the
+/// prefix length is not a number in `0..=32`. Whether the address is
+/// usable on a TUN interface is left to the setup validation, which
+/// also runs before verification.
+fn parse_tun_cidr(spec: &str) -> Result<(Ipv4Addr, u8), CliError> {
+    let invalid = |reason: String| CliError::InvalidTunCidr {
+        spec: spec.to_owned(),
+        reason,
+    };
+    let Some((addr_text, prefix_text)) = spec.split_once('/') else {
+        return Err(invalid("missing '/' separator".to_owned()));
+    };
+    if prefix_text.contains('/') {
+        return Err(invalid("more than one '/' separator".to_owned()));
+    }
+    let addr: Ipv4Addr = addr_text
+        .trim()
+        .parse()
+        .map_err(|_| invalid(format!("invalid IPv4 address {addr_text:?}")))?;
+    let prefix_len: u8 = prefix_text
+        .trim()
+        .parse()
+        .map_err(|_| invalid(format!("invalid prefix length {prefix_text:?}")))?;
+    if prefix_len > 32 {
+        return Err(invalid(format!("prefix length {prefix_len} exceeds 32")));
+    }
+    Ok((addr, prefix_len))
+}
+
+/// Parses a `--fwmark` value: decimal, or hex with a `0x`/`0X` prefix
+/// (the notation marks are usually written in, e.g. `0xCA05`).
+///
+/// This is the clap `value_parser` for `--fwmark`; returning the error
+/// as a `String` is clap's required shape for value parsers.
+///
+/// # Errors
+///
+/// Returns a description of why the value is not a `u32`.
+fn parse_fwmark(text: &str) -> Result<u32, String> {
+    let text = text.trim();
+    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16)
+            .map_err(|_| format!("invalid hex fwmark {text:?} (expected e.g. 0xCA05)"))
+    } else {
+        text.parse()
+            .map_err(|_| format!("invalid fwmark {text:?} (expected e.g. 51717 or 0xCA05)"))
+    }
+}
+
+/// Builds the `corsax-netd` setup config from the resolved TUN options
+/// and validates it.
+///
+/// Unset fields keep the defaults of [`TunSetupConfig::default`];
+/// validation then applies every daemon rule (interface-name safety,
+/// usable unicast address, MTU/range checks on the defaults, non-zero
+/// `fwmark`, bypass CIDR syntax/duplicates/limits) in one place, so
+/// the CLI cannot drift from what the daemon would accept.
+///
+/// # Errors
+///
+/// Returns [`CliError::Netd`] wrapping the validation failure.
+#[cfg(unix)]
+fn build_tun_setup_config(options: &TunOptions) -> Result<TunSetupConfig, CliError> {
+    let mut config = TunSetupConfig::default();
+    if let Some(interface_name) = &options.interface_name {
+        config.interface_name.clone_from(interface_name);
+    }
+    if let Some((ipv4_addr, prefix_len)) = options.tun_cidr {
+        config.ipv4_addr = ipv4_addr;
+        config.prefix_len = prefix_len;
+    }
+    if let Some(fwmark) = options.fwmark {
+        config.fwmark = fwmark;
+    }
+    config.bypass_ipv4_cidrs.clone_from(&options.bypass_cidrs);
+    config.validate()?;
+    Ok(config)
+}
+
+/// Disconnects the chain and stops the event printer and extraction
+/// cleanup, warning (never failing) when the disconnect itself fails:
+/// callers use this while already handling a startup failure whose
+/// error is the one being returned.
+async fn disconnect_and_cleanup(
+    mut orchestrator: ChainOrchestrator,
+    printer: tokio::task::JoinHandle<()>,
+    extract_root: &Path,
+    context: &str,
+) {
+    if let Err(disconnect_error) = orchestrator.disconnect().await {
+        eprintln!("warning: failed to disconnect chain {context}: {disconnect_error}");
+    }
+    printer.abort();
+    await_aborted(printer).await;
+    cleanup_dir(extract_root);
 }
 
 /// Prints one speedometer snapshot per [`SPEEDOMETER_INTERVAL`] until aborted.
@@ -980,21 +1587,17 @@ async fn print_speedometer(speedometer: Speedometer) {
 
 /// Picks the first teardown failure, reporting any others on stderr.
 ///
-/// Teardown steps always all run (proxy shutdown, telemetry stop,
+/// Teardown steps always all run (data-plane shutdown, telemetry stop,
 /// chain disconnect); this keeps their error reporting lossless
 /// instead of dropping every failure after the first `?`.
 ///
 /// # Errors
 ///
-/// Returns the first of the three results that failed, if any.
+/// Returns the first of the given results that failed, if any.
 fn first_teardown_error(
-    signal_result: Result<(), CliError>,
-    proxy_result: Result<(), CliError>,
-    disconnect_result: Result<(), CliError>,
+    results: impl IntoIterator<Item = Result<(), CliError>>,
 ) -> Result<(), CliError> {
-    let mut errors = [signal_result, proxy_result, disconnect_result]
-        .into_iter()
-        .filter_map(Result::err);
+    let mut errors = results.into_iter().filter_map(Result::err);
     match errors.next() {
         None => Ok(()),
         Some(first) => {
@@ -1025,6 +1628,390 @@ async fn shutdown_proxy(
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(error.into()),
         Err(source) => Err(CliError::ProxyTask { source }),
+    }
+}
+
+/// Binds the LAN-sharing listener TUN mode supports, when requested.
+///
+/// An explicit `--lan-port` is the one listener TUN mode allows:
+/// `TunnelMode::Tun` with LAN sharing enabled, forwarding LAN clients
+/// straight to the exit hop alongside the TUN data plane. Without
+/// `--lan-port` there is no listener at all.
+///
+/// # Errors
+///
+/// Returns the proxy bind error when the LAN listener cannot bind.
+#[cfg(unix)]
+async fn bind_tun_lan_server(
+    lan_port: Option<u16>,
+    exit_addr: SocketAddr,
+    speedometer: &Speedometer,
+) -> Result<Option<LocalProxyServer>, CliError> {
+    let Some(port) = lan_port else {
+        return Ok(None);
+    };
+    let mut config = LocalProxyConfig::new(TunnelMode::Tun, exit_addr);
+    apply_lan_share(&mut config, port);
+    let server = LocalProxyServer::bind_with_speedometer(config, speedometer.clone()).await?;
+    Ok(Some(server))
+}
+
+/// Run task of a [`LocalProxyServer`] LAN listener in TUN mode.
+#[cfg(unix)]
+type LanProxyTask = tokio::task::JoinHandle<Result<(), corsax_net::ProxyError>>;
+
+/// Spawns a bound LAN proxy listener's run task, returning its
+/// shutdown sender and task handle together (both `None` when TUN
+/// mode bound no listener, so the pair can never disagree).
+#[cfg(unix)]
+fn spawn_lan_proxy(
+    server: Option<LocalProxyServer>,
+) -> (Option<watch::Sender<bool>>, Option<LanProxyTask>) {
+    match server {
+        Some(server) => {
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            (
+                Some(shutdown_tx),
+                Some(tokio::spawn(server.run(shutdown_rx))),
+            )
+        }
+        None => (None, None),
+    }
+}
+
+/// Runs the connected chain behind a TUN device until Ctrl+C or a
+/// data-plane task failure.
+///
+/// Lifecycle, after [`ChainOrchestrator::connect`]: read the exit
+/// hop's listen address, connect to `corsax-netd` and open the TUN
+/// (the blocking client runs via `spawn_blocking`), then start the
+/// [`TunForwarder`] on the passed descriptor pointing at the exit
+/// hop. An explicit `--lan-port` additionally binds the LAN-sharing
+/// listener `corsax-net` supports in TUN mode. Any failure after the
+/// chain connected rolls back in reverse order (close the TUN if it
+/// was opened, then disconnect the chain) via [`rollback_tun_start`].
+/// Shutdown stops the TUN forwarder first, then the LAN listener,
+/// closes the TUN (best-effort), and disconnects the chain last, so
+/// plugins are never stopped under live traffic.
+///
+/// # Socket protection (deferred)
+///
+/// `corsax_plugin_sdk::PluginRequest::ProtectSocket` exists (the
+/// Android `VpnService` shape, carrying a raw descriptor), but the
+/// chain orchestrator never sends it and neither
+/// `corsax_plugin_sdk::PluginNotification` nor [`CorsaxEvent`] exposes
+/// a socket-protection event for the Host to service. The TUN
+/// forwarder also creates its upstream SOCKS5 connections internally,
+/// so this CLI never owns a socket it could hand to
+/// `NetdClient::protect_socket`. Wiring protection therefore waits on
+/// an orchestrator/forwarder seam that surfaces those sockets (or a
+/// protection callback) to the Host.
+///
+/// Until then this is safe for the CLI's *own* upstreams: the exit hop
+/// is the loopback endpoint the orchestrator allocated, and loopback
+/// traffic follows the local routing table rather than the TUN, so it
+/// cannot loop back into the device. It does *not* cover the exit
+/// plugin's own egress sockets (e.g. a `WireGuard` server endpoint),
+/// which are neither loopback nor CLI-owned: once `open_tun` installs
+/// the default route via the TUN, that traffic enters the TUN (and
+/// UDP is dropped by the forwarder) unless the user bypasses the exit
+/// server's address with `--bypass-cidr <server>/32`. Real plugins
+/// therefore need that bypass — or the future protection seam — to
+/// keep working in TUN mode; the startup banner warns about this.
+///
+/// # Errors
+///
+/// Returns the `corsax-netd`/TUN startup error after rollback, the
+/// Ctrl+C listener error, the early data-plane task error, or the
+/// orchestrator disconnect error, whichever teardown fails first.
+#[cfg(unix)]
+async fn run_tun_mode(
+    mut orchestrator: ChainOrchestrator,
+    printer: tokio::task::JoinHandle<()>,
+    extract_root: PathBuf,
+    setup: TunSetupConfig,
+    netd_socket: PathBuf,
+    lan_port: Option<u16>,
+) -> Result<(), CliError> {
+    let Some(exit_addr) = orchestrator.exit_listen_addr() else {
+        return Err(rollback_tun_start(
+            orchestrator,
+            printer,
+            &extract_root,
+            None,
+            CliError::MissingExitListenAddr,
+        )
+        .await);
+    };
+    let tun_config = setup.tun_config(exit_addr);
+    let interface_line = format!("{} ({})", setup.interface_name, setup.ipv4_cidr());
+
+    let (netd_client, tun_fd) = match connect_netd_and_open_tun(&netd_socket, setup).await {
+        Ok(opened) => opened,
+        Err(error) => {
+            return Err(
+                rollback_tun_start(orchestrator, printer, &extract_root, None, error).await,
+            );
+        }
+    };
+
+    let speedometer = Speedometer::new();
+    let forwarder =
+        match TunForwarder::from_owned_fd_with_speedometer(tun_fd, tun_config, speedometer.clone())
+        {
+            Ok(forwarder) => forwarder,
+            Err(error) => {
+                return Err(rollback_tun_start(
+                    orchestrator,
+                    printer,
+                    &extract_root,
+                    Some(netd_client),
+                    error.into(),
+                )
+                .await);
+            }
+        };
+
+    let lan_server = match bind_tun_lan_server(lan_port, exit_addr, &speedometer).await {
+        Ok(server) => server,
+        Err(error) => {
+            // Release the TUN descriptor before rollback closes the
+            // device daemon-side, keeping the same stop-the-data-plane
+            // -before-close ordering as normal teardown.
+            drop(forwarder);
+            return Err(rollback_tun_start(
+                orchestrator,
+                printer,
+                &extract_root,
+                Some(netd_client),
+                error,
+            )
+            .await);
+        }
+    };
+    let lan_addr = lan_server.as_ref().map(LocalProxyServer::local_addr);
+
+    let (tun_shutdown_tx, tun_shutdown_rx) = watch::channel(false);
+    let mut tun_task = tokio::spawn(forwarder.run(tun_shutdown_rx));
+    let (lan_shutdown_tx, mut lan_task) = spawn_lan_proxy(lan_server);
+
+    println!(
+        "TUN forwarding on {interface_line} via netd {} to exit hop {exit_addr}",
+        netd_socket.display()
+    );
+    println!(
+        "warning: plugin socket protection is not wired yet; if the exit plugin \
+         reaches its server over a non-loopback address, bypass it with \
+         --bypass-cidr <server>/32 or its traffic will enter the TUN"
+    );
+    if let Some(lan_addr) = lan_addr {
+        println!(
+            "local proxy listening on {lan_addr} forwarding to {exit_addr} \
+             (LAN sharing enabled: any LAN host can use this proxy without authentication)"
+        );
+    }
+
+    let telemetry_task = tokio::spawn(print_speedometer(speedometer));
+    let outcome = wait_for_tun_shutdown(&mut tun_task, &mut lan_task).await;
+
+    // Stop the TUN forwarder and await it before closing the device
+    // or tearing the chain down: no packets may be read from a device
+    // that is being destroyed, and plugins must not stop under live
+    // traffic. A data plane that already ended on its own contributes
+    // its stored outcome instead.
+    let tun_result = match outcome.tun {
+        Some(result) => result,
+        None => shutdown_tun(tun_shutdown_tx, tun_task).await,
+    };
+    let lan_result = match outcome.lan {
+        Some(result) => result,
+        None => match (lan_task, lan_shutdown_tx) {
+            (Some(task), Some(shutdown_tx)) => shutdown_proxy(shutdown_tx, task).await,
+            // No LAN listener was bound, so there is nothing to stop.
+            // (A task without its sender cannot occur: they are built
+            // together above.)
+            _ => Ok(()),
+        },
+    };
+    telemetry_task.abort();
+    await_aborted(telemetry_task).await;
+
+    close_netd_best_effort(netd_client).await;
+    let disconnect_result = orchestrator.disconnect().await;
+    printer.abort();
+    await_aborted(printer).await;
+    cleanup_dir(&extract_root);
+
+    first_teardown_error([
+        outcome.signal.map_err(|source| CliError::CtrlC { source }),
+        tun_result,
+        lan_result,
+        disconnect_result.map_err(CliError::from),
+    ])?;
+    println!("disconnected");
+    Ok(())
+}
+
+/// Connects to `corsax-netd` and opens the TUN, returning the client
+/// (kept for the later `close_tun`) and the TUN descriptor.
+///
+/// `NetdClient` is synchronous, so connect plus `open_tun` run as one
+/// blocking task instead of stalling an async worker while the daemon
+/// answers.
+///
+/// # Errors
+///
+/// Returns [`CliError::Netd`] for connect/open/validation failures or
+/// [`CliError::NetdTask`] when the blocking task itself fails to join.
+#[cfg(unix)]
+async fn connect_netd_and_open_tun(
+    socket_path: &Path,
+    setup: TunSetupConfig,
+) -> Result<(NetdClient, OwnedFd), CliError> {
+    let socket_path = socket_path.to_path_buf();
+    let joined = tokio::task::spawn_blocking(move || {
+        let mut client = NetdClient::connect(&socket_path)?;
+        let fd = client.open_tun(&setup)?;
+        Ok::<(NetdClient, OwnedFd), corsax_net::NetdError>((client, fd))
+    })
+    .await;
+    match joined {
+        Ok(Ok(opened)) => Ok(opened),
+        Ok(Err(error)) => Err(error.into()),
+        Err(source) => Err(CliError::NetdTask { source }),
+    }
+}
+
+/// Closes the TUN through `corsax-netd`, logging any failure instead
+/// of returning it.
+///
+/// Teardown is best-effort here: the chain disconnect that follows
+/// (and the daemon's own rollback when this connection drops) still
+/// applies, and a close failure must not mask the result the caller
+/// is already tearing down for.
+#[cfg(unix)]
+async fn close_netd_best_effort(mut client: NetdClient) {
+    let joined = tokio::task::spawn_blocking(move || client.close_tun()).await;
+    match joined {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => eprintln!("warning: failed to close TUN via corsax-netd: {error}"),
+        Err(error) => eprintln!("warning: netd close task failed: {error}"),
+    }
+}
+
+/// Rolls a failed TUN startup back and returns the original error:
+/// closes the TUN when one was opened, then disconnects the chain
+/// and cleans up the event printer and extraction directory.
+#[cfg(unix)]
+async fn rollback_tun_start(
+    orchestrator: ChainOrchestrator,
+    printer: tokio::task::JoinHandle<()>,
+    extract_root: &Path,
+    client: Option<NetdClient>,
+    error: CliError,
+) -> CliError {
+    if let Some(client) = client {
+        close_netd_best_effort(client).await;
+    }
+    disconnect_and_cleanup(
+        orchestrator,
+        printer,
+        extract_root,
+        "while rolling back TUN startup",
+    )
+    .await;
+    error
+}
+
+/// Outcome of waiting for TUN-mode shutdown: the Ctrl+C result plus
+/// the early outcome of whichever data-plane task ended first, so a
+/// forwarder/listener failure surfaces immediately instead of waiting
+/// for Ctrl+C.
+#[cfg(unix)]
+struct TunWaitOutcome {
+    /// Ctrl+C listener result (`Ok(())` when a task ended first).
+    signal: io::Result<()>,
+    /// Early TUN forwarder outcome, when it ended first.
+    tun: Option<Result<(), CliError>>,
+    /// Early LAN listener outcome, when it ended first.
+    lan: Option<Result<(), CliError>>,
+}
+
+/// Waits for Ctrl+C, the TUN forwarder task, or the LAN listener task,
+/// whichever comes first.
+///
+/// A clean early exit from either task is abnormal (nobody sent a
+/// shutdown signal yet) and is reported as an unexpected exit, mirroring
+/// the local-proxy supervision.
+#[cfg(unix)]
+async fn wait_for_tun_shutdown(
+    tun_task: &mut tokio::task::JoinHandle<Result<(), corsax_net::TunError>>,
+    lan_task: &mut Option<tokio::task::JoinHandle<Result<(), corsax_net::ProxyError>>>,
+) -> TunWaitOutcome {
+    let mut outcome = TunWaitOutcome {
+        signal: Ok(()),
+        tun: None,
+        lan: None,
+    };
+    outcome.signal = tokio::select! {
+        // Biased so a Ctrl+C racing a simultaneous clean task exit
+        // wins as a user-requested shutdown instead of surfacing as a
+        // spurious unexpected exit; the finished task is still
+        // shut down and awaited during teardown.
+        biased;
+        result = tokio::signal::ctrl_c() => result,
+        joined = &mut *tun_task => {
+            outcome.tun = Some(match joined {
+                Ok(Ok(())) => Err(CliError::TunExited),
+                Ok(Err(error)) => Err(error.into()),
+                Err(source) => Err(CliError::TunTask { source }),
+            });
+            Ok(())
+        }
+        joined = await_optional_proxy_task(lan_task) => {
+            outcome.lan = Some(match joined {
+                Ok(Ok(())) => Err(CliError::ProxyExited),
+                Ok(Err(error)) => Err(error.into()),
+                Err(source) => Err(CliError::ProxyTask { source }),
+            });
+            Ok(())
+        }
+    };
+    outcome
+}
+
+/// Awaits an optional proxy task, or waits forever when there is none
+/// (so the TUN shutdown `select!` simply never takes that branch).
+#[cfg(unix)]
+async fn await_optional_proxy_task(
+    task: &mut Option<tokio::task::JoinHandle<Result<(), corsax_net::ProxyError>>>,
+) -> Result<Result<(), corsax_net::ProxyError>, tokio::task::JoinError> {
+    match task {
+        Some(task) => task.await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Requests TUN forwarder shutdown and awaits its run task.
+///
+/// # Errors
+///
+/// Returns the TUN error when packet I/O failed, or
+/// [`CliError::TunTask`] when the forwarder task itself failed to join.
+#[cfg(unix)]
+async fn shutdown_tun(
+    shutdown_tx: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<Result<(), corsax_net::TunError>>,
+) -> Result<(), CliError> {
+    // A send failure means the receiver is gone because the forwarder
+    // already stopped; the task outcome awaited below is authoritative.
+    if let Err(error) = shutdown_tx.send(true) {
+        eprintln!("warning: TUN forwarder already stopped: {error}");
+    }
+    match task.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(error.into()),
+        Err(source) => Err(CliError::TunTask { source }),
     }
 }
 
@@ -1532,5 +2519,425 @@ mod tests {
             matches!(error, CliError::ReadFile { .. }),
             "expected ReadFile, got {error:?}"
         );
+    }
+
+    /// Parses `corsax up` arguments with the two required flags preset.
+    fn parse_up(args: &[&str]) -> Command {
+        let mut cli_args = vec!["corsax", "up", "--plugin", "a.cxp", "--pubkey", "k.pub"];
+        cli_args.extend_from_slice(args);
+        Cli::try_parse_from(cli_args)
+            .expect("fixture up arguments should parse")
+            .command
+    }
+
+    /// Extracts the mode from a parsed `up` command.
+    fn up_mode(command: Command) -> UpMode {
+        match command {
+            Command::Up { mode, .. } => mode,
+            other => panic!("expected the up subcommand, got {other:?}"),
+        }
+    }
+
+    /// Resolves up options with every TUN flag unset.
+    fn resolve_with_defaults(
+        mode: UpMode,
+        listen: Option<SocketAddr>,
+        lan_port: Option<u16>,
+    ) -> Result<ResolvedUp, CliError> {
+        resolve_up_options(ModeFlags {
+            mode,
+            listen,
+            lan_port,
+            ..ModeFlags::default()
+        })
+    }
+
+    #[test]
+    fn mode_flag_selects_each_mode_and_defaults_to_local_proxy() {
+        assert_eq!(
+            up_mode(parse_up(&[])),
+            UpMode::LocalProxy,
+            "omitting --mode keeps the pre-existing local-proxy behavior"
+        );
+        for (flag, expected) in [
+            ("local-proxy", UpMode::LocalProxy),
+            ("system-proxy", UpMode::SystemProxy),
+            ("tun", UpMode::Tun),
+        ] {
+            assert_eq!(
+                up_mode(parse_up(&["--mode", flag])),
+                expected,
+                "--mode {flag} should select {expected:?}"
+            );
+        }
+        let rejected = Cli::try_parse_from([
+            "corsax", "up", "--plugin", "a.cxp", "--pubkey", "k.pub", "--mode", "banana",
+        ]);
+        assert!(
+            rejected.is_err(),
+            "an unknown --mode value should be rejected by clap"
+        );
+    }
+
+    #[test]
+    fn fwmark_flag_accepts_decimal_and_hex_values() {
+        assert_eq!(
+            parse_fwmark("51717").expect("decimal fwmark should parse"),
+            0xCA05,
+            "51717 is 0xCA05 in decimal"
+        );
+        assert_eq!(
+            parse_fwmark("0xCA05").expect("hex fwmark should parse"),
+            0xCA05,
+            "hex marks keep their usual notation"
+        );
+        assert_eq!(
+            parse_fwmark("0X10").expect("uppercase hex fwmark should parse"),
+            16
+        );
+        for bad in ["", "0x", "0xZZ", "-1", "1.5", "99999999999999999999"] {
+            assert!(
+                parse_fwmark(bad).is_err(),
+                "fwmark {bad:?} should be rejected"
+            );
+        }
+
+        // The clap wiring uses the same parser for --fwmark.
+        match parse_up(&["--fwmark", "0xCA05"]) {
+            Command::Up { fwmark, .. } => {
+                assert_eq!(fwmark, Some(0xCA05), "clap should store the parsed fwmark");
+            }
+            other => panic!("expected the up subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_tun_cidr_reads_ipv4_cidrs_and_rejects_malformed_values() {
+        let (addr, prefix) =
+            parse_tun_cidr("10.200.0.1/24").expect("the documented default CIDR should parse");
+        assert_eq!(addr, Ipv4Addr::new(10, 200, 0, 1));
+        assert_eq!(prefix, 24);
+        let (addr, prefix) = parse_tun_cidr("192.0.2.7 / 32").expect("padded parts should parse");
+        assert_eq!(addr, Ipv4Addr::new(192, 0, 2, 7));
+        assert_eq!(prefix, 32);
+
+        for bad in [
+            "10.200.0.1",
+            "10.200.0.1/",
+            "/24",
+            "10.200.0.1/33",
+            "10.200.0.1/-1",
+            "10.200.0.1/24/extra",
+            "999.200.0.1/24",
+            "::1/128",
+            "",
+        ] {
+            let error = parse_tun_cidr(bad).expect_err("malformed CIDR should be rejected");
+            assert!(
+                matches!(error, CliError::InvalidTunCidr { .. }),
+                "cidr {bad:?} should give InvalidTunCidr, got {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_up_options_tun_mode_defaults_the_socket_and_keeps_overrides() {
+        let resolved =
+            resolve_with_defaults(UpMode::Tun, None, None).expect("bare tun mode should resolve");
+        match resolved {
+            ResolvedUp::Tun {
+                options, lan_port, ..
+            } => {
+                assert_eq!(
+                    options.netd_socket,
+                    PathBuf::from("/run/corsax/netd.sock"),
+                    "the netd socket default must stay /run/corsax/netd.sock"
+                );
+                assert_eq!(options.interface_name, None);
+                assert_eq!(options.tun_cidr, None);
+                assert_eq!(options.fwmark, None);
+                assert_eq!(
+                    options.bypass_cidrs,
+                    Vec::<String>::new(),
+                    "no --bypass-cidr means no bypass routes"
+                );
+                assert_eq!(lan_port, None, "no --lan-port means no LAN listener");
+            }
+            other @ ResolvedUp::Proxy { .. } => {
+                panic!("expected a resolved TUN configuration, got {other:?}")
+            }
+        }
+
+        let resolved = resolve_up_options(ModeFlags {
+            mode: UpMode::Tun,
+            lan_port: Some(8080),
+            netd_socket: Some(PathBuf::from("/tmp/example-netd.sock")),
+            tun_name: Some("tun9".to_owned()),
+            tun_cidr: Some("10.201.0.1/24".to_owned()),
+            fwmark: Some(0xCA05),
+            bypass_cidr: vec!["203.0.113.0/24".to_owned(), "198.51.100.7/32".to_owned()],
+            ..ModeFlags::default()
+        })
+        .expect("fully specified tun mode should resolve");
+        match resolved {
+            ResolvedUp::Tun {
+                options, lan_port, ..
+            } => {
+                assert_eq!(options.netd_socket, PathBuf::from("/tmp/example-netd.sock"));
+                assert_eq!(options.interface_name.as_deref(), Some("tun9"));
+                assert_eq!(
+                    options.tun_cidr,
+                    Some((Ipv4Addr::new(10, 201, 0, 1), 24)),
+                    "the CIDR flag should be parsed during resolution"
+                );
+                assert_eq!(options.fwmark, Some(0xCA05));
+                assert_eq!(
+                    options.bypass_cidrs,
+                    vec!["203.0.113.0/24".to_owned(), "198.51.100.7/32".to_owned()],
+                    "bypass CIDRs keep argument order"
+                );
+                assert_eq!(
+                    lan_port,
+                    Some(8080),
+                    "an explicit --lan-port stays available in tun mode"
+                );
+            }
+            other @ ResolvedUp::Proxy { .. } => {
+                panic!("expected a resolved TUN configuration, got {other:?}")
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_up_options_rejects_listen_in_tun_mode() {
+        let listen = "127.0.0.1:1080"
+            .parse::<SocketAddr>()
+            .expect("loopback fixture should parse");
+        for lan_port in [None, Some(8080)] {
+            let error = resolve_with_defaults(UpMode::Tun, Some(listen), lan_port)
+                .expect_err("--listen with --mode tun should be rejected");
+            assert!(
+                matches!(error, CliError::ListenWithTunMode),
+                "expected ListenWithTunMode, got {error:?}"
+            );
+            assert!(
+                error.to_string().contains("--lan-port"),
+                "the rejection should point at the supported alternative: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_up_options_rejects_tun_flags_in_proxy_modes() {
+        let cases: Vec<(&'static str, Result<ResolvedUp, CliError>)> = vec![
+            (
+                "--netd-socket",
+                resolve_up_options(ModeFlags {
+                    mode: UpMode::LocalProxy,
+                    netd_socket: Some(PathBuf::from("/tmp/x.sock")),
+                    ..ModeFlags::default()
+                }),
+            ),
+            (
+                "--tun-name",
+                resolve_up_options(ModeFlags {
+                    mode: UpMode::SystemProxy,
+                    tun_name: Some("tun0".to_owned()),
+                    ..ModeFlags::default()
+                }),
+            ),
+            (
+                "--tun-cidr",
+                resolve_up_options(ModeFlags {
+                    mode: UpMode::LocalProxy,
+                    tun_cidr: Some("10.200.0.1/24".to_owned()),
+                    ..ModeFlags::default()
+                }),
+            ),
+            (
+                "--fwmark",
+                resolve_up_options(ModeFlags {
+                    mode: UpMode::LocalProxy,
+                    fwmark: Some(7),
+                    ..ModeFlags::default()
+                }),
+            ),
+            (
+                "--bypass-cidr",
+                resolve_up_options(ModeFlags {
+                    mode: UpMode::LocalProxy,
+                    bypass_cidr: vec!["203.0.113.0/24".to_owned()],
+                    ..ModeFlags::default()
+                }),
+            ),
+        ];
+        for (flag, result) in cases {
+            let error = result.expect_err("a TUN-only flag outside tun mode should be rejected");
+            assert!(
+                matches!(
+                    error,
+                    CliError::TunFlagWithNonTunMode {
+                        flag: found,
+                        mode: UpMode::LocalProxy | UpMode::SystemProxy
+                    } if found == flag
+                ),
+                "flag {flag} should give TunFlagWithNonTunMode, got {error:?}"
+            );
+            assert!(
+                error.to_string().contains(flag) && error.to_string().contains("--mode tun"),
+                "the rejection should name the flag and the required mode: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_up_options_rejects_zero_fwmark_and_bad_cidr_in_tun_mode() {
+        let error = resolve_up_options(ModeFlags {
+            mode: UpMode::Tun,
+            fwmark: Some(0),
+            ..ModeFlags::default()
+        })
+        .expect_err("--fwmark 0 should be rejected during resolution");
+        assert!(
+            matches!(error, CliError::ZeroFwmark),
+            "expected ZeroFwmark, got {error:?}"
+        );
+
+        let error = resolve_up_options(ModeFlags {
+            mode: UpMode::Tun,
+            tun_cidr: Some("10.200.0.1/33".to_owned()),
+            ..ModeFlags::default()
+        })
+        .expect_err("a prefix over 32 should be rejected during resolution");
+        assert!(
+            matches!(error, CliError::InvalidTunCidr { .. }),
+            "expected InvalidTunCidr, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_up_options_proxy_modes_keep_existing_listen_resolution() {
+        let resolved = resolve_with_defaults(UpMode::LocalProxy, None, None)
+            .expect("default local-proxy should resolve");
+        assert_eq!(
+            resolved,
+            ResolvedUp::Proxy {
+                tunnel_mode: TunnelMode::LocalProxy,
+                listen: ResolvedListen::Loopback(0),
+            },
+            "the default must stay an ephemeral loopback local proxy"
+        );
+
+        let listen = "127.0.0.1:1080"
+            .parse::<SocketAddr>()
+            .expect("loopback fixture should parse");
+        let resolved = resolve_with_defaults(UpMode::SystemProxy, Some(listen), None)
+            .expect("system-proxy with a loopback listen should resolve");
+        assert_eq!(
+            resolved,
+            ResolvedUp::Proxy {
+                tunnel_mode: TunnelMode::SystemProxy,
+                listen: ResolvedListen::Loopback(1080),
+            }
+        );
+
+        let resolved = resolve_with_defaults(UpMode::LocalProxy, None, Some(8080))
+            .expect("local-proxy with --lan-port should resolve");
+        assert_eq!(
+            resolved,
+            ResolvedUp::Proxy {
+                tunnel_mode: TunnelMode::LocalProxy,
+                listen: ResolvedListen::Lan(8080),
+            }
+        );
+
+        let error = resolve_with_defaults(UpMode::LocalProxy, Some(listen), Some(8080))
+            .expect_err("--listen plus --lan-port should stay rejected outside tun mode");
+        assert!(
+            matches!(error, CliError::ConflictingListenOptions),
+            "expected ConflictingListenOptions, got {error:?}"
+        );
+    }
+
+    /// Builds baseline TUN options a test can mutate one field at a time.
+    #[cfg(unix)]
+    fn tun_options() -> TunOptions {
+        TunOptions {
+            netd_socket: default_netd_socket_path(),
+            interface_name: None,
+            tun_cidr: None,
+            fwmark: None,
+            bypass_cidrs: Vec::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_tun_setup_config_applies_overrides_and_keeps_defaults() {
+        let defaults = build_tun_setup_config(&tun_options())
+            .expect("default TUN options should build a valid setup");
+        assert_eq!(
+            defaults,
+            TunSetupConfig::default(),
+            "unset flags keep defaults"
+        );
+
+        let mut options = tun_options();
+        options.interface_name = Some("tun9".to_owned());
+        options.tun_cidr = Some((Ipv4Addr::new(10, 201, 0, 1), 24));
+        options.fwmark = Some(42);
+        options.bypass_cidrs = vec!["203.0.113.0/24".to_owned()];
+        let config = build_tun_setup_config(&options).expect("overridden options should build");
+        assert_eq!(config.interface_name, "tun9");
+        assert_eq!(config.ipv4_cidr(), "10.201.0.1/24");
+        assert_eq!(config.fwmark, 42);
+        assert_eq!(config.bypass_ipv4_cidrs, vec!["203.0.113.0/24".to_owned()]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_tun_setup_config_rejects_invalid_tun_values() {
+        let mut cases = Vec::new();
+
+        let mut options = tun_options();
+        options.interface_name = Some("bad;name".to_owned());
+        cases.push(("unsafe interface name", options));
+
+        let mut options = tun_options();
+        options.interface_name = Some("sixteen_chars_xy".to_owned());
+        cases.push(("over-long interface name", options));
+
+        let mut options = tun_options();
+        options.tun_cidr = Some((Ipv4Addr::UNSPECIFIED, 24));
+        cases.push(("unspecified TUN address", options));
+
+        let mut options = tun_options();
+        options.tun_cidr = Some((Ipv4Addr::new(10, 200, 0, 1), 33));
+        cases.push(("prefix over 32 built directly", options));
+
+        let mut options = tun_options();
+        options.fwmark = Some(0);
+        cases.push(("zero fwmark built directly", options));
+
+        for bypass in [
+            vec!["203.0.113.0/33".to_owned()],
+            vec!["203.0.113.0".to_owned()],
+            vec!["203.0.113.0/0".to_owned()],
+            vec!["203.0.113.7/24".to_owned(), "203.0.113.0/24".to_owned()],
+            vec!["203.0.113.0/24".to_owned(); corsax_net::MAX_BYPASS_ROUTES + 1],
+        ] {
+            let mut options = tun_options();
+            options.bypass_cidrs = bypass;
+            cases.push(("invalid bypass CIDRs", options));
+        }
+
+        for (context, options) in cases {
+            let error = build_tun_setup_config(&options)
+                .expect_err("an invalid TUN setup should be rejected before anything starts");
+            assert!(
+                matches!(error, CliError::Netd(_)),
+                "{context} should give a netd validation error, got {error:?}"
+            );
+        }
     }
 }
