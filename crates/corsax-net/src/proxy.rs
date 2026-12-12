@@ -8,10 +8,11 @@
 //! as `tx` and upstream-to-client bytes as `rx`, so totals are visible
 //! on long-lived connections and survive relay errors and aborts.
 //!
-//! This step deliberately forwards raw TCP payloads. The SOCKS5 client
-//! handshake toward the upstream, the TUN data plane (`tun-rs` /
-//! `smoltcp`), and the privileged `corsax-netd` helper are deferred to a
-//! later step, keeping this crate rootless and testable over loopback.
+//! This listener deliberately forwards raw TCP payloads. IP-level
+//! termination lives in the [`crate::tun`] module instead, and the
+//! privileged `corsax-netd` helper (TUN creation, system routing) is
+//! deferred to a later step, keeping this listener rootless and
+//! testable over loopback.
 //! [`corsax_domain::TunnelMode::Tun`] therefore has no listener of its own: binding
 //! fails unless LAN sharing is enabled, in which case the listener
 //! exists purely to serve LAN clients.
