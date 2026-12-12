@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.6.0](https://github.com/bzamr/corsax/compare/cc595928b64baeffce06a35cecf7ff5e276469d4..v0.6.0) - 2026-12-12
+#### Features
+- (**net**) add userspace smoltcp and tun-rs TUN forwarder - ([cc59592](https://github.com/bzamr/corsax/commit/cc595928b64baeffce06a35cecf7ff5e276469d4)) - Amirreza
+
+- - -
+
 ## [v0.5.0](https://github.com/bzamr/corsax/compare/38831cccac963f53587d073eb5bd7a50762232d6..v0.5.0) - 2026-12-11
 #### Features
 - (**cli**) wire corsax-net proxy, speedometer, and per-hop configs into corsax-cli up - ([0c258bb](https://github.com/bzamr/corsax/commit/0c258bb738e22ee4cca86a0487663b45c3ca71b7)) - Amirreza
