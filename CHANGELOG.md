@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.13.0](https://github.com/bzamr/corsax/compare/029d9b9954cf192507824891cc5d9972e51845bd..v0.13.0) - 2026-12-13
+#### Features
+- (**core**) harden multi-hop chaining, reverse rollback, and protect-socket hook - ([cd27d68](https://github.com/bzamr/corsax/commit/cd27d681e633b666c4cb8682fe7c3371c11f1719)) - Amirreza
+#### Documentation
+- update AGENTS.md to reflect current workspace architecture - ([029d9b9](https://github.com/bzamr/corsax/commit/029d9b9954cf192507824891cc5d9972e51845bd)) - Amirreza
+
+- - -
+
 ## [v0.12.0](https://github.com/bzamr/corsax/compare/ea77ccd88cc1fa16eb2f175cfcd35292446b4630..v0.12.0) - 2026-12-13
 #### Features
 - (**dns,netd**) add TTL response cache and multi-listener DNS hosting - ([ea77ccd](https://github.com/bzamr/corsax/commit/ea77ccd88cc1fa16eb2f175cfcd35292446b4630)) - Amirreza
