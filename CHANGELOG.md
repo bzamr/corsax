@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.12.0](https://github.com/bzamr/corsax/compare/ea77ccd88cc1fa16eb2f175cfcd35292446b4630..v0.12.0) - 2026-12-13
+#### Features
+- (**dns,netd**) add TTL response cache and multi-listener DNS hosting - ([ea77ccd](https://github.com/bzamr/corsax/commit/ea77ccd88cc1fa16eb2f175cfcd35292446b4630)) - Amirreza
+
+- - -
+
 ## [v0.11.0](https://github.com/bzamr/corsax/compare/0db40998d17a8a24437cd9499f24b6ba8f87f859..v0.11.0) - 2026-12-12
 #### Features
 - (**dns,cli**) add exit-IP and DNS leak diagnostics and CLI SetDns wiring - ([0db4099](https://github.com/bzamr/corsax/commit/0db40998d17a8a24437cd9499f24b6ba8f87f859)) - Amirreza
