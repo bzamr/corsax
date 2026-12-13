@@ -7,8 +7,40 @@
 //!
 //! - `initialize` carries [`corsax_plugin_sdk::PluginRequest::Initialize`].
 //! - `start` carries [`corsax_plugin_sdk::PluginRequest::Start`]; hop `i` receives hop
-//!   `i - 1`'s listen address as `upstream_socks_addr`.
+//!   `i - 1`'s effective listen address as `upstream_socks_addr`. The effective
+//!   address is the one from the previous hop's `Ready` notification when the
+//!   plugin reported a usable one before its follow-up `health_check`
+//!   completed (so a plugin that binds an ephemeral port still chains
+//!   correctly); otherwise it is the allocated address the plugin was asked
+//!   to listen on, which compliant plugins bind. A `Ready` address is
+//!   usable only when it is a loopback address with a nonzero port, or an
+//!   unspecified address (rewritten to `127.0.0.1` with the same port):
+//!   every chain endpoint stays on loopback, as the allocated addresses
+//!   are. Anything else is logged and ignored, falling back to the
+//!   allocated address.
+//! - `health_check` carries [`corsax_plugin_sdk::PluginRequest::HealthCheck`]
+//!   and is sent right after every `start`, so a hop that answered `start`
+//!   but is already unresponsive still aborts startup.
 //! - `stop` carries [`corsax_plugin_sdk::PluginRequest::Stop`].
+//! - `protect_socket` carries [`corsax_plugin_sdk::PluginRequest::ProtectSocket`]
+//!   when the Host asks via [`ChainOrchestrator::protect_socket`].
+//!
+//! # Socket protection
+//!
+//! The SDK defines `ProtectSocket` only as a Host-to-plugin *request*: there
+//! is no plugin-to-Host notification a plugin could emit to ask for socket
+//! protection, and the raw descriptor it carries is interpreted in the
+//! plugin process's own descriptor table. [`ChainOrchestrator::protect_socket`]
+//! forwards such a request to one already-running hop (the Android
+//! `VpnService` shape, where the plugin process can call `protect` itself).
+//! Marking a plugin-owned socket with the privileged helper's `fwmark`
+//! (`NetdClient::protect_socket` in `corsax-net`) is a different seam: the
+//! daemon stamps the descriptor handed over by the *Host*, so it needs a
+//! host-owned socket, or an `SCM_RIGHTS` channel carrying the plugin's
+//! socket into the Host. Neither exists on the stdio JSON-RPC transport
+//! today, so hosts that run plugins out-of-process must keep plugin egress
+//! out of the TUN by other means (e.g. bypass routes) until that transport
+//! lands.
 //!
 //! Unsolicited plugin output is streamed into the [`EventBus`] as it
 //! arrives. Notifications arrive either as a `plugin_notification`
@@ -25,7 +57,7 @@
 
 use std::ffi::OsString;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -156,6 +188,15 @@ pub enum OrchestratorError {
         /// Human-readable error description.
         message: String,
     },
+    /// No running hop has the requested hop id.
+    #[error("no running plugin hop with id {hop_id}")]
+    UnknownHop {
+        /// Hop id that matched no running plugin.
+        hop_id: String,
+    },
+    /// No connection is active.
+    #[error("no connection is active")]
+    NotConnected,
 }
 
 /// A plugin child process under orchestration.
@@ -164,6 +205,7 @@ struct RunningPlugin {
     process: Child,
     stdin: ChildStdin,
     responses: mpsc::UnboundedReceiver<JsonRpcResponse>,
+    ready_addrs: Option<mpsc::UnboundedReceiver<SocketAddr>>,
     reader_task: JoinHandle<()>,
     expected_exit: Arc<AtomicBool>,
     next_request_id: u64,
@@ -267,6 +309,56 @@ impl RunningPlugin {
                 }),
             };
         }
+    }
+
+    /// Asks the plugin whether it is alive and responsive.
+    async fn health_check(&mut self) -> Result<(), OrchestratorError> {
+        let params = serde_json::to_value(PluginRequest::HealthCheck).map_err(|source| {
+            OrchestratorError::Serialization {
+                hop_id: self.hop_id.clone(),
+                source,
+            }
+        })?;
+        self.call("health_check", params).await?;
+        Ok(())
+    }
+
+    /// Forwards a socket-protection request for raw descriptor `fd`,
+    /// interpreted in this plugin process's descriptor table.
+    async fn protect_socket(&mut self, fd: i32) -> Result<(), OrchestratorError> {
+        let params =
+            serde_json::to_value(PluginRequest::ProtectSocket { fd }).map_err(|source| {
+                OrchestratorError::Serialization {
+                    hop_id: self.hop_id.clone(),
+                    source,
+                }
+            })?;
+        self.call("protect_socket", params).await?;
+        Ok(())
+    }
+
+    /// Discards any `Ready` addresses queued so far (e.g. reported
+    /// during `initialize`), keeping the receiver for the `start`
+    /// exchange that follows.
+    fn discard_ready_addrs(&mut self) {
+        if let Some(receiver) = &mut self.ready_addrs {
+            while receiver.try_recv().is_ok() {}
+        }
+    }
+
+    /// Takes the `Ready` receiver, drains it, and returns the most
+    /// recent address reported during the `start` exchange. The
+    /// receiver is dropped on return: the pump's later sends fail and
+    /// are ignored (the notifications still reach the event bus as
+    /// logs), so a plugin re-emitting `Ready` for the life of the
+    /// connection cannot grow an undrained queue.
+    fn take_ready_addr(&mut self) -> Option<SocketAddr> {
+        let mut receiver = self.ready_addrs.take()?;
+        let mut latest = None;
+        while let Ok(addr) = receiver.try_recv() {
+            latest = Some(addr);
+        }
+        latest
     }
 
     /// Asks the plugin to stop, then terminates the process if it does not
@@ -382,13 +474,17 @@ impl ChainOrchestrator {
         !self.plugins.is_empty()
     }
 
-    /// Returns the listen address allocated for each hop of the active
+    /// Returns the effective listen address of each hop of the active
     /// connection, in hop order.
     ///
-    /// Empty while no connection is active. The addresses are the ones
-    /// handed to each hop as its `socks_listen_addr` on `start`; they are
-    /// recorded only after every hop has started successfully and are
-    /// cleared on disconnect or on a failed connection attempt.
+    /// Empty while no connection is active. An address is the one the
+    /// hop reported in its `Ready` notification when it sent a usable
+    /// one before its follow-up `health_check` completed, and the
+    /// allocated address handed to it as its `socks_listen_addr`
+    /// otherwise; either way it is the endpoint the next hop receives
+    /// as its upstream. Addresses are recorded only after every hop
+    /// has started successfully and are cleared on disconnect or on a
+    /// failed connection attempt.
     #[must_use]
     pub fn listen_addrs(&self) -> &[SocketAddr] {
         &self.listen_addrs
@@ -404,16 +500,80 @@ impl ChainOrchestrator {
         self.listen_addrs.last().copied()
     }
 
+    /// Probes every running hop with a `health_check` request, in hop
+    /// order.
+    ///
+    /// A failed probe leaves the published connection state and the
+    /// reported listen addresses unchanged; tearing the connection
+    /// down afterwards is the caller's decision (see
+    /// [`ChainOrchestrator::disconnect`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OrchestratorError::NotConnected`] when no connection
+    /// is active, or the first hop's failure; hops after a failing hop
+    /// are not probed.
+    pub async fn health_check(&mut self) -> Result<(), OrchestratorError> {
+        if self.plugins.is_empty() {
+            return Err(OrchestratorError::NotConnected);
+        }
+        for plugin in &mut self.plugins {
+            plugin.health_check().await?;
+        }
+        Ok(())
+    }
+
+    /// Forwards a `protect_socket` request for raw descriptor `fd` to
+    /// the running hop `hop_id`.
+    ///
+    /// The descriptor is interpreted in that plugin process's own
+    /// descriptor table (see the module documentation's socket
+    /// protection section): this is the Android `VpnService` shape,
+    /// where the plugin process protects its own socket. It does not
+    /// mark a host-owned socket with the privileged helper. The caller
+    /// must supply a descriptor known to be open in that plugin; the
+    /// value is forwarded untouched, and refusing an invalid one is
+    /// the plugin's job. A failed request leaves the published
+    /// connection state unchanged; tearing the connection down
+    /// afterwards is the caller's decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OrchestratorError::UnknownHop`] when no running hop
+    /// has that id, or the hop's failure to answer the request.
+    pub async fn protect_socket(&mut self, hop_id: &str, fd: i32) -> Result<(), OrchestratorError> {
+        let plugin = self
+            .plugins
+            .iter_mut()
+            .find(|plugin| plugin.hop_id == hop_id)
+            .ok_or_else(|| OrchestratorError::UnknownHop {
+                hop_id: hop_id.to_owned(),
+            })?;
+        plugin.protect_socket(fd).await
+    }
+
     /// Validates `chain` and starts one plugin process per hop.
     ///
     /// `commands` must contain exactly one [`HopCommand`] per hop, in hop
     /// order. Each hop is initialised (`initialize`) and then started
     /// (`start`) with a freshly allocated ephemeral
-    /// `127.0.0.1:<port>` listen address; hop `i` receives hop `i - 1`'s
-    /// address as its upstream. On any failure, already-started hops are
-    /// stopped again before the error is returned.
+    /// `127.0.0.1:<port>` listen address, followed by a `health_check`;
+    /// hop `i` receives hop `i - 1`'s effective listen address (its
+    /// usable `Ready` address when reported before the follow-up
+    /// `health_check` completed, else the allocated one) as its
+    /// upstream. On any failure, every spawned hop — including the one
+    /// that just failed — is stopped again in reverse order before the
+    /// error is returned, and no listen addresses are reported for the
+    /// rolled-back connection.
     ///
-    /// On success the allocated addresses are available through
+    /// This method is not cancellation-safe: dropping the future
+    /// mid-startup leaves already-spawned hops running (state stays
+    /// `Connecting`, [`ChainOrchestrator::is_connected`] is true, no
+    /// listen addresses are reported). The caller must then
+    /// [`disconnect`](ChainOrchestrator::disconnect) — or drop the
+    /// orchestrator — before retrying.
+    ///
+    /// On success the effective addresses are available through
     /// [`ChainOrchestrator::listen_addrs`] and
     /// [`ChainOrchestrator::exit_listen_addr`].
     ///
@@ -457,8 +617,8 @@ impl ChainOrchestrator {
         self.set_state(ConnectionState::Connecting);
 
         match self.start_hops(chain, commands, &listen_addrs).await {
-            Ok(payload) => {
-                self.listen_addrs = listen_addrs;
+            Ok((payload, effective_addrs)) => {
+                self.listen_addrs = effective_addrs;
                 let started_at_unix = now_unix_secs();
                 self.set_state(ConnectionState::Connected {
                     exit_ip: payload_str(payload.as_ref(), "exit_ip"),
@@ -535,26 +695,41 @@ impl ChainOrchestrator {
     }
 
     /// Spawns and starts every hop in order, returning the last hop's
-    /// `start` response payload.
+    /// `start` response payload and every hop's effective listen
+    /// address.
+    ///
+    /// Each plugin is recorded in `self.plugins` as soon as it spawns,
+    /// before any request is sent to it, so a failure partway through a
+    /// hop's startup leaves the failing hop in the list the caller's
+    /// rollback stops (in reverse order) instead of being dropped with
+    /// only the kill-on-drop fallback.
     async fn start_hops(
         &mut self,
         chain: &ConnectionChain,
         commands: &[HopCommand],
         listen_addrs: &[SocketAddr],
-    ) -> Result<Option<Value>, OrchestratorError> {
+    ) -> Result<(Option<Value>, Vec<SocketAddr>), OrchestratorError> {
         let mut upstream_socks_addr: Option<SocketAddr> = None;
+        let mut effective_addrs: Vec<SocketAddr> = Vec::with_capacity(chain.hops.len());
         let mut last_payload: Option<Value> = None;
 
-        for ((hop, command), listen_addr) in chain
+        for ((hop, command), allocated_addr) in chain
             .hops
             .iter()
             .zip(commands.iter())
             .zip(listen_addrs.iter())
         {
-            let listen_addr = *listen_addr;
+            let allocated_addr = *allocated_addr;
 
-            let (mut plugin, plugin_data_dir) =
+            let (plugin, plugin_data_dir) =
                 spawn_plugin(hop, command, &self.data_dir, &self.event_bus).await?;
+            self.plugins.push(plugin);
+            let plugin =
+                self.plugins
+                    .last_mut()
+                    .ok_or_else(|| OrchestratorError::PluginExited {
+                        hop_id: hop.hop_id.clone(),
+                    })?;
 
             let initialize_params = serde_json::to_value(PluginRequest::Initialize {
                 data_dir: plugin_data_dir.to_string_lossy().into_owned(),
@@ -565,8 +740,13 @@ impl ChainOrchestrator {
             })?;
             plugin.call("initialize", initialize_params).await?;
 
+            // A `Ready` emitted during `initialize` predates this
+            // hop's listen socket; only addresses reported from the
+            // `start` exchange on are adopted for chaining.
+            plugin.discard_ready_addrs();
+
             let start_params = serde_json::to_value(PluginRequest::Start {
-                socks_listen_addr: listen_addr.to_string(),
+                socks_listen_addr: allocated_addr.to_string(),
                 upstream_socks_addr: upstream_socks_addr.map(|addr| addr.to_string()),
                 config: hop.params.clone(),
             })
@@ -586,18 +766,38 @@ impl ChainOrchestrator {
                 }
                 _ => None,
             };
+            plugin.health_check().await?;
 
+            // A usable `Ready` reported during the `start` exchange
+            // names the address the plugin actually bound (possibly
+            // not the allocated one); without one, the allocated
+            // address the plugin was asked to listen on is the chain
+            // endpoint — worth a warning, since a plugin that bound a
+            // different port without reporting it leaves this endpoint
+            // dead for the next hop.
+            let effective_addr = if let Some(addr) = plugin.take_ready_addr() {
+                addr
+            } else {
+                tracing::warn!(
+                    hop_id = hop.hop_id.as_str(),
+                    allocated_addr = %allocated_addr,
+                    "plugin hop reported no usable ready address; \
+                     chaining on the allocated address"
+                );
+                allocated_addr
+            };
             tracing::debug!(
                 hop_id = hop.hop_id.as_str(),
-                listen_addr = %listen_addr,
+                listen_addr = %effective_addr,
+                allocated_addr = %allocated_addr,
                 upstream_socks_addr = ?upstream_socks_addr,
                 "plugin hop started"
             );
-            upstream_socks_addr = Some(listen_addr);
-            self.plugins.push(plugin);
+            upstream_socks_addr = Some(effective_addr);
+            effective_addrs.push(effective_addr);
         }
 
-        Ok(last_payload)
+        Ok((last_payload, effective_addrs))
     }
 }
 
@@ -647,12 +847,14 @@ async fn spawn_plugin(
         })?;
 
     let (response_tx, response_rx) = mpsc::unbounded_channel();
+    let (ready_tx, ready_rx) = mpsc::unbounded_channel();
     let expected_exit = Arc::new(AtomicBool::new(false));
     let reader_task = tokio::spawn(pump_plugin_stdout(
         stdout,
         hop.hop_id.clone(),
         event_bus.clone(),
         response_tx,
+        ready_tx,
         Arc::clone(&expected_exit),
     ));
 
@@ -661,6 +863,7 @@ async fn spawn_plugin(
         process,
         stdin,
         responses: response_rx,
+        ready_addrs: Some(ready_rx),
         reader_task,
         expected_exit,
         next_request_id: 1,
@@ -692,6 +895,7 @@ async fn pump_plugin_stdout(
     hop_id: String,
     event_bus: EventBus,
     responses: mpsc::UnboundedSender<JsonRpcResponse>,
+    ready_addrs: mpsc::UnboundedSender<SocketAddr>,
     expected_exit: Arc<AtomicBool>,
 ) {
     let mut lines = BufReader::new(stdout).lines();
@@ -723,7 +927,15 @@ async fn pump_plugin_stdout(
         }
 
         if let Ok(frame) = serde_json::from_str::<JsonRpcNotification>(&line) {
-            forward_notification(&frame, &hop_id, &event_bus, &mut totals);
+            if let Some(ready_addr) = forward_notification(&frame, &hop_id, &event_bus, &mut totals)
+            {
+                // The receiving hop may already be gone (rolled back,
+                // disconnected, or past its one startup drain); the
+                // event-bus log above still records the address, so a
+                // dead channel only drops the copy the startup path
+                // would have consumed.
+                let _delivered = ready_addrs.send(ready_addr);
+            }
             continue;
         }
 
@@ -792,13 +1004,17 @@ impl TelemetryTotals {
     }
 }
 
-/// Forwards one plugin notification to the event bus.
+/// Forwards one plugin notification to the event bus, returning the
+/// validated listen address when the notification is a usable
+/// `Ready`: a loopback address with a nonzero port, or an unspecified
+/// address rewritten to loopback (chain endpoints never leave this
+/// host, matching the allocated-address invariant).
 fn forward_notification(
     frame: &JsonRpcNotification,
     hop_id: &str,
     event_bus: &EventBus,
     totals: &mut TelemetryTotals,
-) {
+) -> Option<SocketAddr> {
     match notification_from(frame) {
         Some(PluginNotification::Ready { listen_addr }) => {
             publish_log(
@@ -807,9 +1023,34 @@ fn forward_notification(
                 LogLevel::Info,
                 format!("plugin ready at {listen_addr}"),
             );
+            match listen_addr.parse::<SocketAddr>() {
+                Ok(addr) if addr.port() != 0 && addr.ip().is_loopback() => Some(addr),
+                Ok(addr) if addr.port() != 0 && addr.ip().is_unspecified() => Some(
+                    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port()),
+                ),
+                Ok(addr) => {
+                    tracing::warn!(
+                        hop_id,
+                        listen_addr = listen_addr.as_str(),
+                        parsed = %addr,
+                        "ignoring plugin ready address that is not a usable loopback endpoint"
+                    );
+                    None
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        hop_id,
+                        listen_addr = listen_addr.as_str(),
+                        error = %error,
+                        "ignoring unparseable plugin ready address"
+                    );
+                    None
+                }
+            }
         }
         Some(PluginNotification::Log { level, message }) => {
             publish_log(event_bus, hop_id, parse_log_level(&level), message);
+            None
         }
         Some(PluginNotification::Telemetry {
             rx_bytes_per_sec,
@@ -817,9 +1058,11 @@ fn forward_notification(
         }) => {
             let snapshot = totals.record(rx_bytes_per_sec, tx_bytes_per_sec);
             let _delivered = event_bus.publish(CorsaxEvent::Telemetry(snapshot));
+            None
         }
         Some(PluginNotification::Error { message }) => {
             publish_log(event_bus, hop_id, LogLevel::Error, message);
+            None
         }
         Some(_) | None => {
             tracing::warn!(
@@ -836,6 +1079,7 @@ fn forward_notification(
                     frame.method
                 ),
             );
+            None
         }
     }
 }

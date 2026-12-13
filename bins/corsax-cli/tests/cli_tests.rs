@@ -529,16 +529,23 @@ fn up_rejects_conflicting_listen_options() {
 }
 
 /// Fake plugin speaking just enough JSON-RPC for `up`: it logs the
-/// `config` from its `start` request, binds the requested listen
-/// address as a TCP echo server, and exits on `stop`. When the hop
-/// config carries a `stop_marker` path it writes that file on `stop`,
-/// letting rollback tests prove the plugin was stopped via the
-/// filesystem instead of racing event-bus output.
+/// `config`, upstream, and listen address from its `start` request,
+/// binds the requested listen address as a TCP echo server, and exits
+/// on `stop`. A hop started with an upstream relays accepted payload
+/// to that upstream instead of echoing, so multi-hop tests prove
+/// traffic traverses every hop. It retries the requested bind
+/// briefly, then falls back to an ephemeral port, reporting the bound
+/// address in its log line and a `Ready` notification (the path a
+/// plugin binding `127.0.0.1:0` takes). When the hop config carries a
+/// `stop_marker` path it writes that file on `stop`; with `stop_log`
+/// plus `hop_label` it appends its label instead, letting tests prove
+/// stop order via the filesystem instead of racing event-bus output.
 const FAKE_PLUGIN_SCRIPT: &str = r#"#!/usr/bin/env python3
 import json
 import socket
 import sys
 import threading
+import time
 
 
 def send(obj):
@@ -568,7 +575,46 @@ def echo_loop(listener):
         threading.Thread(target=handle, args=(conn,), daemon=True).start()
 
 
+def pump(src, dst):
+    try:
+        while True:
+            data = src.recv(65536)
+            if not data:
+                break
+            dst.sendall(data)
+    except OSError:
+        pass
+    try:
+        dst.shutdown(socket.SHUT_WR)
+    except OSError:
+        pass
+
+
+def relay_loop(listener, upstream):
+    while True:
+        try:
+            conn, _ = listener.accept()
+        except OSError:
+            return
+
+        def handle(client):
+            try:
+                host, port = upstream.rsplit(":", 1)
+                dest = socket.create_connection((host, int(port)))
+            except OSError:
+                client.close()
+                return
+            threading.Thread(target=pump, args=(dest, client), daemon=True).start()
+            pump(client, dest)
+            dest.close()
+            client.close()
+
+        threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+
 stop_marker = None
+stop_log = None
+hop_label = None
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -584,22 +630,50 @@ for line in sys.stdin:
         hop_config = params.get("config")
         if isinstance(hop_config, dict):
             stop_marker = hop_config.get("stop_marker")
-        send({
-            "jsonrpc": "2.0",
-            "method": "plugin_notification",
-            "params": {"log": {"level": "info", "message": "mock-config " + json.dumps(params.get("config"))}},
-        })
+            stop_log = hop_config.get("stop_log")
+            hop_label = hop_config.get("hop_label")
+        upstream = params.get("upstream_socks_addr")
         host, port = params["socks_listen_addr"].rsplit(":", 1)
         listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((host, int(port)))
+        # The orchestrator frees its allocation probe before we bind,
+        # so retry briefly, then fall back to an ephemeral port and
+        # report the real address via Ready below.
+        bound = False
+        for _ in range(20):
+            try:
+                listener.bind((host, int(port)))
+                bound = True
+                break
+            except OSError:
+                time.sleep(0.05)
+        if not bound:
+            listener.bind((host, 0))
         listener.listen(16)
-        threading.Thread(target=echo_loop, args=(listener,), daemon=True).start()
+        bound_host, bound_port = listener.getsockname()[:2]
+        bound_addr = str(bound_host) + ":" + str(bound_port)
+        send({
+            "jsonrpc": "2.0",
+            "method": "plugin_notification",
+            "params": {"log": {"level": "info", "message": "mock-config " + json.dumps(params.get("config")) + " upstream=" + str(upstream) + " listen=" + bound_addr}},
+        })
+        send({
+            "jsonrpc": "2.0",
+            "method": "plugin_notification",
+            "params": {"ready": {"listen_addr": bound_addr}},
+        })
+        if upstream:
+            threading.Thread(target=relay_loop, args=(listener, upstream), daemon=True).start()
+        else:
+            threading.Thread(target=echo_loop, args=(listener,), daemon=True).start()
         send({"jsonrpc": "2.0", "id": rid, "result": {"ok": {"payload": {"exit_ip": "203.0.113.7", "country": "NL"}}}})
     elif method == "stop":
         if stop_marker:
             with open(stop_marker, "w") as fh:
                 fh.write("stopped")
+        if stop_log and hop_label:
+            with open(stop_log, "a") as fh:
+                fh.write(hop_label + "\n")
         send({"jsonrpc": "2.0", "id": rid, "result": {"ok": {"payload": None}}})
         break
     else:
@@ -657,6 +731,20 @@ fn up_collect_until(lines: &mpsc::Receiver<String>, collected: &mut Vec<String>,
             ),
         }
     }
+}
+
+/// Extracts `field`'s value from the collected `mock-config` log line
+/// targeted at `hop_id` (either `wireguard-1` or `wireguard-2`).
+fn collected_hop_field(collected: &[String], hop_id: &str, field: &str) -> String {
+    let line = collected
+        .iter()
+        .find(|line| line.contains(&format!("{hop_id}:")) && line.contains("mock-config"))
+        .unwrap_or_else(|| panic!("{hop_id} mock-config line should be collected"));
+    line.split(field)
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("{hop_id} line should carry {field}: {line}"))
+        .to_owned()
 }
 
 /// Parses the socket address printed after `local proxy listening on `.
@@ -748,8 +836,14 @@ fn spawn_up_with_args(
         config.to_string_lossy().into_owned(),
     ];
     args.extend(extra.iter().cloned());
+    spawn_up_from_args(&args)
+}
+
+/// Spawns `up` with a fully built argument list, piping stdout into a
+/// line channel like [`spawn_up_with_args`].
+fn spawn_up_from_args(args: &[String]) -> (ManagedChild, mpsc::Receiver<String>) {
     let child = Command::new(cli_path())
-        .args(&args)
+        .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
@@ -878,6 +972,150 @@ fn up_forwards_traffic_through_local_proxy_and_meters_it() {
         collected.join("\n")
     );
     up_collect_until(&lines, &mut collected, &["disconnected"]);
+}
+
+#[test]
+fn up_multi_hop_forwards_through_local_proxy_and_meters_it() {
+    let temp = TempDir::new("up-multi-hop-e2e");
+    let keys_dir = temp.join("keys");
+    keygen_into(&keys_dir);
+
+    let bundle = pack_fake_plugin_bundle(&temp.path, &keys_dir);
+
+    let stop_log = temp.join("stopped.txt");
+    let stop_log_text = stop_log.to_string_lossy().into_owned();
+    let config_zero = temp.join("hop0.json");
+    fs::write(
+        &config_zero,
+        format!(
+            r#"{{"endpoint":"hop-zero.example:51820","hop_label":"hop-1","stop_log":{stop_log_text:?}}}"#
+        ),
+    )
+    .expect("hop 0 fixture config should be writable");
+    let config_one = temp.join("hop1.json");
+    fs::write(
+        &config_one,
+        format!(
+            r#"{{"endpoint":"hop-one.example:51820","hop_label":"hop-2","stop_log":{stop_log_text:?}}}"#
+        ),
+    )
+    .expect("hop 1 fixture config should be writable");
+
+    let bundle_text = bundle.to_string_lossy().into_owned();
+    let pubkey_text = keys_dir
+        .join("verifying.pub")
+        .to_string_lossy()
+        .into_owned();
+    let spec_zero = format!("0={}", config_zero.display());
+    let spec_one = format!("1={}", config_one.display());
+    let args = vec![
+        "up".to_owned(),
+        "--plugin".to_owned(),
+        bundle_text.clone(),
+        "--plugin".to_owned(),
+        bundle_text,
+        "--pubkey".to_owned(),
+        pubkey_text,
+        "--hop-config".to_owned(),
+        spec_zero,
+        "--hop-config".to_owned(),
+        spec_one,
+        "--listen".to_owned(),
+        "127.0.0.1:0".to_owned(),
+    ];
+    let (mut child, lines) = spawn_up_from_args(&args);
+
+    let mut collected: Vec<String> = Vec::new();
+    up_collect_until(
+        &lines,
+        &mut collected,
+        &[
+            "local proxy listening on",
+            "hop-zero.example:51820",
+            "hop-one.example:51820",
+        ],
+    );
+    let listening = collected
+        .iter()
+        .find(|line| line.contains("local proxy listening on"))
+        .expect("listening line should have been collected");
+    let proxy_addr = parse_listening_addr(listening);
+
+    // Each hop's mock-config log line is targeted at its hop id
+    // (`wireguard-1` first, `wireguard-2` second); hop 2 must have
+    // been handed hop 1's listen address as its upstream, and the
+    // proxy banner must forward to hop 2 (the exit hop).
+    let first_listen = collected_hop_field(&collected, "wireguard-1", "listen=");
+    let second_upstream = collected_hop_field(&collected, "wireguard-2", "upstream=");
+    let second_listen = collected_hop_field(&collected, "wireguard-2", "listen=");
+    assert_eq!(
+        collected_hop_field(&collected, "wireguard-1", "upstream="),
+        "None",
+        "the first hop should have no upstream"
+    );
+    assert_eq!(
+        second_upstream, first_listen,
+        "hop 2 must chain onto hop 1's listen address"
+    );
+    assert_ne!(
+        first_listen, second_listen,
+        "each hop needs its own ephemeral port"
+    );
+    assert!(
+        listening.contains(&format!("forwarding to {second_listen}")),
+        "the local proxy should forward to the exit hop {second_listen}: {listening}"
+    );
+
+    // The payload echoes back through proxy -> exit hop -> hop 1 ->
+    // echo server and is metered in both directions.
+    assert_echo_round_trip(proxy_addr, b"hello-multi-hop!!");
+
+    up_collect_until(&lines, &mut collected, &["total_rx=17"]);
+    let telemetry = collected
+        .iter()
+        .find(|line| line.contains("total_rx=17"))
+        .expect("telemetry line should have been collected");
+    assert!(
+        telemetry.contains("total_tx=17"),
+        "telemetry should meter both directions: {telemetry}"
+    );
+
+    sigint_and_assert_reverse_stop(&mut child, &lines, &mut collected, &stop_log);
+}
+
+/// Sends SIGINT to a running multi-hop `up`, asserts clean exit, and
+/// verifies from the plugins' shared stop log that teardown stopped
+/// the exit hop before hop 1. (Both plugins append their label on
+/// `stop`, before answering, and `up` only prints "disconnected"
+/// after the orchestrator finished stopping them.)
+fn sigint_and_assert_reverse_stop(
+    child: &mut ManagedChild,
+    lines: &mpsc::Receiver<String>,
+    collected: &mut Vec<String>,
+    stop_log: &Path,
+) {
+    let pid = child.0.id();
+    let kill = Command::new("kill")
+        .args(["-INT", &pid.to_string()])
+        .status()
+        .expect("kill command should run");
+    assert!(kill.success(), "kill -INT should be delivered to up");
+
+    let status = wait_for_up_exit(child, collected);
+    assert!(
+        status.success(),
+        "multi-hop up should exit successfully after SIGINT, got {status}; collected:\n{}",
+        collected.join("\n")
+    );
+    up_collect_until(lines, collected, &["disconnected"]);
+
+    let stopped =
+        fs::read_to_string(stop_log).expect("both hops should have recorded receiving stop");
+    assert_eq!(
+        stopped.lines().collect::<Vec<_>>(),
+        ["hop-2", "hop-1"],
+        "SIGINT teardown should stop hops in reverse order"
+    );
 }
 
 #[test]
@@ -1529,11 +1767,13 @@ fn up_tun_mock_netd_round_trip_and_sigint_teardown() {
         "exactly one TUN should be opened and closed"
     );
     // Socket protection is deferred (see `run_tun_mode` in the CLI):
-    // the loopback exit hop needs no marking, and no other socket is
-    // ever handed to the daemon by this CLI today.
+    // the SDK's ProtectSocket is a Host-to-plugin request whose
+    // descriptor lives in the plugin's table, the loopback exit hop
+    // needs no marking, and no host-owned socket is ever handed to
+    // the daemon by this CLI today.
     assert!(
         recorded.protected_marks.is_empty(),
-        "ProtectSocket stays unwired until the orchestrator surfaces sockets"
+        "ProtectSocket stays unwired until plugin sockets reach the Host"
     );
 }
 

@@ -105,6 +105,16 @@ pub enum PluginRequest {
     /// Checks that the plugin process is alive and responsive.
     HealthCheck,
     /// Protects a socket against Android `VpnService` routing loops.
+    ///
+    /// This is a Host-to-plugin *request*: the plugin process protects
+    /// its own socket, so `fd` is interpreted in the plugin's
+    /// descriptor table. There is deliberately no matching
+    /// [`PluginNotification`] variant — a plugin cannot emit this over
+    /// the JSON-RPC transport, and a bare descriptor number would be
+    /// meaningless in the Host's table anyway. A Host-side seam that
+    /// marks plugin-owned sockets (e.g. an `SCM_RIGHTS` channel into
+    /// the Host plus a notification asking for protection) would be a
+    /// new wire addition, not something this variant provides.
     ProtectSocket {
         /// Raw file descriptor handed to `VpnService.protect`.
         fd: i32,
@@ -136,6 +146,17 @@ pub enum PluginResponse {
 #[serde(rename_all = "snake_case")]
 pub enum PluginNotification {
     /// The local proxy endpoint is ready to accept connections.
+    ///
+    /// Send this before answering the `start` request (plugins that
+    /// also answer a follow-up `health_check` may send it up to that
+    /// exchange completing): the Host adopts it as this hop's chain
+    /// endpoint only when received within that window, preferring it
+    /// over the requested `socks_listen_addr` — which is how a plugin
+    /// that binds an ephemeral port reports where it actually
+    /// listens. The Host accepts only a loopback address with a
+    /// nonzero port (an unspecified address is rewritten to
+    /// loopback); anything else, and any later `Ready`, is logged
+    /// only.
     Ready {
         /// Address clients should connect to, e.g. `127.0.0.1:1080`.
         listen_addr: String,
