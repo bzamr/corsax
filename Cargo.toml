@@ -52,7 +52,8 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["process", "io-util", "io-std", "sync", "rt", "time", "fs", "net", "macros"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-tun-rs = { version = "2.8.21", features = ["async"] }
+# `async` alone: tun-rs's default `address-management` pulls netconfig-rs; netd installs routes via `ip` itself.
+tun-rs = { version = "2.8.21", default-features = false, features = ["async"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 [dependencies]
