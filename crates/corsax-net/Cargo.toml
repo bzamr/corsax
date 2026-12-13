@@ -9,9 +9,6 @@ description = "User-space data plane and traffic metering for Corsax"
 [lints]
 workspace = true
 
-[dev-dependencies]
-smoltcp.workspace = true
-
 [dependencies]
 corsax-domain.workspace = true
 getrandom.workspace = true
