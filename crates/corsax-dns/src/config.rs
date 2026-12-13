@@ -34,6 +34,14 @@ pub const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// queries; each individual read and write also gets this budget).
 pub const DEFAULT_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default number of cached upstream responses kept in memory.
+pub const DEFAULT_CACHE_MAX_ENTRIES: usize = 1024;
+/// Default lower bound applied to a cache entry's lifetime. Zero keeps
+/// upstream TTLs authoritative, including "do not cache" TTL 0 answers.
+pub const DEFAULT_CACHE_MIN_TTL: Duration = Duration::ZERO;
+/// Default upper bound applied to a cache entry's lifetime (one hour).
+pub const DEFAULT_CACHE_MAX_TTL: Duration = Duration::from_secs(3600);
+
 /// Path a DNS query takes from this host to the upstream resolver.
 ///
 /// `Direct` uses ordinary sockets (correct while the VPN is off).
@@ -71,6 +79,14 @@ pub struct DnsRoutingState {
     pub config: DnsConfig,
     /// How queries reach those servers.
     pub upstream_path: DnsUpstreamPath,
+    /// Revision counter of this snapshot, managed by the server handle.
+    ///
+    /// [`DnsServerHandle`](crate::DnsServerHandle) assigns a fresh
+    /// generation to every accepted update, and the response cache is
+    /// keyed by it, so an answer obtained before a hot-swap can never be
+    /// served to a query routed afterwards. Callers cannot set it; a
+    /// value passed to [`DnsServerHandle::update_state`] is overwritten.
+    pub(crate) generation: u64,
 }
 
 impl DnsRoutingState {
@@ -80,7 +96,26 @@ impl DnsRoutingState {
         Self {
             config,
             upstream_path,
+            generation: 0,
         }
+    }
+
+    /// Returns the revision of this snapshot.
+    ///
+    /// Every update accepted by a
+    /// [`DnsServerHandle`](crate::DnsServerHandle) publishes a state with
+    /// a higher generation than the one it replaced. The DNS response
+    /// cache keys entries by generation, which is what makes a routing
+    /// update invalidate every previously cached answer atomically.
+    /// Snapshots freshly bound by [`DnsServer::bind`](crate::DnsServer::bind)
+    /// start at generation `0`. Because the generation is part of the
+    /// derived equality, two snapshots with identical routing compare
+    /// unequal after any accepted update — even a no-op re-publish —
+    /// which is intended: equality is snapshot identity, not routing
+    /// equivalence.
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// Checks this state against the default server options.
@@ -109,6 +144,7 @@ impl Default for DnsRoutingState {
         Self {
             config: DnsConfig::default(),
             upstream_path: DnsUpstreamPath::Direct,
+            generation: 0,
         }
     }
 }
@@ -149,6 +185,72 @@ pub trait SocketHook: Send + Sync {
     }
 }
 
+/// Settings for the in-memory TTL cache of upstream responses.
+///
+/// Every listener of a [`DnsServer`](crate::DnsServer) shares one cache,
+/// keyed by the normalized question and the routing generation. An entry
+/// lives for the shortest record TTL in the response, clamped to
+/// `min_ttl..=max_ttl`; hits are served with TTLs decremented by the time
+/// they spent cached, and any accepted routing update invalidates every
+/// entry, so a VPN path switch can never be answered from pre-switch data.
+///
+/// # Examples
+///
+/// ```
+/// use std::time::Duration;
+///
+/// use corsax_dns::DnsCacheConfig;
+///
+/// let mut cache = DnsCacheConfig::default();
+/// cache.max_entries = 4096;
+/// cache.min_ttl = Duration::from_secs(5);
+/// cache.max_ttl = Duration::from_secs(300);
+/// assert!(cache.enabled);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DnsCacheConfig {
+    /// Whether responses are cached at all. Disabling turns every query
+    /// into an upstream lookup.
+    pub enabled: bool,
+    /// Maximum number of responses kept in memory. Must be non-zero
+    /// while the cache is enabled; the oldest entry is evicted to make
+    /// room for a new one. The bound counts entries, not bytes, so at
+    /// the default of 1024 a cache fed only by maximal
+    /// TCP/`DoH`-sized responses could hold tens of megabytes plus
+    /// parsed overhead; lower it on memory-constrained hosts.
+    pub max_entries: usize,
+    /// Lower bound applied to an entry's lifetime. Raising it keeps
+    /// answers longer than the upstream TTL suggests; the default of
+    /// zero honours the TTL exactly (including TTL 0, which is never
+    /// cached).
+    pub min_ttl: Duration,
+    /// Upper bound applied to an entry's lifetime, capping how long an
+    /// answer can be served without a fresh upstream lookup. Must be
+    /// greater than or equal to `min_ttl`.
+    pub max_ttl: Duration,
+}
+
+impl DnsCacheConfig {
+    /// Creates the default cache configuration (enabled, 1024 entries,
+    /// upstream TTLs capped at one hour).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Default for DnsCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_entries: DEFAULT_CACHE_MAX_ENTRIES,
+            min_ttl: DEFAULT_CACHE_MIN_TTL,
+            max_ttl: DEFAULT_CACHE_MAX_TTL,
+        }
+    }
+}
+
 /// Static settings for a [`DnsServer`](crate::DnsServer).
 ///
 /// The upstream ports exist mainly so tests (and embedded resolvers on
@@ -179,6 +281,8 @@ pub struct DnsServerOptions {
     pub doh_port: u16,
     /// Port for DNS over `QUIC` when `endpoint` carries no explicit port.
     pub doq_port: u16,
+    /// In-memory response cache settings (enabled by default).
+    pub cache: DnsCacheConfig,
     /// TLS client configuration for `DoT`/`DoH`; `None` builds a `WebPKI`-roots
     /// configuration with the `ring` provider (no post-quantum key
     /// exchange — supply a custom config if ML-KEM/FIPS is required;
@@ -210,6 +314,7 @@ impl Default for DnsServerOptions {
             dot_port: DEFAULT_DOT_PORT,
             doh_port: DEFAULT_DOH_PORT,
             doq_port: DEFAULT_DOQ_PORT,
+            cache: DnsCacheConfig::default(),
             tls_client_config: None,
             quic_client_config: None,
             socket_hook: None,
@@ -226,6 +331,7 @@ impl fmt::Debug for DnsServerOptions {
             .field("dot_port", &self.dot_port)
             .field("doh_port", &self.doh_port)
             .field("doq_port", &self.doq_port)
+            .field("cache", &self.cache)
             .field(
                 "tls_client_config",
                 &self.tls_client_config.as_ref().map(|_| "<config>"),
@@ -291,6 +397,16 @@ pub(crate) fn validate_options(options: &DnsServerOptions) -> Result<(), DnsErro
                 reason: format!("{name} must be non-zero"),
             });
         }
+    }
+    if options.cache.max_ttl < options.cache.min_ttl {
+        return Err(DnsError::InvalidOptions {
+            reason: "cache.max_ttl must be greater than or equal to cache.min_ttl".to_owned(),
+        });
+    }
+    if options.cache.enabled && options.cache.max_entries == 0 {
+        return Err(DnsError::InvalidOptions {
+            reason: "cache.max_entries must be non-zero while the cache is enabled".to_owned(),
+        });
     }
     Ok(())
 }

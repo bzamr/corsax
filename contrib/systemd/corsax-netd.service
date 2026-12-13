@@ -9,7 +9,7 @@
 # Capabilities:
 #   CAP_NET_ADMIN       - create the TUN device, install policy routes,
 #                         and stamp SO_MARK on upstream/DNS sockets.
-#   CAP_NET_BIND_SERVICE - bind the always-on DNS listener below TCP/UDP
+#   CAP_NET_BIND_SERVICE - bind the always-on DNS listeners below TCP/UDP
 #                         1024 (127.0.0.1:53). Drop this capability (and
 #                         the value) if --dns-listen uses a high port such
 #                         as 127.0.0.1:5353.
@@ -35,6 +35,12 @@ RuntimeDirectoryMode=0755
 # resolvers) applies. To override it, ship a JSON DnsConfig (see
 # dns.example.json next to this unit) at /etc/corsax/dns.json and
 # add `--dns-config /etc/corsax/dns.json` to ExecStart.
+#
+# --dns-listen is repeatable: add a second flag for dual-stack
+# loopback, e.g. `--dns-listen [::1]:53` alongside 127.0.0.1:53.
+# Every listener shares one routing state and one in-memory TTL
+# response cache, so a SetDns hot-swap (config or Direct/SOCKS5)
+# applies to all of them at once and invalidates cached answers.
 ExecStart=/usr/local/bin/corsax-netd \
     --socket /run/corsax/netd.sock \
     --allowed-uid 1000 \

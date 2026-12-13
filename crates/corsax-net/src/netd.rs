@@ -534,8 +534,15 @@ impl Default for DnsUpstreamPath {
 #[non_exhaustive]
 #[serde(deny_unknown_fields)]
 pub struct NetdDnsStatus {
-    /// Address the DNS server listens on (UDP and TCP).
+    /// First address the DNS server listens on (UDP and TCP).
     pub listen_addr: SocketAddr,
+    /// Every address the DNS server listens on, when more than one
+    /// was configured with repeated `--dns-listen` flags. Empty for
+    /// a single listener (and omitted from the wire form), so a
+    /// one-listener snapshot stays byte-identical to older daemons'
+    /// output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub listen_addrs: Vec<SocketAddr>,
     /// Resolver configuration currently applied.
     pub config: DnsConfig,
     /// Upstream path currently applied.
@@ -548,9 +555,40 @@ impl NetdDnsStatus {
     pub fn new(listen_addr: SocketAddr, config: DnsConfig, upstream_path: DnsUpstreamPath) -> Self {
         Self {
             listen_addr,
+            listen_addrs: Vec::new(),
             config,
             upstream_path,
         }
+    }
+
+    /// Attaches the full listener set of a multi-address server.
+    ///
+    /// `listen_addr` stays the first address; the list is reported
+    /// separately so single-listener status payloads do not change
+    /// shape. Lists of fewer than two addresses are dropped (a
+    /// one-element list carries no information beyond `listen_addr`
+    /// and would change the single-listener wire shape), and
+    /// `listen_addr` is normalized to the front of the list.
+    #[must_use]
+    pub fn with_listen_addrs(mut self, listen_addrs: Vec<SocketAddr>) -> Self {
+        // Listener sets are tiny; a linear dedup beats a HashSet here.
+        let mut deduped: Vec<SocketAddr> = Vec::with_capacity(listen_addrs.len() + 1);
+        for addr in listen_addrs {
+            if !deduped.contains(&addr) {
+                deduped.push(addr);
+            }
+        }
+        deduped.retain(|addr| *addr != self.listen_addr);
+        deduped.insert(0, self.listen_addr);
+        // Re-check after normalization: a degenerate list such as
+        // `[primary, primary]` collapses to one distinct address and
+        // must keep the single-listener wire shape.
+        self.listen_addrs = if deduped.len() > 1 {
+            deduped
+        } else {
+            Vec::new()
+        };
+        self
     }
 }
 
@@ -1553,6 +1591,76 @@ mod tests {
         .expect("status should encode");
         let decoded: NetdResponse = decode_frame(&frame).expect("status should decode");
         assert_eq!(decoded, NetdResponse::Status { status });
+    }
+
+    #[test]
+    fn single_listener_dns_status_omits_the_extended_address_list() {
+        let single = NetdDnsStatus::new(
+            "127.0.0.1:53".parse().expect("addr parses"),
+            dns_config(),
+            DnsUpstreamPath::Direct,
+        );
+        let json = serde_json::to_string(&single).expect("status serializes");
+        assert!(
+            !json.contains("listen_addrs"),
+            "a single listener must keep the old payload shape: {json}"
+        );
+        let decoded: NetdDnsStatus = serde_json::from_str(&json).expect("status decodes");
+        assert_eq!(decoded, single, "empty address lists decode as absent");
+    }
+
+    #[test]
+    fn multi_listener_dns_status_reports_every_address() {
+        let addresses: Vec<SocketAddr> = vec![
+            "127.0.0.1:53".parse().expect("addr parses"),
+            "[::1]:53".parse().expect("addr parses"),
+        ];
+        let multi = NetdDnsStatus::new(addresses[0], dns_config(), DnsUpstreamPath::Direct)
+            .with_listen_addrs(addresses.clone());
+        let json = serde_json::to_string(&multi).expect("status serializes");
+        assert!(
+            json.contains("listen_addrs"),
+            "multi status carries the list"
+        );
+        let decoded: NetdDnsStatus = serde_json::from_str(&json).expect("status decodes");
+        assert_eq!(decoded.listen_addrs, addresses);
+        assert_eq!(decoded.listen_addr, addresses[0]);
+    }
+
+    #[test]
+    fn with_listen_addrs_normalizes_single_and_misordered_lists() {
+        let primary: SocketAddr = "127.0.0.1:53".parse().expect("addr parses");
+        let secondary: SocketAddr = "[::1]:53".parse().expect("addr parses");
+
+        // A one-element list carries nothing beyond listen_addr and
+        // must not change the single-listener wire shape.
+        let single = NetdDnsStatus::new(primary, dns_config(), DnsUpstreamPath::Direct)
+            .with_listen_addrs(vec![primary]);
+        assert!(
+            single.listen_addrs.is_empty(),
+            "single-element lists are dropped, got {:?}",
+            single.listen_addrs
+        );
+
+        // A multi-element list not starting with listen_addr is
+        // normalized so the primary address is first (once).
+        let reordered = NetdDnsStatus::new(primary, dns_config(), DnsUpstreamPath::Direct)
+            .with_listen_addrs(vec![secondary, primary]);
+        assert_eq!(reordered.listen_addrs, vec![primary, secondary]);
+
+        // Duplicates collapse before the length check: `[primary,
+        // primary]` is a single distinct listener, and repeated
+        // secondary addresses are stored once.
+        let duplicates = NetdDnsStatus::new(primary, dns_config(), DnsUpstreamPath::Direct)
+            .with_listen_addrs(vec![primary, primary]);
+        assert!(
+            duplicates.listen_addrs.is_empty(),
+            "a fully duplicated list is single-listener, got {:?}",
+            duplicates.listen_addrs
+        );
+        let repeated = NetdDnsStatus::new(primary, dns_config(), DnsUpstreamPath::Direct)
+            .with_listen_addrs(vec![secondary, secondary, primary]);
+        assert_eq!(repeated.listen_addrs, vec![primary, secondary]);
     }
 
     #[test]

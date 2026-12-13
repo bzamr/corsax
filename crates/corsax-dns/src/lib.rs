@@ -1,14 +1,20 @@
 //! Cross-platform local DNS server for Corsax.
 //!
-//! [`DnsServer`] binds UDP and TCP on one configurable socket address and
+//! [`DnsServer`] binds UDP and TCP on one or more socket addresses and
 //! forwards each query to the upstream resolvers in the live
 //! [`DnsRoutingState`]: plain DNS, DNS over HTTPS (`DoH`), DNS over TLS
 //! (`DoT`), or DNS over `QUIC` (`DoQ`), over direct sockets or tunnelled through
 //! the exit plugin's `SOCKS5` proxy. The routing state is hot-reloadable
-//! through a [`DnsServerHandle`] — the listener is never rebound — so an
+//! through a [`DnsServerHandle`] — listeners are never rebound — so an
 //! always-on host such as `corsax-netd` can boot with DNS alive on
-//! `127.0.0.1:53` and switch between [`DnsUpstreamPath::Direct`] (VPN off)
-//! and [`DnsUpstreamPath::Socks5`] (VPN up, no DNS leaks) at will.
+//! `127.0.0.1:53` (and `[::1]:53`) and switch between
+//! [`DnsUpstreamPath::Direct`] (VPN off) and [`DnsUpstreamPath::Socks5`]
+//! (VPN up, no DNS leaks) at will.
+//!
+//! Every listener shares one bounded in-memory TTL cache ([`DnsCacheConfig`]):
+//! repeat questions are answered from cache with decayed TTLs and a rewritten
+//! transaction ID, and any accepted routing update invalidates the cache
+//! generation so a VPN path switch never serves a pre-switch answer.
 //!
 //! Everything is unprivileged-friendly and cross-platform: there are no
 //! Linux-only syscalls in this crate. Hosts that need socket protection
@@ -33,14 +39,16 @@ pub mod error;
 /// Local UDP/TCP DNS server with hot-reloadable routing.
 pub mod server;
 
+mod cache;
 mod forwarder;
 mod socks5;
 mod wire;
 
 pub use config::{
-    DEFAULT_DOH_PORT, DEFAULT_DOQ_PORT, DEFAULT_DOT_PORT, DEFAULT_PLAIN_PORT,
-    DEFAULT_QUERY_TIMEOUT, DEFAULT_TCP_IDLE_TIMEOUT, DnsRoutingState, DnsServerOptions,
-    DnsUpstreamPath, SocketHook,
+    DEFAULT_CACHE_MAX_ENTRIES, DEFAULT_CACHE_MAX_TTL, DEFAULT_CACHE_MIN_TTL, DEFAULT_DOH_PORT,
+    DEFAULT_DOQ_PORT, DEFAULT_DOT_PORT, DEFAULT_PLAIN_PORT, DEFAULT_QUERY_TIMEOUT,
+    DEFAULT_TCP_IDLE_TIMEOUT, DnsCacheConfig, DnsRoutingState, DnsServerOptions, DnsUpstreamPath,
+    SocketHook,
 };
 pub use diagnostics::{
     DEFAULT_DNS_PROBE_TIMEOUT, DEFAULT_EXIT_IP_TIMEOUT, DEFAULT_EXIT_IP_URL, DEFAULT_PROBE_DOMAIN,

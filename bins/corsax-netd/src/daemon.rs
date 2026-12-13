@@ -387,8 +387,8 @@ impl Drop for HandlerStreamGuard<'_> {
 /// binds the DNS server before its first accept.
 #[derive(Debug)]
 struct DnsHosting {
-    /// Address to bind the DNS server on.
-    listen_addr: SocketAddr,
+    /// Addresses to bind the DNS server on (UDP and TCP each).
+    listen_addrs: Vec<SocketAddr>,
     /// Initial resolver configuration, applied over `Direct`.
     config: DnsConfig,
     /// Server options (ports, timeouts, optional socket hook). When
@@ -524,20 +524,59 @@ impl NetdDaemon {
         config: DnsConfig,
         options: DnsServerOptions,
     ) {
+        self.set_dns_hosting_addrs([listen_addr], config, options);
+    }
+
+    /// Like [`NetdDaemon::set_dns_hosting`], but binds every address
+    /// in `listen_addrs` (for example loopback on both IPv4 and
+    /// IPv6: `127.0.0.1:53` and `[::1]:53`).
+    ///
+    /// Every listener shares one routing state and one response
+    /// cache: a `SetDns` hot-swap applies to all of them at once.
+    /// The first address is the one reported as the primary
+    /// `listen_addr` in `Status`; when more than one is bound the
+    /// snapshot also carries the full list.
+    ///
+    /// An empty `listen_addrs` disables DNS hosting entirely (the
+    /// same state as never calling this), mirroring the CLI, where
+    /// omitting every `--dns-listen` leaves hosting off.
+    pub fn set_dns_hosting_addrs(
+        &mut self,
+        listen_addrs: impl IntoIterator<Item = SocketAddr>,
+        config: DnsConfig,
+        options: DnsServerOptions,
+    ) {
+        let listen_addrs: Vec<SocketAddr> = listen_addrs.into_iter().collect();
+        if listen_addrs.is_empty() {
+            warn!("set_dns_hosting_addrs called with no listen addresses; DNS hosting disabled");
+            self.dns_hosting = None;
+            return;
+        }
         self.dns_hosting = Some(DnsHosting {
-            listen_addr,
+            listen_addrs,
             config,
             options,
         });
     }
 
-    /// Returns the requested DNS listen address, if DNS hosting
-    /// was enabled with [`NetdDaemon::set_dns_hosting`]. The
-    /// address a `0` port was actually bound to is reported by
-    /// `Status` once the daemon is running.
+    /// Returns the first requested DNS listen address, if DNS
+    /// hosting was enabled with [`NetdDaemon::set_dns_hosting`] or
+    /// [`NetdDaemon::set_dns_hosting_addrs`]. The address a `0`
+    /// port was actually bound to is reported by `Status` once the
+    /// daemon is running.
     #[must_use]
     pub fn dns_listen_addr(&self) -> Option<SocketAddr> {
-        self.dns_hosting.as_ref().map(|hosting| hosting.listen_addr)
+        self.dns_listen_addrs()
+            .and_then(|addrs| addrs.first().copied())
+    }
+
+    /// Returns every requested DNS listen address, if DNS hosting
+    /// was enabled.
+    #[must_use]
+    pub fn dns_listen_addrs(&self) -> Option<&[SocketAddr]> {
+        self.dns_hosting
+            .as_ref()
+            .map(|hosting| hosting.listen_addrs.as_slice())
     }
 
     /// Returns a snapshot of the hosted DNS server's current
@@ -548,11 +587,16 @@ impl NetdDaemon {
             // `config()`/`upstream_path()` borrows could pair a
             // config with a path that never coexisted.
             let state = handle.state();
-            NetdDnsStatus::new(
+            let mut status = NetdDnsStatus::new(
                 handle.local_addr(),
                 state.config,
                 backend_path_to_wire(state.upstream_path),
-            )
+            );
+            let addrs = handle.local_addrs();
+            if addrs.len() > 1 {
+                status = status.with_listen_addrs(addrs.to_vec());
+            }
+            status
         })
     }
 
@@ -811,11 +855,18 @@ async fn start_dns_hosting(
     let Some(hosting) = &daemon.dns_hosting else {
         return Ok((None, None));
     };
-    if !hosting.listen_addr.ip().is_loopback() {
-        warn!(
-            dns_listen = %hosting.listen_addr,
-            "hosting DNS on a non-loopback address exposes an unauthenticated DNS forwarder there"
-        );
+    // `set_dns_hosting_addrs` never stores an empty list, but stay
+    // total here regardless: hosting with no listener is disabled.
+    let Some(first_listen_addr) = hosting.listen_addrs.first().copied() else {
+        return Ok((None, None));
+    };
+    for listen_addr in &hosting.listen_addrs {
+        if !listen_addr.ip().is_loopback() {
+            warn!(
+                dns_listen = %listen_addr,
+                "hosting DNS on a non-loopback address exposes an unauthenticated DNS forwarder there"
+            );
+        }
     }
     let mut options = hosting.options.clone();
     if options.socket_hook.is_none() {
@@ -829,19 +880,25 @@ async fn start_dns_hosting(
              Direct upstream DNS sockets will not be SO_MARKed for loop prevention"
         );
     }
-    let server = DnsServer::bind(
-        hosting.listen_addr,
+    let server = DnsServer::bind_all(
+        hosting.listen_addrs.iter().copied(),
         DnsRoutingState::new(hosting.config.clone(), corsax_dns::DnsUpstreamPath::Direct),
         options,
     )
     .await
-    .map_err(|source| NetdDaemonError::DnsBind {
-        addr: hosting.listen_addr,
-        source,
+    .map_err(|source| {
+        // Report the address that actually failed to bind; validation
+        // failures carry no address, so name the first requested one.
+        let addr = match &source {
+            DnsError::Bind { addr, .. } => *addr,
+            _ => first_listen_addr,
+        };
+        NetdDaemonError::DnsBind { addr, source }
     })?;
     let handle = server.handle();
     info!(
         dns_listen = %handle.local_addr(),
+        dns_listen_addrs = ?handle.local_addrs(),
         "corsax-netd hosted DNS listening in Direct mode"
     );
     *daemon.shared.lock_dns_handle() = Some(handle);
