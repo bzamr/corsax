@@ -551,14 +551,19 @@ enum Command {
     /// logs, telemetry, and state changes are printed until Ctrl+C
     /// tears everything down.
     ///
-    /// Plugin socket protection is not wired yet: neither the SDK nor
-    /// the orchestrator exposes a socket-protection event, and the TUN
-    /// forwarder creates its own upstream sockets internally, so the
-    /// CLI has no socket to hand to `NetdClient::protect_socket`. The
-    /// CLI's own loopback upstreams need no marking (the local routing
-    /// table wins), but a real exit plugin's egress (e.g. its server
-    /// endpoint) is rerouted into the TUN once it opens: bypass it
-    /// with `--bypass-cidr <server>/32`. See `run_tun_mode`.
+    /// Plugin socket protection is not wired to `corsax-netd` yet: the
+    /// SDK defines `ProtectSocket` only as a Host-to-plugin request
+    /// (no plugin-to-Host notification exists), and the orchestrator
+    /// forwards that request with `ChainOrchestrator::protect_socket`
+    /// using a descriptor in the plugin process's own table — not a
+    /// socket this CLI could hand to `NetdClient::protect_socket`,
+    /// which stamps a host-owned descriptor passed via `SCM_RIGHTS`.
+    /// The TUN forwarder also creates its own upstream sockets
+    /// internally. The CLI's own loopback upstreams need no marking
+    /// (the local routing table wins), but a real exit plugin's egress
+    /// (e.g. its server endpoint) is rerouted into the TUN once it
+    /// opens: bypass it with `--bypass-cidr <server>/32`. See
+    /// `run_tun_mode`.
     Up {
         /// One or more `.cxp` bundles to start, in chain order.
         #[arg(long = "plugin", required = true, num_args = 1.., value_name = "PATH.cxp")]
@@ -2249,19 +2254,23 @@ async fn start_tun_data_plane(
 ///
 /// # Socket protection (deferred)
 ///
-/// `corsax_plugin_sdk::PluginRequest::ProtectSocket` exists (the
-/// Android `VpnService` shape, carrying a raw descriptor), but the
-/// chain orchestrator never sends it and neither
-/// `corsax_plugin_sdk::PluginNotification` nor [`CorsaxEvent`] exposes
-/// a socket-protection event for the Host to service. The TUN
-/// forwarder also creates its upstream SOCKS5 connections internally,
-/// so this CLI never owns a socket it could hand to
-/// `NetdClient::protect_socket`. Wiring protection therefore waits on
-/// an orchestrator/forwarder seam that surfaces those sockets (or a
-/// protection callback) to the Host.
+/// `corsax_plugin_sdk::PluginRequest::ProtectSocket` is a
+/// Host-to-plugin request (the Android `VpnService` shape, carrying a
+/// raw descriptor in the plugin process's own table), and
+/// `ChainOrchestrator::protect_socket` now forwards it to a running
+/// hop. That still cannot drive `NetdClient::protect_socket` from
+/// here: the daemon stamps the descriptor the *Host* passes via
+/// `SCM_RIGHTS`, this CLI never owns a plugin's egress socket (and
+/// has no `SCM_RIGHTS` channel from the plugin's stdio transport to
+/// receive one), and the TUN forwarder creates its upstream SOCKS5
+/// connections internally. Wiring daemon-side protection therefore
+/// waits on a transport seam (`SCM_RIGHTS` from plugin to Host, or
+/// host-owned upstream sockets) plus an SDK notification a plugin
+/// could emit to request it — neither exists today.
 ///
 /// Until then this is safe for the CLI's *own* upstreams: the exit hop
-/// is the loopback endpoint the orchestrator allocated, and loopback
+/// is the loopback endpoint the orchestrator reports (the allocated
+/// address, or the plugin's validated loopback `Ready` address), and loopback
 /// traffic follows the local routing table rather than the TUN, so it
 /// cannot loop back into the device. It does *not* cover the exit
 /// plugin's own egress sockets (e.g. a `WireGuard` server endpoint),
