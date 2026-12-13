@@ -133,9 +133,31 @@ async fn spawn_daemon_with_dns(
     dns_config: DnsConfig,
     dns_options: DnsServerOptions,
 ) -> SpawnedDaemon {
+    spawn_daemon_with_dns_addrs(
+        socket_path,
+        allowed_uid,
+        socket_gid,
+        vec![dns_listen],
+        dns_config,
+        dns_options,
+    )
+    .await
+}
+
+/// Spawns a mock-backed daemon with DNS hosting on every address in
+/// `dns_listen` (the actual bound addresses are reported via
+/// `Status` when the requested ports are `0`).
+async fn spawn_daemon_with_dns_addrs(
+    socket_path: &Path,
+    allowed_uid: u32,
+    socket_gid: Option<u32>,
+    dns_listen: Vec<SocketAddr>,
+    dns_config: DnsConfig,
+    dns_options: DnsServerOptions,
+) -> SpawnedDaemon {
     let (mut daemon, mock) = NetdDaemon::with_mock_backend(socket_path, allowed_uid);
     daemon.set_allowed_gid(socket_gid);
-    daemon.set_dns_hosting(dns_listen, dns_config, dns_options);
+    daemon.set_dns_hosting_addrs(dns_listen, dns_config, dns_options);
     spawn_daemon_instance(daemon, mock, socket_path).await
 }
 
@@ -1157,6 +1179,116 @@ async fn dns_hosting_starts_direct_and_resolves_via_mock_upstream() {
 
     drop(client);
     daemon.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeatable_dns_listen_shares_hot_swap_and_shuts_down_every_listener() {
+    let dir = TempDir::new("dns-multi-listen");
+    let socket_path = dir.join("netd.sock");
+    let plain = spawn_plain_dns_mock().await;
+    let socks = spawn_socks5_mock().await;
+    let config = plain_dns_config();
+    let daemon = spawn_daemon_with_dns_addrs(
+        &socket_path,
+        current_uid(),
+        None,
+        vec![
+            "127.0.0.1:0".parse().expect("dns listen parses"),
+            "127.0.0.1:0".parse().expect("dns listen parses"),
+        ],
+        config.clone(),
+        dns_options_for(&plain),
+    )
+    .await;
+
+    let mut client = connect_client(&socket_path);
+    let status = client.status().expect("status should answer");
+    let dns = status.dns.expect("daemon should report hosted DNS");
+    assert_eq!(
+        dns.listen_addr, dns.listen_addrs[0],
+        "the primary address must stay the first listener"
+    );
+    assert_eq!(
+        dns.listen_addrs.len(),
+        2,
+        "Status must report every bound listener, got {:?}",
+        dns.listen_addrs
+    );
+    assert_ne!(
+        dns.listen_addrs[0], dns.listen_addrs[1],
+        "two ephemeral listeners must bind distinct ports"
+    );
+    let listen_addrs = dns.listen_addrs.clone();
+
+    // Direct mode: both listeners answer through the same server.
+    let response =
+        query_hosted_dns_udp(listen_addrs[0], &build_dns_query(0xE001, "one.test")).await;
+    assert_good_dns_response(&response, 0xE001);
+    let response =
+        query_hosted_dns_udp(listen_addrs[1], &build_dns_query(0xE002, "two.test")).await;
+    assert_good_dns_response(&response, 0xE002);
+    assert_eq!(
+        plain.udp_queries.load(Ordering::SeqCst),
+        2,
+        "both listeners must query the Direct upstream"
+    );
+    assert_eq!(socks.connections.load(Ordering::SeqCst), 0);
+
+    // One SetDns hot-swap moves every listener to the SOCKS5 path.
+    client
+        .set_dns(&config, DnsUpstreamPath::Socks5(socks.addr))
+        .expect("set_dns to SOCKS5 should succeed");
+    for (listener, (id, name)) in listen_addrs
+        .iter()
+        .zip([(0xE003u16, "three.test"), (0xE004, "four.test")])
+    {
+        let response = query_hosted_dns_udp(*listener, &build_dns_query(id, name)).await;
+        assert_good_dns_response(&response, id);
+    }
+    assert_eq!(
+        socks.connections.load(Ordering::SeqCst),
+        2,
+        "each listener must follow the same swapped upstream path"
+    );
+    assert_eq!(
+        socks.targets.lock().expect("target log lock").as_slice(),
+        [plain.addr, plain.addr],
+        "every listener must tunnel to the configured upstream"
+    );
+
+    drop(client);
+    daemon.stop().await;
+
+    // Shutdown closes every listener, not just the first one.
+    for listener in listen_addrs {
+        assert_hosted_dns_silent(listener, &build_dns_query(0xE005, "after.stop.test")).await;
+    }
+}
+
+#[test]
+fn empty_dns_hosting_addrs_disables_hosting() {
+    let dir = TempDir::new("dns-empty-hosting");
+    let (mut daemon, _mock) = NetdDaemon::with_mock_backend(dir.join("netd.sock"), current_uid());
+
+    daemon.set_dns_hosting(
+        "127.0.0.1:0".parse().expect("dns listen parses"),
+        plain_dns_config(),
+        DnsServerOptions::default(),
+    );
+    assert_eq!(
+        daemon.dns_listen_addr(),
+        Some("127.0.0.1:0".parse().expect("dns listen parses"))
+    );
+
+    // An empty address list disables hosting entirely rather than
+    // arming a server that can only fail at startup.
+    daemon.set_dns_hosting_addrs(
+        Vec::<SocketAddr>::new(),
+        plain_dns_config(),
+        DnsServerOptions::default(),
+    );
+    assert_eq!(daemon.dns_listen_addr(), None);
+    assert_eq!(daemon.dns_listen_addrs(), None);
 }
 
 #[tokio::test(flavor = "multi_thread")]

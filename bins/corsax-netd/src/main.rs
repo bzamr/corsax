@@ -57,6 +57,13 @@ struct Cli {
     /// the privileged port; `127.0.0.1:0` picks an ephemeral one
     /// and reports it via `Status`).
     ///
+    /// Repeat the flag to bind several addresses (for example
+    /// `--dns-listen 127.0.0.1:53 --dns-listen [::1]:53`). Every
+    /// listener shares one routing state and one response cache,
+    /// so a `SetDns` hot-swap applies to all of them at once. The
+    /// first address is reported as the primary `listen_addr` in
+    /// `Status`; multi-listener daemons also report the full list.
+    ///
     /// When omitted, DNS hosting is disabled — existing
     /// invocations are unaffected — and `SetDns` requests are
     /// refused. When set, the server starts in `Direct` mode and
@@ -65,7 +72,7 @@ struct Cli {
     /// the daemon reverts it to `Direct` when the tunnel
     /// successfully closes.
     #[arg(long, value_name = "SOCKET_ADDR")]
-    dns_listen: Option<SocketAddr>,
+    dns_listen: Vec<SocketAddr>,
     /// Path to a JSON `DnsConfig` file used as the initial DNS
     /// configuration, overriding the safe default (plain DNS over
     /// the system resolvers in `/etc/resolv.conf`, falling back
@@ -127,22 +134,21 @@ async fn run_app() -> ExitCode {
     // read or parsed is a loud startup failure before anything is
     // bound. `DnsConfig` is named here only to type the resolved
     // pair; the daemon re-validates it when the server binds.
-    let dns_hosting: Option<(SocketAddr, DnsConfig)> = match cli.dns_listen {
-        Some(listen_addr) => {
-            let config = match cli.dns_config {
-                Some(path) => match load_dns_config_file(&path) {
-                    Ok(config) => config,
-                    Err(error) => {
-                        error!(%error, "failed to load DNS config file");
-                        eprintln!("error: {error}");
-                        return ExitCode::FAILURE;
-                    }
-                },
-                None => default_dns_config(),
-            };
-            Some((listen_addr, config))
-        }
-        None => None,
+    let dns_hosting: Option<(Vec<SocketAddr>, DnsConfig)> = if cli.dns_listen.is_empty() {
+        None
+    } else {
+        let config = match cli.dns_config {
+            Some(path) => match load_dns_config_file(&path) {
+                Ok(config) => config,
+                Err(error) => {
+                    error!(%error, "failed to load DNS config file");
+                    eprintln!("error: {error}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => default_dns_config(),
+        };
+        Some((cli.dns_listen, config))
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -162,8 +168,8 @@ async fn run_app() -> ExitCode {
         }
     };
     daemon.set_allowed_gid(cli.allowed_gid);
-    if let Some((listen_addr, config)) = dns_hosting {
-        daemon.set_dns_hosting(listen_addr, config, DnsServerOptions::default());
+    if let Some((listen_addrs, config)) = dns_hosting {
+        daemon.set_dns_hosting_addrs(listen_addrs, config, DnsServerOptions::default());
     }
     let result = daemon.run(shutdown_rx).await;
     signal_task.abort();
@@ -268,9 +274,26 @@ mod tests {
             .expect("dns-listen alone should parse");
         assert_eq!(
             cli.dns_listen,
-            Some("127.0.0.1:5353".parse().expect("addr parses"))
+            vec!["127.0.0.1:5353".parse().expect("addr parses")]
         );
         assert_eq!(cli.dns_config, None);
+
+        // Repeating the flag binds both addresses on one server.
+        let cli = Cli::try_parse_from([
+            "corsax-netd",
+            "--dns-listen",
+            "127.0.0.1:53",
+            "--dns-listen",
+            "[::1]:53",
+        ])
+        .expect("repeated dns-listen should parse");
+        assert_eq!(
+            cli.dns_listen,
+            vec![
+                "127.0.0.1:53".parse().expect("addr parses"),
+                "[::1]:53".parse().expect("addr parses")
+            ]
+        );
 
         let cli = Cli::try_parse_from([
             "corsax-netd",
@@ -285,7 +308,7 @@ mod tests {
         // DNS hosting stays opt-in: without --dns-listen both
         // flags are absent, and a config file alone is an error.
         let cli = Cli::try_parse_from(["corsax-netd"]).expect("bare invocation should parse");
-        assert_eq!(cli.dns_listen, None);
+        assert_eq!(cli.dns_listen, Vec::<SocketAddr>::new());
         assert_eq!(cli.dns_config, None);
         assert!(
             Cli::try_parse_from(["corsax-netd", "--dns-config", "/etc/corsax/dns.json"]).is_err(),
