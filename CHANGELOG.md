@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.14.1](https://github.com/bzamr/corsax/compare/2f484712fd38fe32b10b74afd6efaafa5406aaa7..v0.14.1) - 2026-12-14
+#### Bug Fixes
+- (**theme**) align corsax-theme tokens with nsh and gpui-kit - ([2f48471](https://github.com/bzamr/corsax/commit/2f484712fd38fe32b10b74afd6efaafa5406aaa7)) - Amirreza
+
+- - -
+
 ## [v0.14.0](https://github.com/bzamr/corsax/compare/8937bd6f80a1edd2640c4c712b982a0271198b97..v0.14.0) - 2026-12-14
 #### Features
 - (**theme**) add corsax-theme semantic tokens and ThemeRegistry - ([5dc41dd](https://github.com/bzamr/corsax/commit/5dc41ddf04b50ad23077098580f8fac9d665d9fc)) - Amirreza
