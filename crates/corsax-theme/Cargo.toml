@@ -1,0 +1,15 @@
+[package]
+name = "corsax-theme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Semantic design tokens and theme registry for Corsax (zero I/O)"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
