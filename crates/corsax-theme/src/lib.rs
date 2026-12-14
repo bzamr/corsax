@@ -2,33 +2,43 @@
 //!
 //! This crate is pure data: no I/O, no windowing and no GPU runtime. It gives
 //! a UI named color roles ([`SurfaceTokens`], [`TextTokens`], [`AccentTokens`],
-//! [`StatusTokens`], [`BorderTokens`]), layout metrics ([`LayoutMetrics`]) and
-//! a [`ThemeRegistry`] that selects among built-in and custom themes.
+//! [`StatusTokens`], [`BorderTokens`], [`ChartTokens`]) in a light and a dark
+//! set ([`Appearance`]), layout metrics ([`LayoutMetrics`]) shared by both,
+//! and a [`ThemeRegistry`] that selects among built-in and custom themes.
 //!
 //! # Integration with `nsh` / `gpui-kit`
 //!
 //! A [`Color`] is sRGB channels plus an alpha in `0.0..=1.0`, and can be
 //! written as a CSS hex string with [`Color::to_css_hex`] — the form an `nsh`
-//! theme file accepts — or read with [`Color::from_css_hex`]. The radii and
-//! spacing in [`LayoutMetrics`] are points, matching `nsh`'s numbers and
+//! theme file accepts — or read with [`Color::from_css_hex`]. Each role is
+//! paired across appearances, so a consumer builds an `nsh` `AdaptiveColor`
+//! (or a gpui-kit `Hsla` pair) directly from
+//! ([`Theme::tokens`]`(Appearance::Light)`, `Appearance::Dark`). The radius
+//! and spacing in [`LayoutMetrics`] are points, matching `nsh`'s numbers and
 //! gpui-kit's `px` values. Keeping the conversion at that boundary means
-//! neither framework's runtime needs to be a dependency here.
+//! neither framework's runtime needs to be a dependency here. Custom themes
+//! start from a preset's `Default` token set and assign its public fields,
+//! or build one with the token structs' `new` constructors.
 //!
 //! # Example
 //!
 //! ```
 //! # fn main() -> Result<(), corsax_theme::ThemeError> {
-//! use corsax_theme::{ThemeRegistry, TWILIGHT_ID};
+//! use corsax_theme::{Appearance, ThemeRegistry, TWILIGHT_ID};
 //!
 //! let mut registry = ThemeRegistry::new();
 //! assert_eq!(registry.active_id(), TWILIGHT_ID);
 //! registry.set_active("dracula")?;
 //! registry.set_radius(12.0)?;
+//! let dark = registry.active().tokens(Appearance::Dark);
+//! assert_eq!(dark.surfaces.background.to_css_hex(), "#282a36ff");
 //! let restored = ThemeRegistry::from_json(&registry.to_json()?)?;
 //! assert_eq!(restored.active().id, "dracula");
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! [`Theme::tokens`]: Theme::tokens
 
 mod color;
 mod presets;
@@ -36,9 +46,9 @@ mod tokens;
 
 pub use color::Color;
 pub use tokens::{
-    AccentTokens, BorderTokens, Density, LayoutMetrics, MAX_RADIUS, MAX_SPACING, MIN_RADIUS,
-    MIN_SPACING, SemanticTokens, StatusTokens, SurfaceTokens, TextTokens, validate_radius,
-    validate_spacing,
+    AccentTokens, Appearance, BorderTokens, ChartTokens, Density, LayoutMetrics, MAX_RADIUS,
+    MAX_SPACING, MIN_RADIUS, MIN_SPACING, SemanticTokens, StatusTokens, SurfaceTokens, TextTokens,
+    validate_radius, validate_spacing,
 };
 
 use std::collections::HashSet;
@@ -74,7 +84,7 @@ pub enum ThemeError {
     #[error("theme registry must contain at least one theme")]
     EmptyRegistry,
     /// A color's alpha is not finite or is outside `0.0..=1.0`.
-    #[error("color alpha {0} is outside 0.0..=1.0")]
+    #[error("color alpha {0} is not a finite value in 0.0..=1.0")]
     InvalidAlpha(f32),
     /// A hex string is not a supported CSS color.
     #[error("invalid CSS hex color `{0}`")]
@@ -90,7 +100,8 @@ pub enum ThemeError {
     Json(#[from] serde_json::Error),
 }
 
-/// A named theme: its semantic tokens plus the metrics a UI lays out with.
+/// A named theme: light and dark semantic tokens plus the layout metrics a
+/// UI lays out with (shared by both appearances).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Theme {
@@ -98,56 +109,104 @@ pub struct Theme {
     pub id: String,
     /// Human-readable name for pickers and settings.
     pub name: String,
-    /// The semantic tokens this theme provides.
-    pub tokens: SemanticTokens,
+    /// The semantic tokens for the light appearance.
+    pub light: SemanticTokens,
+    /// The semantic tokens for the dark appearance.
+    pub dark: SemanticTokens,
+    /// Corner radius, density and spacing, shared by both appearances.
+    pub layout: LayoutMetrics,
 }
 
 impl Theme {
-    /// Builds a custom theme.
+    /// Builds a custom theme from its light and dark token sets.
     #[must_use]
-    pub fn new(id: impl Into<String>, name: impl Into<String>, tokens: SemanticTokens) -> Self {
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        light: SemanticTokens,
+        dark: SemanticTokens,
+        layout: LayoutMetrics,
+    ) -> Self {
         Self {
             id: id.into(),
             name: name.into(),
-            tokens,
+            light,
+            dark,
+            layout,
         }
     }
 
     /// The Twilight preset, aligned with gpui-kit's Twilight palette.
     #[must_use]
     pub fn twilight() -> Self {
-        Self::new(TWILIGHT_ID, "Twilight", presets::twilight_tokens())
+        Self::new(
+            TWILIGHT_ID,
+            "Twilight",
+            presets::twilight_light_tokens(),
+            presets::twilight_dark_tokens(),
+            LayoutMetrics::default(),
+        )
     }
 
-    /// The Catppuccin Mocha preset.
+    /// The Catppuccin preset (Mocha dark, Latte light).
     #[must_use]
     pub fn catppuccin_mocha() -> Self {
         Self::new(
             CATPPUCCIN_MOCHA_ID,
             "Catppuccin Mocha",
-            presets::catppuccin_mocha_tokens(),
+            presets::catppuccin_latte_tokens(),
+            presets::catppuccin_mocha_dark_tokens(),
+            LayoutMetrics::default(),
         )
     }
 
-    /// The Tokyo Night preset.
+    /// The Tokyo Night preset (Night dark, Day light).
     #[must_use]
     pub fn tokyo_night() -> Self {
-        Self::new(TOKYO_NIGHT_ID, "Tokyo Night", presets::tokyo_night_tokens())
+        Self::new(
+            TOKYO_NIGHT_ID,
+            "Tokyo Night",
+            presets::tokyo_night_day_tokens(),
+            presets::tokyo_night_dark_tokens(),
+            LayoutMetrics::default(),
+        )
     }
 
     /// The Dracula preset.
     #[must_use]
     pub fn dracula() -> Self {
-        Self::new(DRACULA_ID, "Dracula", presets::dracula_tokens())
+        Self::new(
+            DRACULA_ID,
+            "Dracula",
+            presets::dracula_light_tokens(),
+            presets::dracula_dark_tokens(),
+            LayoutMetrics::default(),
+        )
     }
 
     /// The Nord preset.
     #[must_use]
     pub fn nord() -> Self {
-        Self::new(NORD_ID, "Nord", presets::nord_tokens())
+        Self::new(
+            NORD_ID,
+            "Nord",
+            presets::nord_light_tokens(),
+            presets::nord_dark_tokens(),
+            LayoutMetrics::default(),
+        )
     }
 
-    /// Checks the identifier and the layout metrics.
+    /// The token set for `appearance`.
+    #[must_use]
+    pub const fn tokens(&self, appearance: Appearance) -> &SemanticTokens {
+        match appearance {
+            Appearance::Light => &self.light,
+            Appearance::Dark => &self.dark,
+        }
+    }
+
+    /// Checks the identifier and the layout metrics. The color tokens need
+    /// no check: a [`Color`] only ever holds a valid alpha by construction.
     ///
     /// # Errors
     ///
@@ -157,7 +216,7 @@ impl Theme {
         if self.id.is_empty() {
             return Err(ThemeError::EmptyId);
         }
-        self.tokens.validate()
+        self.layout.validate()
     }
 }
 
@@ -260,7 +319,7 @@ impl ThemeRegistry {
     pub fn set_radius(&mut self, radius: f32) -> Result<(), ThemeError> {
         validate_radius(radius)?;
         let index = self.active_index();
-        self.themes[index].tokens.layout.radius = radius;
+        self.themes[index].layout.radius = radius;
         Ok(())
     }
 
@@ -268,7 +327,7 @@ impl ThemeRegistry {
     /// invalid.
     pub fn set_density(&mut self, density: Density) {
         let index = self.active_index();
-        self.themes[index].tokens.layout.density = density;
+        self.themes[index].layout.density = density;
     }
 
     /// Sets the active theme's base spacing, in points.
@@ -280,7 +339,7 @@ impl ThemeRegistry {
     pub fn set_spacing(&mut self, spacing: f32) -> Result<(), ThemeError> {
         validate_spacing(spacing)?;
         let index = self.active_index();
-        self.themes[index].tokens.layout.spacing = spacing;
+        self.themes[index].layout.spacing = spacing;
         Ok(())
     }
 
@@ -293,7 +352,7 @@ impl ThemeRegistry {
     pub fn set_metrics(&mut self, metrics: LayoutMetrics) -> Result<(), ThemeError> {
         metrics.validate()?;
         let index = self.active_index();
-        self.themes[index].tokens.layout = metrics;
+        self.themes[index].layout = metrics;
         Ok(())
     }
 
@@ -303,17 +362,19 @@ impl ThemeRegistry {
     ///
     /// Returns [`ThemeError::Json`] when serialization fails.
     pub fn to_json(&self) -> Result<String, ThemeError> {
-        serde_json::to_string(self).map_err(ThemeError::Json)
+        Ok(serde_json::to_string(self)?)
     }
 
     /// Reads a registry previously written by [`Self::to_json`].
     ///
     /// # Errors
     ///
-    /// Returns [`ThemeError::Json`] for malformed input, or a validation error
-    /// for duplicate identifiers, an unknown active theme or invalid metrics.
+    /// Returns [`ThemeError::Json`] for malformed input and for invalid
+    /// colors or metrics inside the JSON (the message names the bad value),
+    /// or a validation error for duplicate identifiers or an unknown active
+    /// theme.
     pub fn from_json(json: &str) -> Result<Self, ThemeError> {
-        let repr: RegistryRepr = serde_json::from_str(json).map_err(ThemeError::Json)?;
+        let repr: RegistryRepr = serde_json::from_str(json)?;
         Self::from_parts(repr.themes, repr.active_id)
     }
 
@@ -327,7 +388,9 @@ impl ThemeRegistry {
             .position(|theme| theme.id == self.active_id)
             .unwrap_or(0);
         debug_assert!(
-            self.themes[index].id == self.active_id,
+            self.themes
+                .get(index)
+                .is_some_and(|theme| theme.id == self.active_id),
             "active_id must name a registered theme"
         );
         index

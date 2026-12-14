@@ -34,7 +34,7 @@ struct ColorRepr {
 }
 
 impl TryFrom<ColorRepr> for Color {
-    type Error = &'static str;
+    type Error = String;
 
     fn try_from(value: ColorRepr) -> Result<Self, Self::Error> {
         if valid_alpha(value.alpha) {
@@ -45,7 +45,10 @@ impl TryFrom<ColorRepr> for Color {
                 alpha: value.alpha,
             })
         } else {
-            Err("color alpha must be a finite value in 0.0..=1.0")
+            Err(format!(
+                "color alpha {} is not a finite value in 0.0..=1.0",
+                value.alpha
+            ))
         }
     }
 }
@@ -83,14 +86,16 @@ impl Color {
 
     /// A color from eight-bit sRGB channels and an eight-bit alpha.
     ///
-    /// The alpha byte is converted to `0.0..=1.0` exactly, so this constructor
-    /// cannot fail.
+    /// The alpha byte is scaled into `0.0..=1.0`, so this constructor cannot
+    /// fail.
     #[must_use]
     pub const fn rgba(r: u8, g: u8, b: u8, alpha: u8) -> Self {
         Self {
             r,
             g,
             b,
+            // `as` is exact for u8; `f32::from(u8)` is not const-stable yet
+            // (rust#143874) and this constructor is const.
             alpha: alpha as f32 / 255.0,
         }
     }
