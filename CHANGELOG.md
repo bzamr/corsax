@@ -2,6 +2,18 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.14.0](https://github.com/bzamr/corsax/compare/8937bd6f80a1edd2640c4c712b982a0271198b97..v0.14.0) - 2026-12-14
+#### Features
+- (**theme**) add corsax-theme semantic tokens and ThemeRegistry - ([5dc41dd](https://github.com/bzamr/corsax/commit/5dc41ddf04b50ad23077098580f8fac9d665d9fc)) - Amirreza
+#### Refactoring
+- (**cli**) split corsax-cli main into focused submodules - ([66d4de7](https://github.com/bzamr/corsax/commit/66d4de7080173d1b9bd96b3acf2abf4aea1dcf7b)) - Amirreza
+- (**core**) split orchestrator module and move serde to dev-dependencies - ([b2da2e7](https://github.com/bzamr/corsax/commit/b2da2e76e19e76a83bc2ecd51016faa660b54873)) - Amirreza
+- (**dns**) split diagnostics module and drop unused tun-rs default features - ([8937bd6](https://github.com/bzamr/corsax/commit/8937bd6f80a1edd2640c4c712b982a0271198b97)) - Amirreza
+- (**net**) split tun and netd modules and clean up Cargo metadata - ([07e16f0](https://github.com/bzamr/corsax/commit/07e16f0a57e0f9adba605c4698c650f437bb8840)) - Amirreza
+- (**netd**) split backend and daemon into cohesive submodules - ([48d07e3](https://github.com/bzamr/corsax/commit/48d07e3d7d68aa46b352f978122b066af12fe777)) - Amirreza
+
+- - -
+
 ## [v0.13.0](https://github.com/bzamr/corsax/compare/029d9b9954cf192507824891cc5d9972e51845bd..v0.13.0) - 2026-12-13
 #### Features
 - (**core**) harden multi-hop chaining, reverse rollback, and protect-socket hook - ([cd27d68](https://github.com/bzamr/corsax/commit/cd27d681e633b666c4cb8682fe7c3371c11f1719)) - Amirreza
