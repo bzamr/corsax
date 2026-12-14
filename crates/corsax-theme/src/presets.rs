@@ -1,210 +1,654 @@
-//! Built-in theme presets.
+//! Built-in theme presets, each as a light/dark pair of token sets.
 //!
-//! Twilight follows gpui-kit's `Twilight` semantic palette; the other four
-//! follow each community palette's published colors. Every preset uses the
-//! same default [`LayoutMetrics`] so switching themes keeps the layout steady.
+//! Dark palettes follow their published colors: Twilight follows gpui-kit's
+//! `themes/twilight.json` (mode `dark` there), the others follow each
+//! community palette. Light palettes follow the published light variants
+//! where they exist (Catppuccin Latte, Tokyo Night Day, the Nord snow/frost
+//! palette) and are otherwise derived from the same published colors.
+//! Where a published color would fail WCAG AA contrast for the text drawn
+//! on it (4.5:1), the nearest palette color — darkened or lifted — is used
+//! instead; integration tests enforce the minimum on every foreground pair.
+//!
+//! Twilight notes: `danger` is gpui-kit's `base.red` (`#c06d44`), and
+//! `warning` is a bronze darkened from `highlight.syntax.title` (`#a76d3b`)
+//! so it stays clearly distinguishable from the amber `primary` (`#cda869`),
+//! which the raw `base.yellow` (`#c2a86c`) is not. Muted text in Tokyo
+//! Night and Dracula is lifted from the published comment colors
+//! (`#565f89`, `#6272a4`) for the same reason. Every preset shares the
+//! default [`LayoutMetrics`](super::LayoutMetrics), kept on the theme.
 
 use super::Color;
 use super::tokens::{
-    AccentTokens, BorderTokens, LayoutMetrics, SemanticTokens, StatusTokens, SurfaceTokens,
+    AccentTokens, BorderTokens, ChartTokens, SemanticTokens, StatusTokens, SurfaceTokens,
     TextTokens,
 };
 
-/// The token set of the Twilight preset.
-///
-/// Values come from gpui-kit's `themes/twilight.json`: the dark surfaces
-/// (`#141414`, `#262626`, `#2e2e2e`), its amber primary (`#CDA869`) and its
-/// base status colors.
-pub(crate) fn twilight_tokens() -> SemanticTokens {
-    SemanticTokens::new(
-        SurfaceTokens::new(
-            Color::rgb(0x14, 0x14, 0x14),
-            Color::rgb(0x26, 0x26, 0x26),
-            Color::rgba(0x2e, 0x2e, 0x2e, 0x88),
-            Color::rgb(0x1e, 0x1e, 0x1e),
-            Color::rgb(0x2b, 0x2b, 0x2b),
-        ),
-        TextTokens::new(
-            Color::rgb(0xdc, 0xdc, 0xdc),
-            Color::rgb(0xa9, 0xa9, 0xa9),
-            Color::rgb(0x82, 0x82, 0x82),
-            Color::rgb(0x1e, 0x1e, 0x1e),
-            Color::rgb(0x6f, 0x6d, 0x66),
-        ),
-        AccentTokens::new(
-            Color::rgb(0xcd, 0xa8, 0x69),
-            Color::rgb(0xe2, 0xc4, 0x7e),
-            Color::rgb(0x26, 0x26, 0x26),
-            Color::rgb(0xcd, 0xa8, 0x69),
-        ),
-        StatusTokens::new(
-            Color::rgb(0xaf, 0xb9, 0x7a),
-            Color::rgb(0xc2, 0xa8, 0x6c),
-            Color::rgb(0xd2, 0x60, 0x2d),
-            Color::rgb(0x77, 0x83, 0x85),
-        ),
-        BorderTokens::new(
-            Color::rgb(0x26, 0x26, 0x26),
-            Color::rgb(0x34, 0x34, 0x34),
-            Color::rgb(0x3e, 0x3e, 0x3e),
-            Color::rgb(0xcd, 0xa8, 0x69),
-        ),
-        LayoutMetrics::default(),
+/// An opaque color from `0xRRGGBB`.
+fn rgb(hex: u32) -> Color {
+    Color::rgb(
+        ((hex >> 16) & 0xff) as u8,
+        ((hex >> 8) & 0xff) as u8,
+        (hex & 0xff) as u8,
     )
 }
 
-/// The token set of the Catppuccin Mocha preset.
-pub(crate) fn catppuccin_mocha_tokens() -> SemanticTokens {
-    SemanticTokens::new(
-        SurfaceTokens::new(
-            Color::rgb(0x1e, 0x1e, 0x2e),
-            Color::rgb(0x31, 0x32, 0x44),
-            Color::rgb(0x45, 0x47, 0x5a),
-            Color::rgb(0x18, 0x18, 0x25),
-            Color::rgb(0x58, 0x5b, 0x70),
-        ),
-        TextTokens::new(
-            Color::rgb(0xcd, 0xd6, 0xf4),
-            Color::rgb(0xba, 0xc2, 0xde),
-            Color::rgb(0xa6, 0xad, 0xc8),
-            Color::rgb(0x1e, 0x1e, 0x2e),
-            Color::rgb(0x6c, 0x70, 0x86),
-        ),
-        AccentTokens::new(
-            Color::rgb(0x89, 0xb4, 0xfa),
-            Color::rgb(0xb4, 0xbe, 0xfe),
-            Color::rgb(0x58, 0x5b, 0x70),
-            Color::rgb(0x89, 0xb4, 0xfa),
-        ),
-        StatusTokens::new(
-            Color::rgb(0xa6, 0xe3, 0xa1),
-            Color::rgb(0xf9, 0xe2, 0xaf),
-            Color::rgb(0xf3, 0x8b, 0xa8),
-            Color::rgb(0x94, 0xe2, 0xd5),
-        ),
-        BorderTokens::new(
-            Color::rgb(0x31, 0x32, 0x44),
-            Color::rgb(0x45, 0x47, 0x5a),
-            Color::rgb(0x58, 0x5b, 0x70),
-            Color::rgb(0x89, 0xb4, 0xfa),
-        ),
-        LayoutMetrics::default(),
+/// A color from `0xRRGGBBAA`.
+fn rgba(hex: u32) -> Color {
+    Color::rgba(
+        ((hex >> 24) & 0xff) as u8,
+        ((hex >> 16) & 0xff) as u8,
+        ((hex >> 8) & 0xff) as u8,
+        (hex & 0xff) as u8,
     )
 }
 
-/// The token set of the Tokyo Night preset.
-pub(crate) fn tokyo_night_tokens() -> SemanticTokens {
+/// The dark token set of the Twilight preset (gpui-kit's `twilight.json`).
+pub(crate) fn twilight_dark_tokens() -> SemanticTokens {
     SemanticTokens::new(
         SurfaceTokens::new(
-            Color::rgb(0x1a, 0x1b, 0x26),
-            Color::rgb(0x1f, 0x23, 0x35),
-            Color::rgb(0x29, 0x2e, 0x42),
-            Color::rgb(0x16, 0x16, 0x1e),
-            Color::rgb(0x29, 0x2e, 0x42),
+            rgb(0x14_1414),
+            rgb(0x26_2626),
+            rgba(0x2e2e_2e88),
+            rgb(0x1e_1e1e),
+            rgb(0x2b_2b2b),
+            rgb(0x1e_1e1e),
         ),
         TextTokens::new(
-            Color::rgb(0xc0, 0xca, 0xf5),
-            Color::rgb(0xa9, 0xb1, 0xd6),
-            Color::rgb(0x56, 0x5f, 0x89),
-            Color::rgb(0x1a, 0x1b, 0x26),
-            Color::rgb(0x56, 0x5f, 0x89),
+            rgb(0xdc_dcdc),
+            rgb(0xa9_a9a9),
+            rgb(0x82_8282),
+            rgb(0x6f_6d66),
+            rgb(0xdc_dcdc),
+            rgb(0xdc_dcdc),
+            rgb(0xdc_dcdc),
+            rgb(0x1e_1e1e),
+            rgb(0xdc_dcdc),
+            rgb(0xdc_dcdc),
+            rgb(0x1e_1e1e),
         ),
         AccentTokens::new(
-            Color::rgb(0x7a, 0xa2, 0xf7),
-            Color::rgb(0x9a, 0xb3, 0xff),
-            Color::rgb(0x29, 0x2e, 0x42),
-            Color::rgb(0x7a, 0xa2, 0xf7),
+            rgb(0xcd_a869),
+            rgb(0xe2_c47e),
+            rgb(0x26_2626),
+            rgb(0xcd_a869),
+            rgba(0xcda8_6940),
+            rgb(0xcd_a869),
+            rgb(0x2b_2b2b),
+            rgb(0xcd_a869),
         ),
         StatusTokens::new(
-            Color::rgb(0x9e, 0xce, 0x6a),
-            Color::rgb(0xe0, 0xaf, 0x68),
-            Color::rgb(0xf7, 0x76, 0x8e),
-            Color::rgb(0x7d, 0xcf, 0xff),
+            rgb(0xaf_b97a),
+            rgb(0x9c_6a34),
+            rgb(0xc0_6d44),
+            rgb(0x77_8385),
+            rgb(0x14_1414),
+            rgb(0xff_ffff),
+            rgb(0x14_1414),
+            rgb(0x14_1414),
         ),
         BorderTokens::new(
-            Color::rgb(0x1f, 0x23, 0x35),
-            Color::rgb(0x29, 0x2e, 0x42),
-            Color::rgb(0x3b, 0x42, 0x61),
-            Color::rgb(0x7a, 0xa2, 0xf7),
+            rgb(0x26_2626),
+            rgb(0x34_3434),
+            rgb(0x3e_3e3e),
+            rgb(0xcd_a869),
+            rgb(0x34_3434),
         ),
-        LayoutMetrics::default(),
+        ChartTokens::new(
+            rgb(0xaf_b97a),
+            rgb(0xc2_a86c),
+            rgb(0xc0_6d44),
+            rgb(0xb2_83f8),
+            rgb(0x77_8385),
+        ),
     )
 }
 
-/// The token set of the Dracula preset.
-pub(crate) fn dracula_tokens() -> SemanticTokens {
+/// The light token set of the Twilight preset (derived warm palette).
+pub(crate) fn twilight_light_tokens() -> SemanticTokens {
     SemanticTokens::new(
         SurfaceTokens::new(
-            Color::rgb(0x28, 0x2a, 0x36),
-            Color::rgb(0x44, 0x47, 0x5a),
-            Color::rgb(0x44, 0x47, 0x5a),
-            Color::rgb(0x21, 0x22, 0x2c),
-            Color::rgb(0x44, 0x47, 0x5a),
+            rgb(0xf4_f1ea),
+            rgb(0xfd_fbf7),
+            rgb(0xe9_e2d0),
+            rgb(0xff_ffff),
+            rgb(0xec_e4d2),
+            rgb(0xed_e7da),
         ),
         TextTokens::new(
-            Color::rgb(0xf8, 0xf8, 0xf2),
-            Color::rgb(0xbd, 0x93, 0xf9),
-            Color::rgb(0x62, 0x72, 0xa4),
-            Color::rgb(0x28, 0x2a, 0x36),
-            Color::rgb(0x62, 0x72, 0xa4),
+            rgb(0x26_241f),
+            rgb(0x57_503f),
+            rgb(0x6e_6650),
+            rgb(0x9a_917c),
+            rgb(0x26_241f),
+            rgb(0x26_241f),
+            rgb(0x26_241f),
+            rgb(0x1e_1e1e),
+            rgb(0x26_241f),
+            rgb(0x26_241f),
+            rgb(0xf4_f1ea),
         ),
         AccentTokens::new(
-            Color::rgb(0xbd, 0x93, 0xf9),
-            Color::rgb(0xd5, 0xb2, 0xff),
-            Color::rgb(0x44, 0x47, 0x5a),
-            Color::rgb(0xbd, 0x93, 0xf9),
+            rgb(0xcd_a869),
+            rgb(0xb8_935a),
+            rgb(0xe3_dcc9),
+            rgb(0x8a_6d34),
+            rgba(0xcda8_6940),
+            rgb(0x2b_2b2b),
+            rgb(0xe0_d7bf),
+            rgb(0x8a_6d34),
         ),
         StatusTokens::new(
-            Color::rgb(0x50, 0xfa, 0x7b),
-            Color::rgb(0xf1, 0xfa, 0x8c),
-            Color::rgb(0xff, 0x55, 0x55),
-            Color::rgb(0x8b, 0xe9, 0xfd),
+            rgb(0xaf_b97a),
+            rgb(0x9c_6a34),
+            rgb(0xc0_6d44),
+            rgb(0x77_8385),
+            rgb(0x26_241f),
+            rgb(0xff_ffff),
+            rgb(0x14_1414),
+            rgb(0x14_1414),
         ),
         BorderTokens::new(
-            Color::rgb(0x34, 0x37, 0x46),
-            Color::rgb(0x44, 0x47, 0x5a),
-            Color::rgb(0x62, 0x72, 0xa4),
-            Color::rgb(0xbd, 0x93, 0xf9),
+            rgb(0xe0_d8c4),
+            rgb(0xd4_cbb2),
+            rgb(0xb8_ad90),
+            rgb(0x8a_6d34),
+            rgb(0xd4_cbb2),
         ),
-        LayoutMetrics::default(),
+        ChartTokens::new(
+            rgb(0x7c_8a4f),
+            rgb(0x9c_6a34),
+            rgb(0xc0_6d44),
+            rgb(0x8a_5fd6),
+            rgb(0x5a_5e62),
+        ),
     )
 }
 
-/// The token set of the Nord preset.
-pub(crate) fn nord_tokens() -> SemanticTokens {
+/// The dark token set of the Catppuccin Mocha preset.
+pub(crate) fn catppuccin_mocha_dark_tokens() -> SemanticTokens {
     SemanticTokens::new(
         SurfaceTokens::new(
-            Color::rgb(0x2e, 0x34, 0x40),
-            Color::rgb(0x3b, 0x42, 0x52),
-            Color::rgb(0x43, 0x4c, 0x5e),
-            Color::rgb(0x4c, 0x56, 0x6a),
-            Color::rgb(0x4c, 0x56, 0x6a),
+            rgb(0x1e_1e2e),
+            rgb(0x31_3244),
+            rgb(0x45_475a),
+            rgb(0x18_1825),
+            rgb(0x58_5b70),
+            rgb(0x11_111b),
         ),
         TextTokens::new(
-            Color::rgb(0xd8, 0xde, 0xe9),
-            Color::rgb(0xe5, 0xe9, 0xf0),
-            Color::rgb(0x7b, 0x88, 0xa1),
-            Color::rgb(0x2e, 0x34, 0x40),
-            Color::rgb(0x61, 0x6e, 0x88),
+            rgb(0xcd_d6f4),
+            rgb(0xba_c2de),
+            rgb(0xa6_adc8),
+            rgb(0x6c_7086),
+            rgb(0xcd_d6f4),
+            rgb(0xcd_d6f4),
+            rgb(0xcd_d6f4),
+            rgb(0x1e_1e2e),
+            rgb(0xcd_d6f4),
+            rgb(0xcd_d6f4),
+            rgb(0x1e_1e2e),
         ),
         AccentTokens::new(
-            Color::rgb(0x5e, 0x81, 0xac),
-            Color::rgb(0x81, 0xa1, 0xc1),
-            Color::rgb(0x4c, 0x56, 0x6a),
-            Color::rgb(0x88, 0xc0, 0xd0),
+            rgb(0x89_b4fa),
+            rgb(0xb4_befe),
+            rgb(0x58_5b70),
+            rgb(0x89_b4fa),
+            rgba(0x89b4_fa40),
+            rgb(0x89_b4fa),
+            rgb(0x58_5b70),
+            rgb(0x89_b4fa),
         ),
         StatusTokens::new(
-            Color::rgb(0xa3, 0xbe, 0x8c),
-            Color::rgb(0xeb, 0xcb, 0x8b),
-            Color::rgb(0xbf, 0x61, 0x6a),
-            Color::rgb(0x88, 0xc0, 0xd0),
+            rgb(0xa6_e3a1),
+            rgb(0xf9_e2af),
+            rgb(0xf3_8ba8),
+            rgb(0x94_e2d5),
+            rgb(0x1e_1e2e),
+            rgb(0x1e_1e2e),
+            rgb(0x1e_1e2e),
+            rgb(0x1e_1e2e),
         ),
         BorderTokens::new(
-            Color::rgb(0x3b, 0x42, 0x52),
-            Color::rgb(0x4c, 0x56, 0x6a),
-            Color::rgb(0x61, 0x6e, 0x88),
-            Color::rgb(0x88, 0xc0, 0xd0),
+            rgb(0x31_3244),
+            rgb(0x45_475a),
+            rgb(0x58_5b70),
+            rgb(0x89_b4fa),
+            rgb(0x45_475a),
         ),
-        LayoutMetrics::default(),
+        ChartTokens::new(
+            rgb(0xa6_e3a1),
+            rgb(0xf9_e2af),
+            rgb(0xf3_8ba8),
+            rgb(0xcb_a6f7),
+            rgb(0x89_b4fa),
+        ),
+    )
+}
+
+/// The light token set of the Catppuccin preset (Latte, gpui-kit's
+/// `catppuccin.json`).
+pub(crate) fn catppuccin_latte_tokens() -> SemanticTokens {
+    SemanticTokens::new(
+        SurfaceTokens::new(
+            rgb(0xe5_e9ef),
+            rgb(0xdc_e0e8),
+            rgb(0xdc_e0e8),
+            rgb(0xef_f1f5),
+            rgb(0xd3_d8e0),
+            rgb(0xdc_e0e8),
+        ),
+        TextTokens::new(
+            rgb(0x4c_4f69),
+            rgb(0x5c_5f77),
+            rgb(0x62_657c),
+            rgb(0x9a_9db2),
+            rgb(0x4c_4f69),
+            rgb(0x4c_4f69),
+            rgb(0x4c_4f69),
+            rgb(0xff_ffff),
+            rgb(0x4c_4f69),
+            rgb(0x4c_4f69),
+            rgb(0xff_ffff),
+        ),
+        AccentTokens::new(
+            rgb(0x1e_66f5),
+            rgb(0x18_59c9),
+            rgb(0xdc_e0e8),
+            rgb(0x1e_66f5),
+            rgba(0x1e66_f540),
+            rgb(0x1e_66f5),
+            rgb(0xd3_d8e0),
+            rgb(0x1e_66f5),
+        ),
+        StatusTokens::new(
+            rgb(0x40_a02b),
+            rgb(0xdf_8e1d),
+            rgb(0xd2_0f39),
+            rgb(0x04_a5e5),
+            rgb(0x1e_1e2e),
+            rgb(0x1e_1e2e),
+            rgb(0xef_f1f5),
+            rgb(0x1e_1e2e),
+        ),
+        BorderTokens::new(
+            rgb(0xd8_dce6),
+            rgb(0xcc_d0da),
+            rgb(0xac_b0be),
+            rgb(0x1e_66f5),
+            rgb(0xcc_d0da),
+        ),
+        ChartTokens::new(
+            rgb(0x40_a02b),
+            rgb(0xdf_8e1d),
+            rgb(0xd2_0f39),
+            rgb(0x88_39ef),
+            rgb(0x1e_66f5),
+        ),
+    )
+}
+
+/// The dark token set of the Tokyo Night preset.
+pub(crate) fn tokyo_night_dark_tokens() -> SemanticTokens {
+    SemanticTokens::new(
+        SurfaceTokens::new(
+            rgb(0x1a_1b26),
+            rgb(0x1f_2335),
+            rgb(0x29_2e42),
+            rgb(0x16_161e),
+            rgb(0x29_2e42),
+            rgb(0x16_161e),
+        ),
+        TextTokens::new(
+            rgb(0xc0_caf5),
+            rgb(0xa9_b1d6),
+            rgb(0x7d_86ab),
+            rgb(0x56_5f89),
+            rgb(0xc0_caf5),
+            rgb(0xc0_caf5),
+            rgb(0xc0_caf5),
+            rgb(0x1a_1b26),
+            rgb(0xc0_caf5),
+            rgb(0xc0_caf5),
+            rgb(0x1a_1b26),
+        ),
+        AccentTokens::new(
+            rgb(0x7a_a2f7),
+            rgb(0x9a_b3ff),
+            rgb(0x29_2e42),
+            rgb(0x7a_a2f7),
+            rgba(0x7aa2_f740),
+            rgb(0x7a_a2f7),
+            rgb(0x29_2e42),
+            rgb(0x7a_a2f7),
+        ),
+        StatusTokens::new(
+            rgb(0x9e_ce6a),
+            rgb(0xe0_af68),
+            rgb(0xf7_768e),
+            rgb(0x7d_cfff),
+            rgb(0x1a_1b26),
+            rgb(0x1a_1b26),
+            rgb(0x1a_1b26),
+            rgb(0x1a_1b26),
+        ),
+        BorderTokens::new(
+            rgb(0x1f_2335),
+            rgb(0x29_2e42),
+            rgb(0x3b_4261),
+            rgb(0x7a_a2f7),
+            rgb(0x29_2e42),
+        ),
+        ChartTokens::new(
+            rgb(0x9e_ce6a),
+            rgb(0xe0_af68),
+            rgb(0xf7_768e),
+            rgb(0xbb_9af7),
+            rgb(0x7d_cfff),
+        ),
+    )
+}
+
+/// The light token set of the Tokyo Night preset (Tokyo Day).
+pub(crate) fn tokyo_night_day_tokens() -> SemanticTokens {
+    SemanticTokens::new(
+        SurfaceTokens::new(
+            rgb(0xe1_e2e7),
+            rgb(0xf0_f1f5),
+            rgb(0xe4_e8f8),
+            rgb(0xff_ffff),
+            rgb(0xe2_e6f8),
+            rgb(0xe6_e9f7),
+        ),
+        TextTokens::new(
+            rgb(0x37_60bf),
+            rgb(0x4a_5a8c),
+            rgb(0x55_628f),
+            rgb(0x96_99b8),
+            rgb(0x37_60bf),
+            rgb(0x37_60bf),
+            rgb(0x37_60bf),
+            rgb(0xff_ffff),
+            rgb(0x1f_2335),
+            rgb(0x37_60bf),
+            rgb(0xff_ffff),
+        ),
+        AccentTokens::new(
+            rgb(0x1d_45a5),
+            rgb(0x25_63c4),
+            rgb(0xc4_c8da),
+            rgb(0x2e_7de9),
+            rgba(0x2e7d_e940),
+            rgb(0x1d_45a5),
+            rgb(0xe2_e6f8),
+            rgb(0x2e_7de9),
+        ),
+        StatusTokens::new(
+            rgb(0x58_7539),
+            rgb(0xb1_5c00),
+            rgb(0xc6_4343),
+            rgb(0x00_7197),
+            rgb(0xff_ffff),
+            rgb(0xff_ffff),
+            rgb(0xff_ffff),
+            rgb(0xff_ffff),
+        ),
+        BorderTokens::new(
+            rgb(0xd2_d7ea),
+            rgb(0xb4_b9d6),
+            rgb(0x7a_7fa8),
+            rgb(0x2e_7de9),
+            rgb(0xb4_b9d6),
+        ),
+        ChartTokens::new(
+            rgb(0x58_7539),
+            rgb(0xb1_5c00),
+            rgb(0xc6_4343),
+            rgb(0x78_42c9),
+            rgb(0x00_7197),
+        ),
+    )
+}
+
+/// The dark token set of the Dracula preset.
+pub(crate) fn dracula_dark_tokens() -> SemanticTokens {
+    SemanticTokens::new(
+        SurfaceTokens::new(
+            rgb(0x28_2a36),
+            rgb(0x44_475a),
+            rgb(0x44_475a),
+            rgb(0x21_222c),
+            rgb(0x44_475a),
+            rgb(0x21_222c),
+        ),
+        TextTokens::new(
+            rgb(0xf8_f8f2),
+            rgb(0xd6_d6c8),
+            rgb(0x84_94c0),
+            rgb(0x62_72a4),
+            rgb(0xf8_f8f2),
+            rgb(0xf8_f8f2),
+            rgb(0xf8_f8f2),
+            rgb(0x28_2a36),
+            rgb(0xf8_f8f2),
+            rgb(0xf8_f8f2),
+            rgb(0x28_2a36),
+        ),
+        AccentTokens::new(
+            rgb(0xbd_93f9),
+            rgb(0xd5_b2ff),
+            rgb(0x44_475a),
+            rgb(0xbd_93f9),
+            rgba(0xbd93_f940),
+            rgb(0xbd_93f9),
+            rgb(0x44_475a),
+            rgb(0xbd_93f9),
+        ),
+        StatusTokens::new(
+            rgb(0x50_fa7b),
+            rgb(0xf1_fa8c),
+            rgb(0xff_5555),
+            rgb(0x8b_e9fd),
+            rgb(0x28_2a36),
+            rgb(0x28_2a36),
+            rgb(0x28_2a36),
+            rgb(0x28_2a36),
+        ),
+        BorderTokens::new(
+            rgb(0x34_3746),
+            rgb(0x44_475a),
+            rgb(0x62_72a4),
+            rgb(0xbd_93f9),
+            rgb(0x44_475a),
+        ),
+        ChartTokens::new(
+            rgb(0x50_fa7b),
+            rgb(0xf1_fa8c),
+            rgb(0xff_5555),
+            rgb(0xbd_93f9),
+            rgb(0x8b_e9fd),
+        ),
+    )
+}
+
+/// The light token set of the Dracula preset (derived, Alucard-style).
+pub(crate) fn dracula_light_tokens() -> SemanticTokens {
+    SemanticTokens::new(
+        SurfaceTokens::new(
+            rgb(0xf8_f8f2),
+            rgb(0xff_ffff),
+            rgb(0xed_e8d8),
+            rgb(0xff_ffff),
+            rgb(0xf0_ead6),
+            rgb(0xf1_ecd9),
+        ),
+        TextTokens::new(
+            rgb(0x28_2a36),
+            rgb(0x44_475a),
+            rgb(0x4a_5a8c),
+            rgb(0x62_72a4),
+            rgb(0x28_2a36),
+            rgb(0x28_2a36),
+            rgb(0x28_2a36),
+            rgb(0x28_2a36),
+            rgb(0x28_2a36),
+            rgb(0x28_2a36),
+            rgb(0x28_2a36),
+        ),
+        AccentTokens::new(
+            rgb(0xbd_93f9),
+            rgb(0xc9_a6fb),
+            rgb(0xe4_def2),
+            rgb(0x86_61d8),
+            rgba(0xbd93_f940),
+            rgb(0xbd_93f9),
+            rgb(0xf0_ead6),
+            rgb(0x86_61d8),
+        ),
+        StatusTokens::new(
+            rgb(0x1f_7a3d),
+            rgb(0x8a_6d1c),
+            rgb(0xc9_2f2f),
+            rgb(0x14_707f),
+            rgb(0xff_ffff),
+            rgb(0xff_ffff),
+            rgb(0xff_ffff),
+            rgb(0xff_ffff),
+        ),
+        BorderTokens::new(
+            rgb(0xe3_e0cf),
+            rgb(0xd6_d2bd),
+            rgb(0xb9_b49c),
+            rgb(0x86_61d8),
+            rgb(0xd6_d2bd),
+        ),
+        ChartTokens::new(
+            rgb(0x1f_7a3d),
+            rgb(0x8a_6d1c),
+            rgb(0xc9_2f2f),
+            rgb(0x7a_5fc0),
+            rgb(0x14_707f),
+        ),
+    )
+}
+
+/// The dark token set of the Nord preset.
+pub(crate) fn nord_dark_tokens() -> SemanticTokens {
+    SemanticTokens::new(
+        SurfaceTokens::new(
+            rgb(0x2e_3440),
+            rgb(0x3b_4252),
+            rgb(0x43_4c5e),
+            rgb(0x4c_566a),
+            rgb(0x4c_566a),
+            rgb(0x3b_4252),
+        ),
+        TextTokens::new(
+            rgb(0xd8_dee9),
+            rgb(0xc3_cedd),
+            rgb(0x8f_a0b8),
+            rgb(0x61_6e88),
+            rgb(0xd8_dee9),
+            rgb(0xd8_dee9),
+            rgb(0xd8_dee9),
+            rgb(0x2e_3440),
+            rgb(0xd8_dee9),
+            rgb(0xd8_dee9),
+            rgb(0x2e_3440),
+        ),
+        AccentTokens::new(
+            rgb(0x81_a1c1),
+            rgb(0x95_b3d0),
+            rgb(0x4c_566a),
+            rgb(0x88_c0d0),
+            rgba(0x88c0_d040),
+            rgb(0x81_a1c1),
+            rgb(0x4c_566a),
+            rgb(0x88_c0d0),
+        ),
+        StatusTokens::new(
+            rgb(0xa3_be8c),
+            rgb(0xeb_cb8b),
+            rgb(0xa8_4a54),
+            rgb(0x88_c0d0),
+            rgb(0x2e_3440),
+            rgb(0x2e_3440),
+            rgb(0xec_eff4),
+            rgb(0x2e_3440),
+        ),
+        BorderTokens::new(
+            rgb(0x3b_4252),
+            rgb(0x43_4c5e),
+            rgb(0x61_6e88),
+            rgb(0x88_c0d0),
+            rgb(0x43_4c5e),
+        ),
+        ChartTokens::new(
+            rgb(0xa3_be8c),
+            rgb(0xeb_cb8b),
+            rgb(0xbf_616a),
+            rgb(0xb4_8ead),
+            rgb(0x88_c0d0),
+        ),
+    )
+}
+
+/// The light token set of the Nord preset (snow-storm based).
+pub(crate) fn nord_light_tokens() -> SemanticTokens {
+    SemanticTokens::new(
+        SurfaceTokens::new(
+            rgb(0xec_eff4),
+            rgb(0xe5_e9f0),
+            rgb(0xd8_dee9),
+            rgb(0xff_ffff),
+            rgb(0xc3_cedd),
+            rgb(0xe5_e9f0),
+        ),
+        TextTokens::new(
+            rgb(0x2e_3440),
+            rgb(0x43_4c5e),
+            rgb(0x4c_566a),
+            rgb(0x7b_88a1),
+            rgb(0x2e_3440),
+            rgb(0x2e_3440),
+            rgb(0x2e_3440),
+            rgb(0xff_ffff),
+            rgb(0x2e_3440),
+            rgb(0x2e_3440),
+            rgb(0xff_ffff),
+        ),
+        AccentTokens::new(
+            rgb(0x4c_6a94),
+            rgb(0x46_648c),
+            rgb(0xd8_dee9),
+            rgb(0x4c_6a94),
+            rgba(0x5e81_ac40),
+            rgb(0x4c_6a94),
+            rgb(0xd8_dee9),
+            rgb(0x4c_6a94),
+        ),
+        StatusTokens::new(
+            rgb(0x55_703c),
+            rgb(0x85_661f),
+            rgb(0xa8_4a54),
+            rgb(0x3d_7285),
+            rgb(0xff_ffff),
+            rgb(0xff_ffff),
+            rgb(0xff_ffff),
+            rgb(0xff_ffff),
+        ),
+        BorderTokens::new(
+            rgb(0xdd_e3ec),
+            rgb(0xc9_d1de),
+            rgb(0x8a_97a8),
+            rgb(0x4c_6a94),
+            rgb(0xc9_d1de),
+        ),
+        ChartTokens::new(
+            rgb(0x55_703c),
+            rgb(0x85_661f),
+            rgb(0xa8_4a54),
+            rgb(0x94_6b8c),
+            rgb(0x3d_7285),
+        ),
     )
 }

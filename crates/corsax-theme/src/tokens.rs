@@ -1,9 +1,18 @@
-//! Semantic design tokens: named color roles and layout metrics.
+//! Semantic design tokens: named color roles in light and dark pairs.
 //!
-//! These mirror the roles a UI draws with (`nsh-base`'s shadcn tokens and
-//! gpui-kit's semantic palette) rather than palette positions. Every token is
-//! a [`Color`]; [`LayoutMetrics`] carries the corner radius and the density
-//! and spacing a UI lays out with.
+//! The roles mirror the ones a UI draws with — `nsh-base`'s shadcn tokens
+//! (`background`, `card`, `popover`, `primary`, `muted`, `accent`,
+//! `destructive`, `border`, `input`, `ring`, `chart-*`, `sidebar-*`) and
+//! gpui-kit's semantic palette (`background`, `surface`, `primary`,
+//! `secondary`, `muted`, `accent`, `destructive`, `border`, `input`,
+//! `ring`, `selection`) — under Corsax names (`panel` for `card`/`surface`,
+//! `overlay` for `popover`, `hover` for the `accent` surface, `danger` for
+//! `destructive`). Every foreground role is paired with the fill it is drawn
+//! on (`on_panel`, `on_accent`, `on_danger`, …) and every preset pairs a
+//! light [`SemanticTokens`] with a dark one ([`Appearance`]), so a consumer
+//! maps each role onto an `nsh` `AdaptiveColor` (light value, dark value)
+//! one-to-one. [`LayoutMetrics`] is appearance-independent and lives on the
+//! theme, not in a token set.
 
 use serde::{Deserialize, Serialize};
 
@@ -18,20 +27,36 @@ pub const MIN_SPACING: f32 = 0.0;
 /// The largest permitted base spacing step, in points.
 pub const MAX_SPACING: f32 = 16.0;
 
+/// Which appearance of a theme a token set belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    /// The light appearance.
+    Light,
+    /// The dark appearance (the default: every built-in preset ships a
+    /// dark palette first).
+    #[default]
+    Dark,
+}
+
 /// Surfaces a UI paints: the canvas, raised panels and interactive washes.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SurfaceTokens {
-    /// The application's background canvas.
+    /// The application's background canvas (`background`).
     pub background: Color,
-    /// Cards and other raised content panels.
+    /// Cards and other raised content panels (`card`, gpui-kit `surface`).
     pub panel: Color,
-    /// Subtly filled areas such as disabled or inset regions.
+    /// Subtly filled areas such as disabled or inset regions (`muted`).
     pub muted: Color,
-    /// Floating surfaces: popovers, menus and dialogs.
+    /// Floating surfaces: popovers, menus and dialogs (`popover`).
     pub overlay: Color,
-    /// The wash applied to a hovered surface.
+    /// The wash applied when a row or control is hovered or focused
+    /// (`accent` in shadcn's naming).
     pub hover: Color,
+    /// The navigation sidebar's canvas (`sidebar`).
+    pub sidebar: Color,
 }
 
 impl SurfaceTokens {
@@ -43,6 +68,7 @@ impl SurfaceTokens {
         muted: Color,
         overlay: Color,
         hover: Color,
+        sidebar: Color,
     ) -> Self {
         Self {
             background,
@@ -50,126 +76,206 @@ impl SurfaceTokens {
             muted,
             overlay,
             hover,
+            sidebar,
         }
     }
 }
 
 impl Default for SurfaceTokens {
     fn default() -> Self {
-        super::presets::twilight_tokens().surfaces
+        super::presets::twilight_dark_tokens().surfaces
     }
 }
 
-/// Text roles, including the foreground for each filled surface.
+/// Text roles: body copy plus the foreground of every filled surface a UI
+/// paints text on, so each pair meets WCAG AA contrast for normal text.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct TextTokens {
-    /// Body text and icons.
+    /// Body text and icons on [`SurfaceTokens::background`] (`foreground`).
     pub primary: Color,
     /// Secondary text such as labels and supporting copy.
     pub secondary: Color,
-    /// Hints, captions and placeholders.
+    /// Hints, captions and placeholders (`muted-foreground`).
     pub muted: Color,
-    /// Text drawn on an accent or primary fill.
-    pub on_accent: Color,
-    /// Text of disabled controls.
+    /// Text of disabled controls (exempt from contrast minimums).
     pub disabled: Color,
+    /// Text drawn on [`SurfaceTokens::panel`] (`card-foreground`).
+    pub on_panel: Color,
+    /// Text drawn on [`SurfaceTokens::overlay`] (`popover-foreground`).
+    pub on_overlay: Color,
+    /// Text drawn on [`SurfaceTokens::sidebar`] (`sidebar-foreground`).
+    pub on_sidebar: Color,
+    /// Text drawn on the primary accent fill (`primary-foreground`).
+    pub on_accent: Color,
+    /// Text drawn on the secondary accent fill (`secondary-foreground`).
+    pub on_secondary: Color,
+    /// Text drawn on the hover wash (`accent-foreground`).
+    pub on_hover: Color,
+    /// Text drawn on the sidebar's primary fill
+    /// (`sidebar-primary-foreground`).
+    pub on_sidebar_primary: Color,
 }
 
 impl TextTokens {
     /// Builds a set of text roles.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "token roles are supplied as a complete set by presets and custom themes"
+    )]
     pub const fn new(
         primary: Color,
         secondary: Color,
         muted: Color,
-        on_accent: Color,
         disabled: Color,
+        on_panel: Color,
+        on_overlay: Color,
+        on_sidebar: Color,
+        on_accent: Color,
+        on_secondary: Color,
+        on_hover: Color,
+        on_sidebar_primary: Color,
     ) -> Self {
         Self {
             primary,
             secondary,
             muted,
-            on_accent,
             disabled,
+            on_panel,
+            on_overlay,
+            on_sidebar,
+            on_accent,
+            on_secondary,
+            on_hover,
+            on_sidebar_primary,
         }
     }
 }
 
 impl Default for TextTokens {
     fn default() -> Self {
-        super::presets::twilight_tokens().text
+        super::presets::twilight_dark_tokens().text
     }
 }
 
-/// Accent and interactive roles: primary actions, secondary actions and focus.
+/// Accent and interactive roles: primary actions, secondary actions, focus,
+/// selection and the sidebar's accents.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct AccentTokens {
-    /// The main action's fill.
+    /// The main action's fill (`primary`).
     pub primary: Color,
     /// The main action's hover fill.
     pub primary_hover: Color,
-    /// A secondary action's fill.
+    /// A secondary action's fill (`secondary`).
     pub secondary: Color,
-    /// The focus ring and selection highlight.
+    /// The focus ring (`ring`).
     pub focus_ring: Color,
+    /// The translucent wash behind selected text (`selection`): drawn under
+    /// the glyphs, so it is deliberately transparent.
+    pub selection: Color,
+    /// The sidebar's main action fill (`sidebar-primary`).
+    pub sidebar_primary: Color,
+    /// The sidebar's hovered-row wash (`sidebar-accent`).
+    pub sidebar_accent: Color,
+    /// The sidebar's focus ring (`sidebar-ring`).
+    pub sidebar_ring: Color,
 }
 
 impl AccentTokens {
     /// Builds a set of accent roles.
     #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "token roles are supplied as a complete set by presets and custom themes"
+    )]
     pub const fn new(
         primary: Color,
         primary_hover: Color,
         secondary: Color,
         focus_ring: Color,
+        selection: Color,
+        sidebar_primary: Color,
+        sidebar_accent: Color,
+        sidebar_ring: Color,
     ) -> Self {
         Self {
             primary,
             primary_hover,
             secondary,
             focus_ring,
+            selection,
+            sidebar_primary,
+            sidebar_accent,
+            sidebar_ring,
         }
     }
 }
 
 impl Default for AccentTokens {
     fn default() -> Self {
-        super::presets::twilight_tokens().accent
+        super::presets::twilight_dark_tokens().accent
     }
 }
 
-/// Status colors for success, warning, danger and informational feedback.
+/// Status colors for success, warning, danger and informational feedback,
+/// each paired with the text drawn on it.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct StatusTokens {
     /// A successful or completed state.
     pub success: Color,
-    /// A warning state.
+    /// A warning state (kept clearly distinguishable from the primary
+    /// accent: never reuse the primary hue for warnings).
     pub warning: Color,
-    /// An error or destructive action.
+    /// An error or destructive action (`destructive`).
     pub danger: Color,
     /// Neutral informational feedback.
     pub info: Color,
+    /// Text drawn on [`Self::success`].
+    pub on_success: Color,
+    /// Text drawn on [`Self::warning`].
+    pub on_warning: Color,
+    /// Text drawn on [`Self::danger`] (`destructive-foreground`).
+    pub on_danger: Color,
+    /// Text drawn on [`Self::info`].
+    pub on_info: Color,
 }
 
 impl StatusTokens {
     /// Builds a set of status roles.
     #[must_use]
-    pub const fn new(success: Color, warning: Color, danger: Color, info: Color) -> Self {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "token roles are supplied as a complete set by presets and custom themes"
+    )]
+    pub const fn new(
+        success: Color,
+        warning: Color,
+        danger: Color,
+        info: Color,
+        on_success: Color,
+        on_warning: Color,
+        on_danger: Color,
+        on_info: Color,
+    ) -> Self {
         Self {
             success,
             warning,
             danger,
             info,
+            on_success,
+            on_warning,
+            on_danger,
+            on_info,
         }
     }
 }
 
 impl Default for StatusTokens {
     fn default() -> Self {
-        super::presets::twilight_tokens().status
+        super::presets::twilight_dark_tokens().status
     }
 }
 
@@ -179,35 +285,99 @@ impl Default for StatusTokens {
 pub struct BorderTokens {
     /// Quiet dividers and low-emphasis borders.
     pub subtle: Color,
-    /// The ordinary border of controls and panels.
+    /// The ordinary border of controls and panels (`border`).
     pub default: Color,
-    /// High-emphasis borders, such as inputs.
+    /// The border of inputs (`input`).
     pub strong: Color,
     /// The border shown while a control has focus.
     pub focus: Color,
+    /// The sidebar's borders (`sidebar-border`).
+    pub sidebar: Color,
 }
 
 impl BorderTokens {
     /// Builds a set of border roles.
     #[must_use]
-    pub const fn new(subtle: Color, default: Color, strong: Color, focus: Color) -> Self {
+    pub const fn new(
+        subtle: Color,
+        default: Color,
+        strong: Color,
+        focus: Color,
+        sidebar: Color,
+    ) -> Self {
         Self {
             subtle,
             default,
             strong,
             focus,
+            sidebar,
         }
     }
 }
 
 impl Default for BorderTokens {
     fn default() -> Self {
-        super::presets::twilight_tokens().border
+        super::presets::twilight_dark_tokens().border
+    }
+}
+
+/// Data-series colors for plots (speedometer, throughput and latency
+/// charts): `chart-1` … `chart-5` in shadcn's naming.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ChartTokens {
+    /// The first data series.
+    pub chart_1: Color,
+    /// The second data series.
+    pub chart_2: Color,
+    /// The third data series.
+    pub chart_3: Color,
+    /// The fourth data series.
+    pub chart_4: Color,
+    /// The fifth data series.
+    pub chart_5: Color,
+}
+
+impl ChartTokens {
+    /// Builds a set of chart roles.
+    #[must_use]
+    pub const fn new(
+        chart_1: Color,
+        chart_2: Color,
+        chart_3: Color,
+        chart_4: Color,
+        chart_5: Color,
+    ) -> Self {
+        Self {
+            chart_1,
+            chart_2,
+            chart_3,
+            chart_4,
+            chart_5,
+        }
+    }
+
+    /// Every series color, in order.
+    #[must_use]
+    pub const fn all(self) -> [Color; 5] {
+        [
+            self.chart_1,
+            self.chart_2,
+            self.chart_3,
+            self.chart_4,
+            self.chart_5,
+        ]
+    }
+}
+
+impl Default for ChartTokens {
+    fn default() -> Self {
+        super::presets::twilight_dark_tokens().charts
     }
 }
 
 /// How dense a UI is: the multiplier applied to its spacing scale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(rename_all = "snake_case")]
 pub enum Density {
@@ -257,11 +427,13 @@ struct LayoutRepr {
 }
 
 impl TryFrom<LayoutRepr> for LayoutMetrics {
-    type Error = &'static str;
+    type Error = String;
 
     fn try_from(value: LayoutRepr) -> Result<Self, Self::Error> {
-        Self::new(value.radius, value.density, value.spacing)
-            .map_err(|_| "layout metrics must be finite and in range")
+        let (radius, spacing) = (value.radius, value.spacing);
+        Self::new(value.radius, value.density, value.spacing).map_err(|error| {
+            format!("invalid layout metrics (radius {radius}, spacing {spacing}): {error}")
+        })
     }
 }
 
@@ -344,7 +516,7 @@ pub fn validate_spacing(spacing: f32) -> Result<(), ThemeError> {
     }
 }
 
-/// The complete set of semantic tokens a theme provides.
+/// The complete set of semantic color tokens for one appearance.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct SemanticTokens {
@@ -358,8 +530,8 @@ pub struct SemanticTokens {
     pub status: StatusTokens,
     /// Border roles.
     pub border: BorderTokens,
-    /// Corner radius, density and spacing.
-    pub layout: LayoutMetrics,
+    /// Data-series colors.
+    pub charts: ChartTokens,
 }
 
 impl SemanticTokens {
@@ -371,7 +543,7 @@ impl SemanticTokens {
         accent: AccentTokens,
         status: StatusTokens,
         border: BorderTokens,
-        layout: LayoutMetrics,
+        charts: ChartTokens,
     ) -> Self {
         Self {
             surfaces,
@@ -379,23 +551,13 @@ impl SemanticTokens {
             accent,
             status,
             border,
-            layout,
+            charts,
         }
-    }
-
-    /// Checks the layout metrics.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ThemeError::InvalidRadius`] or [`ThemeError::InvalidSpacing`]
-    /// for non-finite or out-of-range metrics.
-    pub fn validate(&self) -> Result<(), ThemeError> {
-        self.layout.validate()
     }
 }
 
 impl Default for SemanticTokens {
     fn default() -> Self {
-        super::presets::twilight_tokens()
+        super::presets::twilight_dark_tokens()
     }
 }
