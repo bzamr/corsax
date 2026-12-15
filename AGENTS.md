@@ -90,7 +90,7 @@ virtual device, DNS/SOCKS5 tests bind ephemeral loopback ports with mock servers
 Other commands:
 
 ```sh
-cargo run       # Rust root on the native desktop backend
+cargo run       # Rust root in a GPUI Kit window (src/main.rs embeds it via nsh-platform-gpui)
 nsh run         # Rust root; `nsh run App.tsx` runs a TSX entry on QuickJS instead
 nsh check       # cargo check, then type-checks App.test.tsx
 ```

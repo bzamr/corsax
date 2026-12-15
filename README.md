@@ -17,8 +17,9 @@ and native code from start to end (in the browser, with NSH's page script). Rust
 cargo run
 ```
 
-This starts the root directly on the machine's native desktop backend: GTK 4 on Linux, AppKit on macOS, Win32 on
-Windows. Install the backend's development libraries before building.
+This starts the root in a GPUI Kit window (`src/main.rs` embeds it with `nsh_platform_gpui::AppView`): one
+GPUI window on Linux, macOS and Windows. Other targets keep the guard in `src/main.rs` and run through a TSX
+entry with `nsh run`.
 
 The `nsh` commands build the app's runners from the NSH crates `Cargo.toml` depends on: crates.io's at the version of
 the `nsh` you run (keep the `nsh-*` dependencies at that version when you upgrade `nsh`), or an NSH checkout's by path.
