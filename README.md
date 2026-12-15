@@ -17,6 +17,9 @@ and native code from start to end (in the browser, with NSH's page script). Rust
 cargo run
 ```
 
+On Linux, install the system build prerequisites first — `libgtk-4-dev`, `clang`, and
+`libxkbcommon-x11-dev` on Debian/Ubuntu (see AGENTS.md §5) — or the link fails on `-lxkbcommon-x11`.
+
 This starts the root in a GPUI Kit window (`src/main.rs` embeds it with `nsh_platform_gpui::AppView`): one
 GPUI window on Linux, macOS and Windows. Other targets keep the guard in `src/main.rs` and run through a TSX
 entry with `nsh run`.

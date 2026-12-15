@@ -101,7 +101,9 @@ repeats fmt/clippy/test plus commit verification on Ubuntu.
 
 Toolchain gotchas:
 
-- Linux builds need `libgtk-4-dev` and `clang` (CI installs both).
+- Linux builds need `libgtk-4-dev`, `clang`, and `libxkbcommon-x11-dev` (CI installs all three;
+  the last provides `-lxkbcommon-x11` for GPUI's X11 keyboard handling and pulls in
+  `libxkbcommon-dev`/`libxcb1-dev` for `-lxkbcommon`/`-lxcb`).
 - `nsh` builds its runners from the `nsh-*` crate versions in the root `Cargo.toml`
   (currently `0.7.2`) — keep them in sync with the installed `nsh` CLI when upgrading `nsh`.
 - `.nsh/` (generated) and `target/` are git-ignored; never commit them.
