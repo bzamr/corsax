@@ -2,6 +2,14 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.15.0](https://github.com/bzamr/corsax/compare/857f47a48df2d0e510ca5f510e13bc34732d1d9d..v0.15.0) - 2026-12-15
+#### Features
+- (**ui**) add compact GPUI desktop shell wired to core backend - ([857f47a](https://github.com/bzamr/corsax/commit/857f47a48df2d0e510ca5f510e13bc34732d1d9d)) - Amirreza
+#### Bug Fixes
+- (**ci**) install libxkbcommon-x11-dev for GPUI X11 link - ([01820e5](https://github.com/bzamr/corsax/commit/01820e58f4be29f66eb5d2356e681de1716aed04)) - Amirreza
+
+- - -
+
 ## [v0.14.1](https://github.com/bzamr/corsax/compare/2f484712fd38fe32b10b74afd6efaafa5406aaa7..v0.14.1) - 2026-12-14
 #### Bug Fixes
 - (**theme**) align corsax-theme tokens with nsh and gpui-kit - ([2f48471](https://github.com/bzamr/corsax/commit/2f484712fd38fe32b10b74afd6efaafa5406aaa7)) - Amirreza
