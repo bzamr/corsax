@@ -215,6 +215,13 @@ impl AppStore {
         self.settings.update(edit);
     }
 
+    /// Restores the DNS fields to their defaults, preserving every
+    /// other setting. The root's persistence effect writes the change.
+    pub fn reset_dns(&self) {
+        self.edit_settings(AppSettings::reset_dns);
+        self.append_log(LogLevel::Info, "ui", "DNS settings reset to defaults");
+    }
+
     /// Sets the active theme preset by id.
     pub fn set_theme(&self, theme_id: &str) {
         self.edit_settings(|settings| theme_id.clone_into(&mut settings.theme_id));

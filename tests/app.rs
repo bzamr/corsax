@@ -278,3 +278,120 @@ fn persisted_settings_seed_the_theme() -> Result<(), String> {
     app.wait_for("Dracula · Exit —")?;
     Ok(())
 }
+
+/// The persisted `corsax.settings.v1` JSON, once the app has written it.
+fn stored_settings(storage: &MemoryStorage) -> Option<serde_json::Value> {
+    storage
+        .entries()
+        .get("corsax.settings.v1")
+        .and_then(|json| serde_json::from_str(json).ok())
+}
+
+#[test]
+fn dns_edits_persist_and_seed_a_new_session() -> Result<(), String> {
+    let storage = MemoryStorage::new([]);
+    let mut config = EngineConfig::new(Root::of::<nsh_app_corsax::App>());
+    config.storage = Some(storage.clone());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Disconnected")?;
+    app.press("label:Settings")?;
+    app.wait_for("DNS mode")?;
+
+    app.press("label:DNS mode")?;
+    app.press("DoH")?;
+    app.type_text("text:1.1.1.1, 8.8.8.8", "9.9.9.9, 149.112.112.112")?;
+    app.type_text(
+        "text:https://dns.example/dns-query",
+        "https://dns.quad9.net/dns-query",
+    )?;
+    app.press("label:Enable IPv6 resolvers")?;
+
+    let stored = storage.clone();
+    app.wait_until(
+        "DNS edits persisted",
+        std::time::Duration::from_secs(2),
+        move |_screen| {
+            stored_settings(&stored).is_some_and(|settings| {
+                settings["dns_mode"] == "doh"
+                    && settings["dns_servers"] == "9.9.9.9, 149.112.112.112"
+                    && settings["dns_endpoint"] == "https://dns.quad9.net/dns-query"
+                    && settings["dns_enable_ipv6"] == false
+            })
+        },
+    )?;
+    drop(app);
+
+    // A fresh app over the same storage seeds every DNS field from disk.
+    let mut config = EngineConfig::new(Root::of::<nsh_app_corsax::App>());
+    config.storage = Some(storage);
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Disconnected")?;
+    app.press("label:Settings")?;
+    app.wait_for("text:9.9.9.9, 149.112.112.112")?;
+    app.wait_for("text:https://dns.quad9.net/dns-query")?;
+    app.wait_for("DoH")?;
+    assert_eq!(
+        app.screen()
+            .accessibility_state("label:Enable IPv6 resolvers")?
+            .checked,
+        Some(nsh_core::Checked::False),
+        "IPv6 switch should restore its persisted off state"
+    );
+    Ok(())
+}
+
+#[test]
+fn reset_dns_button_restores_defaults_and_persists() -> Result<(), String> {
+    let settings = r#"{"theme_id":"dracula","appearance":"light","radius":10.0,"listen_port":"1081","lan_share":true,"lan_port":"1082","netd_socket":"/tmp/custom-netd.sock","tun_name":"utun9","tun_cidr":"10.201.0.1/24","fwmark":"0xCA06","bypass_cidrs":"203.0.113.0/24","dns_mode":"doh","dns_servers":"9.9.9.9","dns_endpoint":"https://dns.quad9.net/dns-query","dns_enable_ipv6":false}"#;
+    let storage = MemoryStorage::new([("corsax.settings.v1".to_owned(), settings.to_owned())]);
+    let mut config = EngineConfig::new(Root::of::<nsh_app_corsax::App>());
+    config.storage = Some(storage.clone());
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Dracula · Exit —")?;
+    app.press("label:Settings")?;
+    app.wait_for("text:9.9.9.9")?;
+    app.press("Reset DNS")?;
+
+    let stored = storage.clone();
+    app.wait_until(
+        "DNS defaults persisted",
+        std::time::Duration::from_secs(2),
+        move |_screen| {
+            stored_settings(&stored).is_some_and(|settings| {
+                settings["dns_mode"] == "system"
+                    && settings["dns_servers"] == ""
+                    && settings["dns_endpoint"] == ""
+                    && settings["dns_enable_ipv6"] == true
+            })
+        },
+    )?;
+    let persisted = stored_settings(&storage).expect("settings persisted");
+    assert_eq!(persisted["theme_id"], "dracula");
+    assert_eq!(persisted["appearance"], "light");
+    assert_eq!(persisted["listen_port"], "1081");
+    assert_eq!(persisted["lan_share"], true);
+    assert_eq!(persisted["tun_name"], "utun9");
+    assert_eq!(persisted["bypass_cidrs"], "203.0.113.0/24");
+
+    app.wait_for("System")?;
+    app.wait_for("text:1.1.1.1, 8.8.8.8")?;
+    assert_eq!(
+        app.screen().input_text("text:1.1.1.1, 8.8.8.8"),
+        Ok(Some("")),
+        "DNS servers reset to the empty placeholder state"
+    );
+    assert_eq!(
+        app.screen()
+            .input_text("text:https://dns.example/dns-query"),
+        Ok(Some("")),
+        "DNS endpoint reset to the empty placeholder state"
+    );
+    assert_eq!(
+        app.screen()
+            .accessibility_state("label:Enable IPv6 resolvers")?
+            .checked,
+        Some(nsh_core::Checked::True),
+        "IPv6 switch returns to its default on state"
+    );
+    Ok(())
+}

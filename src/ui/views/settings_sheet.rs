@@ -10,8 +10,8 @@ use nsh_core::prelude::*;
 use crate::app::settings::AppSettings;
 use crate::app::store::{AppStore, SheetKind};
 use crate::ui::controls::{
-    bound_field, field, icon_button, section_header, select_field, separator, sheet_panel,
-    slider_field, switch_row,
+    bound_field, field, icon_button, secondary_button, section_header, select_field, separator,
+    sheet_panel, slider_field, switch_row,
 };
 use crate::ui::icons::IconKind;
 
@@ -225,9 +225,20 @@ fn dns_section(store: AppStore) -> View {
     });
     let dns_store = store;
     let ipv6_store = store;
+    let reset_store = store;
     view()
         .gap_2()
-        .child(section_header("DNS"))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(section_header("DNS"))
+                .child(view().flex_1())
+                .child(secondary_button("Reset DNS", move || {
+                    reset_store.reset_dns();
+                })),
+        )
         .child(
             text("Applied by corsax-netd in TUN mode; in proxy modes it is not started by the UI.")
                 .text_sm()

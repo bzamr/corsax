@@ -160,6 +160,17 @@ impl AppSettings {
             .radius
             .clamp(corsax_theme::MIN_RADIUS, corsax_theme::MAX_RADIUS);
     }
+
+    /// Restores the DNS fields to their defaults (`system` mode, no
+    /// servers or endpoint, IPv6 enabled), leaving every other setting
+    /// untouched.
+    pub fn reset_dns(&mut self) {
+        let defaults = Self::default();
+        self.dns_mode = defaults.dns_mode;
+        self.dns_servers = defaults.dns_servers;
+        self.dns_endpoint = defaults.dns_endpoint;
+        self.dns_enable_ipv6 = defaults.dns_enable_ipv6;
+    }
 }
 
 /// Parses a port field.
@@ -528,5 +539,26 @@ mod tests {
             "Remove hop hop",
             "a plugin literally named hop is still named"
         );
+    }
+
+    #[test]
+    fn reset_dns_restores_dns_defaults_and_keeps_other_settings() {
+        let mut settings = AppSettings {
+            theme_id: "dracula".to_owned(),
+            listen_port: "1081".to_owned(),
+            dns_mode: "doh".to_owned(),
+            dns_servers: "9.9.9.9".to_owned(),
+            dns_endpoint: "https://dns.quad9.net/dns-query".to_owned(),
+            dns_enable_ipv6: false,
+            ..AppSettings::default()
+        };
+        settings.reset_dns();
+        let defaults = AppSettings::default();
+        assert_eq!(settings.dns_mode, defaults.dns_mode);
+        assert_eq!(settings.dns_servers, defaults.dns_servers);
+        assert_eq!(settings.dns_endpoint, defaults.dns_endpoint);
+        assert_eq!(settings.dns_enable_ipv6, defaults.dns_enable_ipv6);
+        assert_eq!(settings.theme_id, "dracula");
+        assert_eq!(settings.listen_port, "1081");
     }
 }
