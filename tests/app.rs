@@ -395,3 +395,28 @@ fn reset_dns_button_restores_defaults_and_persists() -> Result<(), String> {
     );
     Ok(())
 }
+
+#[test]
+fn system_dns_row_is_unsupported_under_the_mock_backend() -> Result<(), String> {
+    // Headless runs the mock backend, so the toggle must render its
+    // unsupported note disabled — never reaching systemctl/pkexec.
+    let mut app = start();
+    app.press("label:Settings")?;
+    app.wait_for("System DNS (Always-On)")?;
+    app.wait_for("Unsupported")?;
+    app.wait_for("text:/Available on Linux with the live backend/")?;
+    assert_eq!(
+        app.screen()
+            .accessibility_state("label:System DNS (Always-On)")?
+            .checked,
+        Some(nsh_core::Checked::False),
+        "unsupported toggle stays off"
+    );
+    assert!(
+        app.screen()
+            .accessibility_state("label:System DNS (Always-On)")?
+            .disabled,
+        "unsupported toggle is disabled"
+    );
+    Ok(())
+}

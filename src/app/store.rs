@@ -10,8 +10,9 @@ use nsh_core::prelude::{Signal, Stored, signal, stored};
 use nsh_core::storage::Storage;
 use serde_json::Value as JsonValue;
 
-use super::backend::{BackendController, ConnectRequest, DiagRequest, HopSnapshot};
+use super::backend::{BackendController, BackendKind, ConnectRequest, DiagRequest, HopSnapshot};
 use super::settings::{AppSettings, HopDraft, config_with_field};
+use super::system_dns::SystemDnsState;
 
 /// Storage key of the persisted settings JSON.
 const SETTINGS_KEY: &str = "corsax.settings.v1";
@@ -89,6 +90,10 @@ pub struct AppStore {
     pub open_sheet: Signal<Option<SheetKind>>,
     /// Diagnostics state.
     pub diag: Signal<DiagState>,
+    /// Always-on System DNS (`corsax-netd.service`) state. Unsupported
+    /// unless the live backend runs on Linux; never persisted — the
+    /// service's real state is re-queried each time Settings opens.
+    pub system_dns: Signal<SystemDnsState>,
     /// Next log line id.
     next_log_id: Stored<u64>,
     /// Next hop draft id.
@@ -127,6 +132,7 @@ impl AppStore {
             mode: signal(TunnelMode::LocalProxy),
             open_sheet: signal(None),
             diag: signal(DiagState::default()),
+            system_dns: signal(SystemDnsState::default()),
             next_log_id: stored(1),
             next_hop_id: stored(next_hop),
             backend: stored(backend),
@@ -429,6 +435,127 @@ impl AppStore {
             running: false,
             lines,
         });
+    }
+
+    /// Whether the System DNS toggle may run here: Linux with the live
+    /// backend. The mock backend (headless tests, non-desktop surfaces)
+    /// and every non-Linux target stay unsupported, so no test or TSX
+    /// surface can ever reach `systemctl`/`pkexec`.
+    #[must_use]
+    pub fn system_dns_supported(&self) -> bool {
+        cfg!(target_os = "linux") && matches!(self.backend().kind(), BackendKind::Live)
+    }
+
+    /// Re-queries `corsax-netd.service` (`systemctl is-active`) off the
+    /// UI thread. Called when the Settings sheet opens; a no-op (other
+    /// than marking the row unsupported) where management is unavailable,
+    /// and ignored while an update is already in flight.
+    pub fn refresh_system_dns(&self) {
+        if !self.system_dns_supported() {
+            self.system_dns.update(SystemDnsState::mark_unsupported);
+            return;
+        }
+        let previous_active = self.system_dns.get_untracked().active;
+        let mut began = false;
+        self.system_dns.update(|state| {
+            began = state.begin_update();
+        });
+        if !began {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let store = *self;
+            nsh_core::prelude::spawn(async move {
+                let (active, error) =
+                    match nsh_core::prelude::blocking(super::system_dns::query_active).await {
+                        Ok(Ok(active)) => (active, None),
+                        Ok(Err(message)) => (previous_active, Some(message)),
+                        Err(join_error) => (
+                            previous_active,
+                            Some(format!("status check failed: {join_error}")),
+                        ),
+                    };
+                store.finish_system_dns_update(active, error);
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = previous_active;
+    }
+
+    /// Asks to enable (`true`) or disable (`false`) the always-on
+    /// helper. The toggle stays on the last confirmed state while the
+    /// `pkexec` prompt runs; the controller re-queries `is-active`
+    /// before the row settles, so a cancelled authentication never
+    /// flips it falsely.
+    pub fn set_system_dns(&self, enabled: bool) {
+        if !self.system_dns_supported() {
+            self.system_dns.update(SystemDnsState::mark_unsupported);
+            return;
+        }
+        let previous_active = self.system_dns.get_untracked().active;
+        let mut began = false;
+        self.system_dns.update(|state| {
+            began = state.begin_update();
+        });
+        if !began {
+            return;
+        }
+        self.append_log(
+            LogLevel::Info,
+            "system-dns",
+            format!(
+                "{} requested",
+                if enabled {
+                    "corsax-netd.service enable"
+                } else {
+                    "corsax-netd.service disable"
+                }
+            ),
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let store = *self;
+            nsh_core::prelude::spawn(async move {
+                let outcome = match nsh_core::prelude::blocking(move || {
+                    super::system_dns::apply_set(enabled, previous_active)
+                })
+                .await
+                {
+                    Ok(outcome) => outcome,
+                    Err(join_error) => super::system_dns::SystemDnsOutcome {
+                        active: store.system_dns.get_untracked().active,
+                        error: Some(format!("system DNS update failed: {join_error}")),
+                    },
+                };
+                let failed = outcome.error.is_some();
+                let active = outcome.active;
+                store.finish_system_dns_update(outcome.active, outcome.error);
+                if !failed {
+                    store.append_log(
+                        LogLevel::Info,
+                        "system-dns",
+                        if active {
+                            "corsax-netd.service is active"
+                        } else {
+                            "corsax-netd.service is inactive"
+                        },
+                    );
+                }
+            });
+        }
+    }
+
+    /// Applies one re-queried System DNS outcome to the row; failures
+    /// also land in the log sheet (the inline error is the feedback).
+    pub fn finish_system_dns_update(&self, active: bool, error: Option<String>) {
+        let failed = error.clone();
+        self.system_dns.update(|state| {
+            state.finish_update(active, error);
+        });
+        if let Some(message) = failed {
+            self.append_log(LogLevel::Warn, "system-dns", message);
+        }
     }
 
     /// Clears the retained logs.

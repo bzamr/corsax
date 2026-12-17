@@ -296,6 +296,7 @@ fn schema_control(store: AppStore, id: u64, schema_field: &SchemaField) -> AnyEl
             switch_row(
                 SharedString::from(name),
                 move || config_value(store, id, &get_name) == serde_json::Value::Bool(true),
+                || false,
                 move |on: bool| {
                     store.set_hop_schema_field(id, &set_name, serde_json::Value::Bool(on));
                 },
