@@ -126,10 +126,13 @@ fn hop_strip_remove_button_removes_a_chip() -> Result<(), String> {
     assert_eq!(app.screen().count("label:Remove hop geph5 (1)")?, 1);
 
     // The strip's add button appends a hop and opens the sheet; close
-    // the sheet so the strip buttons are the ones on screen.
+    // the sheet so the strip buttons are the ones on screen. The sheet
+    // keeps its content mounted while it animates out, so wait for that
+    // content to leave before counting.
     app.press("label:Add a hop")?;
     app.wait_for("Bundle (.cxp)")?;
     app.press("label:Close")?;
+    app.wait_for_gone("Bundle (.cxp)", std::time::Duration::from_secs(2))?;
     app.wait_for("label:Remove hop (2)")?;
     assert_eq!(app.screen().count("label:Remove hop (2)")?, 1);
     assert_eq!(app.screen().count("label:Remove hop geph5 (1)")?, 1);
@@ -149,6 +152,7 @@ fn hop_strip_remove_button_removes_a_chip() -> Result<(), String> {
     app.wait_for("Bundle (.cxp)")?;
     app.press("Add hop")?;
     app.press("label:Close")?;
+    app.wait_for_gone("Bundle (.cxp)", std::time::Duration::from_secs(2))?;
     app.wait_for("label:Remove hop (3)")?;
     assert_eq!(app.screen().count("label:Remove hop (2)")?, 1);
     app.press("label:Remove hop (2)")?;
