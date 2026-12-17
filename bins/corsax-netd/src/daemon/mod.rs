@@ -147,7 +147,9 @@ pub enum NetdDaemonError {
         allowed_uid: u32,
     },
     /// Setting the socket's group failed.
-    #[error("failed to chgrp netd socket {path} to gid {gid}: {source}")]
+    #[error(
+        "failed to chgrp netd socket {path} to gid {gid}: {source} (under systemd, CAP_CHOWN must be in AmbientCapabilities and CapabilityBoundingSet)"
+    )]
     ChownSocket {
         /// Socket path whose group was set.
         path: PathBuf,
@@ -309,8 +311,10 @@ impl NetdDaemon {
     /// default route. A caller-supplied hook replaces it entirely.
     ///
     /// Binding a privileged port (below 1024) additionally needs
-    /// `CAP_NET_BIND_SERVICE`; see
-    /// `contrib/systemd/corsax-netd.service`.
+    /// `CAP_NET_BIND_SERVICE`, and the startup socket `chgrp` needs
+    /// `CAP_CHOWN` (a systemd bounding set strips it even from
+    /// root, which is a startup `EPERM`, not a degraded socket);
+    /// see `contrib/systemd/corsax-netd.service`.
     pub fn set_dns_hosting(
         &mut self,
         listen_addr: SocketAddr,
@@ -413,6 +417,13 @@ impl NetdDaemon {
     /// removed after proving nothing is listening on it; a live
     /// instance or a non-socket file at the path is a loud startup
     /// error instead.
+    ///
+    /// Starting as root under systemd needs `CAP_CHOWN` in the
+    /// unit's capability sets: the socket is `chgrp`ed to the
+    /// allowed user's primary gid here, and a bounding set
+    /// without it makes that fail with `EPERM` even for root (a
+    /// startup error, not a degraded socket). See
+    /// `contrib/systemd/corsax-netd.service`.
     ///
     /// # Errors
     ///
@@ -824,5 +835,100 @@ mod tests {
             ),
             "expected MissingSocketGid, got {error:?}"
         );
+    }
+    #[test]
+    fn packaged_unit_grants_the_capabilities_the_daemon_needs() {
+        // Regression: the unit's CapabilityBoundingSet dropped
+        // CAP_CHOWN, so the root daemon died at startup with EPERM
+        // chgrp'ing the control socket and crash-looped; the GUI
+        // toggle then (correctly) reverted to inactive and neither
+        // DNS listener ever stayed up, with or without the VPN.
+        //
+        // Assertions are section-aware and ignore comments, so a
+        // commented-out or wrong-section line cannot false-pass,
+        // and capability lists compare token-wise.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../contrib/systemd/corsax-netd.service");
+        let unit = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+            panic!("packaged unit readable at {}: {error}", path.display())
+        });
+
+        // Non-comment lines with backslash continuations joined.
+        let mut logical: Vec<String> = Vec::new();
+        for raw in unit.lines() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(last) = logical.last_mut()
+                && let Some(stripped) = last.strip_suffix('\\')
+            {
+                let prefix = stripped.to_owned();
+                *last = format!("{prefix} {line}");
+            } else {
+                logical.push(line.to_owned());
+            }
+        }
+
+        let expected_caps = ["CAP_CHOWN", "CAP_NET_ADMIN", "CAP_NET_BIND_SERVICE"];
+        let mut section = "";
+        let mut interval = false;
+        let mut burst = false;
+        let mut ambient = false;
+        let mut bounding = false;
+        let mut exec_start = String::new();
+        for line in &logical {
+            if line.starts_with('[') {
+                section = line.trim_matches(|c| c == '[' || c == ']');
+                continue;
+            }
+            match (section, line.as_str()) {
+                ("Unit", "StartLimitIntervalSec=60s") => interval = true,
+                ("Unit", "StartLimitBurst=5") => burst = true,
+                ("Service", l) if l.starts_with("AmbientCapabilities=") => {
+                    let caps = l
+                        .strip_prefix("AmbientCapabilities=")
+                        .expect("prefix checked by the match guard");
+                    assert_eq!(
+                        caps.split_whitespace().collect::<Vec<_>>(),
+                        expected_caps.to_vec(),
+                        "AmbientCapabilities tokens"
+                    );
+                    ambient = true;
+                }
+                ("Service", l) if l.starts_with("CapabilityBoundingSet=") => {
+                    let caps = l
+                        .strip_prefix("CapabilityBoundingSet=")
+                        .expect("prefix checked by the match guard");
+                    assert_eq!(
+                        caps.split_whitespace().collect::<Vec<_>>(),
+                        expected_caps.to_vec(),
+                        "CapabilityBoundingSet tokens"
+                    );
+                    bounding = true;
+                }
+                ("Service", l) if l.starts_with("ExecStart=") => {
+                    exec_start = l.to_owned();
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            interval && burst,
+            "[Unit] start limit present (interval={interval}, burst={burst})"
+        );
+        assert!(
+            ambient && bounding,
+            "[Service] capability lines present (ambient={ambient}, bounding={bounding})"
+        );
+        let tokens: Vec<&str> = exec_start.split_whitespace().collect();
+        for addr in ["127.0.0.1:53", "[::1]:53"] {
+            assert!(
+                tokens
+                    .windows(2)
+                    .any(|pair| pair[0] == "--dns-listen" && pair[1] == addr),
+                "ExecStart missing `--dns-listen {addr}`: {exec_start}"
+            );
+        }
     }
 }
