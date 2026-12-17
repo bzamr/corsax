@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Corsax
+GenericName=VPN and DNS control panel
+Comment=Route traffic through a Corsax plugin chain and manage local DNS
+Exec=corsax
+Icon=network-vpn
+Terminal=false
+Categories=Network;Security;
+Keywords=vpn;dns;proxy;tun;

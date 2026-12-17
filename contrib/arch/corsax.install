@@ -1,0 +1,49 @@
+# Install scriptlet for the corsax package (pacman sources this file).
+# Keep it idempotent: pacman runs it as root after the files are in place.
+
+_corsax_instructions() {
+    cat <<'EOF'
+==> Corsax is installed; its privileged helper (corsax-netd) is NOT enabled.
+
+    corsax-netd authorizes exactly one desktop uid over
+    /run/corsax/netd.sock (SO_PEERCRED). The unit defaults to
+    --allowed-uid 1000; if your user's uid differs, override ExecStart:
+
+      /etc/systemd/system/corsax-netd.service.d/uid.conf
+        [Service]
+        ExecStart=
+        ExecStart=/usr/bin/corsax-netd --socket /run/corsax/netd.sock \
+            --allowed-uid <uid> --dns-listen 127.0.0.1:53 \
+            --dns-listen [::1]:53 --dns-config /etc/corsax/dns.json
+
+    Review the DNS upstreams in /etc/corsax/dns.json (reference copy:
+    /etc/corsax/dns.example.json). It is in backup=(), so pacman keeps
+    your edits and drops dns.json.pacnew if the packaged default changes.
+
+    Then enable it here or, as root, with systemctl:
+
+      (app) Settings -> DNS -> turn on "System DNS (Always-On)"
+      (root) systemctl enable --now corsax-netd.service
+
+    If the toggle turns itself back off, the helper failed to stay
+    up: `journalctl -u corsax-netd.service -n 20`.
+
+    Start the app from your menu or with `corsax`; `corsax-cli` and
+    `corsax-netd` are on PATH.
+EOF
+}
+
+post_install() {
+    _corsax_instructions
+}
+
+post_upgrade() {
+    if command -v systemctl >/dev/null 2>&1 &&
+        systemctl is-active --quiet corsax-netd.service; then
+        systemctl try-restart corsax-netd.service ||
+            printf '%s\n' 'warning: could not restart corsax-netd.service; restart it by hand.' >&2
+    fi
+    printf '%s\n' \
+        '==> corsax-netd was restarted if it was running.' \
+        '    /etc/corsax/dns.json was left untouched (backup=(); see any dns.json.pacnew).'
+}
