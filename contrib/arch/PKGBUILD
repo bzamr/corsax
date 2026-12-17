@@ -19,7 +19,7 @@
 # harness (nsh-engine/nsh-testing) and runs in CI; keep package builds lean.
 
 pkgname=corsax
-pkgver=0.17.0
+pkgver=0.18.0
 pkgrel=1
 pkgdesc='VPN chain and DNS control panel with a privileged TUN helper'
 arch=('x86_64')

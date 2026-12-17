@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.18.0](https://github.com/bzamr/corsax/compare/119d4713363ff823e59151c4fa00322127bee130..v0.18.0) - 2026-12-17
+#### Features
+- Add plugin scaffolding wizard and brand app with Corsax logo (#25) - ([119d471](https://github.com/bzamr/corsax/commit/119d4713363ff823e59151c4fa00322127bee130)) - Amirreza
+
+- - -
+
 ## [v0.17.0](https://github.com/bzamr/corsax/compare/e4c3ae7a14fe123c83277e90747f02d98846972c..v0.17.0) - 2026-12-17
 #### Features
 - dev-build-speedups (#24) - ([e4c3ae7](https://github.com/bzamr/corsax/commit/e4c3ae7a14fe123c83277e90747f02d98846972c)) - Amirreza
