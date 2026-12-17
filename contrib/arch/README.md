@@ -11,7 +11,8 @@
 | `/usr/lib/systemd/system/corsax-netd.service` | helper unit, not enabled |
 | `/etc/corsax/dns.json` | live DNS config, tracked in `backup=()` |
 | `/etc/corsax/dns.example.json` | reference copy of the same file |
-| `/usr/share/applications/corsax.desktop` | menu entry (`Icon=network-vpn`) |
+| `/usr/share/applications/corsax.desktop` | menu entry (`Icon=corsax`) |
+| `/usr/share/icons/hicolor/scalable/apps/corsax.svg` | app icon (`assets/corsax.svg`) |
 
 ## Build and install
 

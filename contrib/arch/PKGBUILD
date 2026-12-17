@@ -92,6 +92,8 @@ package() {
 
     install -Dm644 "$_pkgbuild_dir/corsax.desktop" \
         "$pkgdir/usr/share/applications/corsax.desktop"
+    install -Dm644 "$_src_dir/assets/corsax.svg" \
+        "$pkgdir/usr/share/icons/hicolor/scalable/apps/corsax.svg"
     install -Dm644 "$_src_dir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 
     install -Dm644 "$_src_dir/contrib/systemd/corsax-netd.service" \
