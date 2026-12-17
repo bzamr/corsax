@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.17.0](https://github.com/bzamr/corsax/compare/e4c3ae7a14fe123c83277e90747f02d98846972c..v0.17.0) - 2026-12-17
+#### Features
+- dev-build-speedups (#24) - ([e4c3ae7](https://github.com/bzamr/corsax/commit/e4c3ae7a14fe123c83277e90747f02d98846972c)) - Amirreza
+
+- - -
+
 ## [v0.16.0](https://github.com/bzamr/corsax/compare/a34e4b5f0b129d36bdcaad5699745e898bb3ad87..v0.16.0) - 2026-12-17
 #### Features
 - (**app**) add System DNS (Always-On) toggle - ([b48240c](https://github.com/bzamr/corsax/commit/b48240c6be52c9570f12bb4e30016e576275d1d6)) - Amirreza
