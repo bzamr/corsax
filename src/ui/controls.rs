@@ -482,13 +482,19 @@ pub fn power_button(
 }
 
 /// A labelled switch row (track and thumb styled here, motion included).
+/// `disabled` greys the row and blocks activation (an in-flight or
+/// unavailable setting), while `checked` keeps showing the confirmed
+/// value.
 pub fn switch_row(
     label: SharedString,
     checked: impl Fn() -> bool + 'static,
+    disabled: impl Fn() -> bool + 'static,
     on_change: impl Fn(bool) + Clone + 'static,
 ) -> SwitchElement {
     switch()
         .checked(checked)
+        .disabled(disabled)
+        .disabled_style(|s| s.opacity(0.55))
         .on_change(move |next: &bool| on_change(*next))
         .accessibility_label(label.clone())
         .flex_row()

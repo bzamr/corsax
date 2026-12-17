@@ -1,0 +1,106 @@
+# Arch/CachyOS package for Corsax: the desktop app, the CLI, and the
+# privileged TUN/DNS helper together with its systemd unit.
+#
+# Build from a checkout of this repository (no source download):
+#
+#   cd contrib/arch
+#   makepkg -si
+#
+# makepkg builds the workspace at ../.. with `cargo build --release
+# --locked`, leaving the checkout clean (artifacts go to the makepkg build
+# directory). Set CORSAX_SRC_DIR to build another checkout instead:
+#
+#   CORSAX_SRC_DIR=/path/to/corsax makepkg -si
+#
+# pkgver mirrors the workspace version in Cargo.toml; scripts/sync-version.sh
+# bumps it alongside Cargo.toml and nsh.json.
+#
+# There is no check(): `cargo test --workspace` compiles the GPUI test
+# harness (nsh-engine/nsh-testing) and runs in CI; keep package builds lean.
+
+pkgname=corsax
+pkgver=0.15.0
+pkgrel=1
+pkgdesc='VPN chain and DNS control panel with a privileged TUN helper'
+arch=('x86_64')
+url='https://github.com/bzamr/corsax'
+license=('Apache-2.0')
+# makepkg's `lto` option adds -flto=auto to CFLAGS, so gcc emits GCC LTO
+# objects for C dependencies (ring, ...) that rustc's clang/mold link can't
+# consume. The workspace release profile does not enable LTO anyway.
+options=(!lto)
+# The desktop binary's NEEDED libraries plus the ones GPUI's renderer
+# dlopens at runtime (libvulkan, libEGL, libwayland-client/egl).
+# `polkit` provides pkexec, which the Settings "System DNS (Always-On)"
+# toggle uses to enable/disable corsax-netd.service.
+depends=(
+    'gcc-libs'
+    'glibc'
+    'libglvnd'
+    'libxcb'
+    'libxkbcommon'
+    'libxkbcommon-x11'
+    'polkit'
+    'vulkan-icd-loader'
+    'wayland'
+)
+# `rust` ships cargo; clang and pkgconf build the C/-sys crates (ring,
+# zstd-sys, wayland-backend). yeslogic-fontconfig-sys probes fontconfig
+# with pkg-config, and freetype-sys prefers system freetype2 over its
+# bundled C++ build.
+makedepends=('clang' 'fontconfig' 'freetype2' 'pkgconf' 'rust')
+optdepends=(
+    'mesa: OpenGL and Vulkan drivers for AMD and Intel GPUs'
+    'vulkan-intel: Vulkan driver for Intel GPUs'
+    'vulkan-radeon: Vulkan driver for AMD GPUs'
+    'nvidia-utils: Vulkan driver for NVIDIA GPUs'
+)
+# Live DNS config: pacman keeps local edits and writes a .pacnew when the
+# packaged default changes, so upgrades never clobber user settings.
+backup=('etc/corsax/dns.json')
+install=corsax.install
+source=()
+sha256sums=()
+
+# Directory holding this PKGBUILD (makepkg sources it, so BASH_SOURCE is
+# set) and the checkout to build from: the repo root, two levels up.
+_pkgbuild_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+_src_dir="${CORSAX_SRC_DIR:-$_pkgbuild_dir/../..}"
+
+prepare() {
+    if [[ ! -f "$_src_dir/Cargo.toml" ]]; then
+        error "no Corsax checkout at %s; set CORSAX_SRC_DIR" "$_src_dir"
+        return 1
+    fi
+}
+
+build() {
+    cd -- "$_src_dir" || return 1
+    export CARGO_TARGET_DIR="$srcdir/target"
+    cargo build --release --locked \
+        -p corsax-cli \
+        -p corsax-netd \
+        -p nsh-app-corsax
+}
+
+package() {
+    # The desktop crate's binary target is named after its package
+    # (nsh-app-corsax); install it as `corsax`.
+    install -Dm755 "$srcdir/target/release/nsh-app-corsax" "$pkgdir/usr/bin/corsax"
+    install -Dm755 "$srcdir/target/release/corsax-cli" "$pkgdir/usr/bin/corsax-cli"
+    install -Dm755 "$srcdir/target/release/corsax-netd" "$pkgdir/usr/bin/corsax-netd"
+
+    install -Dm644 "$_pkgbuild_dir/corsax.desktop" \
+        "$pkgdir/usr/share/applications/corsax.desktop"
+    install -Dm644 "$_src_dir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+
+    install -Dm644 "$_src_dir/contrib/systemd/corsax-netd.service" \
+        "$pkgdir/usr/lib/systemd/system/corsax-netd.service"
+    # The unit starts with --dns-config, which fails hard on a missing
+    # file, so the live config is shipped (tracked in backup=()). The
+    # example is installed beside it as a reference copy.
+    install -Dm644 "$_src_dir/contrib/systemd/dns.example.json" \
+        "$pkgdir/etc/corsax/dns.example.json"
+    install -Dm644 "$_src_dir/contrib/systemd/dns.example.json" \
+        "$pkgdir/etc/corsax/dns.json"
+}

@@ -1,16 +1,26 @@
 # Reference systemd unit for corsax-netd (privileged TUN + DNS helper).
 #
-# This file is documentation for packagers/operators: it is NOT installed
-# by the build. Install it manually (e.g. copy to /etc/systemd/system/)
-# only on hosts where you intend to run the daemon, after adjusting
-# --allowed-uid / --allowed-gid below to the desktop user that runs the
-# Corsax Host.
+# The Arch/CachyOS package (contrib/arch/PKGBUILD) installs this file as
+# /usr/lib/systemd/system/corsax-netd.service. It is NOT enabled by the
+# package: check --allowed-uid below, then
+#
+#   systemctl enable --now corsax-netd.service
+#
+# Installing by hand instead? Copy this file to /etc/systemd/system/,
+# copy dns.example.json to /etc/corsax/dns.json (the daemon refuses to
+# start when --dns-config names an unreadable file), adjust --allowed-uid
+# to the desktop user running the Corsax Host, then
+# `systemctl daemon-reload` and enable it.
 #
 # Capabilities:
+#   CAP_CHOWN           - chgrp the control socket to the allowed
+#                         user's primary gid at startup. Without it
+#                         (the bounding set strips it even for root)
+#                         the daemon exits immediately with EPERM.
 #   CAP_NET_ADMIN       - create the TUN device, install policy routes,
 #                         and stamp SO_MARK on upstream/DNS sockets.
 #   CAP_NET_BIND_SERVICE - bind the always-on DNS listeners below TCP/UDP
-#                         1024 (127.0.0.1:53). Drop this capability (and
+#                         1024 (127.0.0.1:53 / [::1]:53). Drop this capability (and
 #                         the value) if --dns-listen uses a high port such
 #                         as 127.0.0.1:5353.
 #
@@ -18,40 +28,70 @@
 # not Unix file permissions alone — is what authorizes clients
 # (see --allowed-uid). RuntimeDirectory creates /run/corsax for the
 # control socket.
+#
+# --allowed-uid defaults to 1000, the first regular user on Arch/CachyOS.
+# If your desktop user has another uid, override ExecStart with a drop-in
+# at /etc/systemd/system/corsax-netd.service.d/uid.conf, clearing the
+# packaged value first:
+#
+#   [Service]
+#   ExecStart=
+#   ExecStart=/usr/bin/corsax-netd --socket /run/corsax/netd.sock \
+#       --allowed-uid 1001 --dns-listen 127.0.0.1:53 --dns-listen [::1]:53 \
+#       --dns-config /etc/corsax/dns.json
 
 [Unit]
 Description=Corsax privileged TUN and DNS helper (corsax-netd)
-After=network-pre.target
+After=network-pre.target blocky.service
 Before=network.target
 Wants=network-pre.target
+# Starting corsax-netd switches away from blocky (both bind local DNS);
+# After= above orders the conflicting stop before this unit binds.
+Conflicts=blocky.service
+# Bound crash loops: a daemon that cannot start (bad config, missing
+# capability) must settle failed instead of flapping :53 every
+# RestartSec and flooding the journal.
+StartLimitIntervalSec=60s
+StartLimitBurst=5
 
 [Service]
 Type=simple
 User=root
 RuntimeDirectory=corsax
 RuntimeDirectoryMode=0755
-# No --dns-config: the daemon's safe default (plain DNS over the
-# system resolvers in /etc/resolv.conf, falling back to public
-# resolvers) applies. To override it, ship a JSON DnsConfig (see
-# dns.example.json next to this unit) at /etc/corsax/dns.json and
-# add `--dns-config /etc/corsax/dns.json` to ExecStart.
+# --dns-config: the package ships /etc/corsax/dns.json (a copy of
+# dns.example.json, listed in backup=() so upgrades keep local edits).
+# Without the flag the daemon falls back to plain DNS over the system
+# resolvers in /etc/resolv.conf, then to public resolvers.
 #
-# --dns-listen is repeatable: add a second flag for dual-stack
-# loopback, e.g. `--dns-listen [::1]:53` alongside 127.0.0.1:53.
+# --dns-listen is repeatable: the unit binds loopback on both
+# families (127.0.0.1 and [::1]) by default, so resolvers
+# configured with either address reach the same always-on
+# listener; drop a flag if you only use one family. The
+# listener set is all-or-nothing: on a host with no ::1 on lo
+# (e.g. ipv6.disable=1) the [::1] bind fails and the daemon
+# does not start at all — remove the [::1]:53 flag there.
 # Every listener shares one routing state and one in-memory TTL
 # response cache, so a SetDns hot-swap (config or Direct/SOCKS5)
 # applies to all of them at once and invalidates cached answers.
-ExecStart=/usr/local/bin/corsax-netd \
+ExecStart=/usr/bin/corsax-netd \
     --socket /run/corsax/netd.sock \
     --allowed-uid 1000 \
-    --dns-listen 127.0.0.1:53
+    --dns-listen 127.0.0.1:53 \
+    --dns-listen [::1]:53 \
+    --dns-config /etc/corsax/dns.json
 Restart=on-failure
 RestartSec=2s
 
 # Ambient capabilities survive the root exec; NoNewPrivileges would
-# clear them, so it must stay off for this daemon.
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+# clear them, so it must stay off for this daemon. CAP_CHOWN is
+# required for the startup socket chgrp (see header): the bounding
+# set strips it even from root otherwise, and the daemon exits
+# with EPERM before serving anything. It stays granted for the
+# daemon's lifetime: dropping it after startup would need
+# CAP_SETPCAP, which this unit does not grant.
+AmbientCapabilities=CAP_CHOWN CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_CHOWN CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 NoNewPrivileges=false
 
 # Avoid taking the unit down for transient routing races, but fail

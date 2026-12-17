@@ -1,5 +1,6 @@
 //! Settings sheet: theme preset, appearance, corner radius, listen/LAN
-//! port, netd socket, TUN CIDR/fwmark/bypass CIDRs, and the DNS config.
+//! port, netd socket, TUN CIDR/fwmark/bypass CIDRs, the DNS config,
+//! and the always-on System DNS service toggle.
 //! Every field edits the store directly; the root effect persists and
 //! applies them.
 
@@ -9,9 +10,10 @@ use nsh_core::prelude::*;
 
 use crate::app::settings::AppSettings;
 use crate::app::store::{AppStore, SheetKind};
+use crate::app::system_dns::SystemDnsState;
 use crate::ui::controls::{
-    bound_field, field, icon_button, section_header, select_field, separator, sheet_panel,
-    slider_field, switch_row,
+    BadgeVariant, badge, bound_field, field, icon_button, secondary_button, section_header,
+    select_field, separator, sheet_panel, slider_field, switch_row,
 };
 use crate::ui::icons::IconKind;
 
@@ -144,6 +146,7 @@ fn network_section(store: AppStore) -> View {
                 .child(switch_row(
                     SharedString::from("Share on LAN"),
                     move || lan_store.settings.with(|s| s.lan_share),
+                    || false,
                     move |on: bool| {
                         lan_store.edit_settings(|s| s.lan_share = on);
                     },
@@ -216,6 +219,98 @@ fn tun_section(store: AppStore) -> View {
         ))
 }
 
+/// The badge meaning for the System DNS state (text always carries the
+/// word; color only supports it).
+fn system_dns_badge_variant(state: &SystemDnsState) -> BadgeVariant {
+    if !state.supported {
+        BadgeVariant::Neutral
+    } else if state.updating {
+        BadgeVariant::Warning
+    } else if state.active {
+        BadgeVariant::Success
+    } else {
+        BadgeVariant::Neutral
+    }
+}
+
+/// The always-on System DNS row: the toggle manages
+/// `corsax-netd.service` (switching cleanly with `blocky.service`) and
+/// stays disabled with an unsupported note off Linux / on the mock
+/// backend. The switch shows the last confirmed state; the badge
+/// reports `Updating...` while a query or `pkexec` prompt is in flight.
+fn system_dns_row(store: AppStore) -> View {
+    let toggle_store = store;
+    let badge_store = store;
+    let badge_label_store = store;
+    let helper_store = store;
+    view()
+        .gap_1()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(switch_row(
+                    SharedString::from("System DNS (Always-On)"),
+                    move || toggle_store.system_dns.with(|s| s.active),
+                    move || toggle_store.system_dns.with(|s| !s.supported || s.updating),
+                    move |on: bool| toggle_store.set_system_dns(on),
+                ))
+                .child(view().flex_1())
+                .child(badge(
+                    move || {
+                        SharedString::from(
+                            badge_label_store
+                                .system_dns
+                                .with(|s| s.badge_label().to_owned()),
+                        )
+                    },
+                    move || {
+                        badge_store
+                            .system_dns
+                            .with(system_dns_badge_variant)
+                    },
+                )),
+        )
+        .child(
+            text(move || {
+                helper_store.system_dns.with(|s| {
+                    if s.supported {
+                        SharedString::from(
+                            "Starts corsax-netd.service at boot and keeps always-on DNS on 127.0.0.1:53. Turning it on disables blocky.service if present; turning it off restores blocky.service if present.",
+                        )
+                    } else {
+                        SharedString::from(
+                            "Available on Linux with the live backend. Install corsax-netd (see the Arch package), then enable it here.",
+                        )
+                    }
+                })
+            })
+            .text_sm()
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(system_dns_error_line(store))
+}
+
+/// The inline System DNS failure line (hidden while there is no error).
+fn system_dns_error_line(store: AppStore) -> AnyElement {
+    when(
+        move || store.system_dns.with(|s| s.error.is_some()),
+        move || {
+            text(move || {
+                SharedString::from(
+                    store
+                        .system_dns
+                        .with(|s| s.error.clone().unwrap_or_default()),
+                )
+            })
+            .text_sm()
+            .text_color(move || theme().destructive)
+        },
+    )
+    .into_element()
+}
+
 /// The DNS section: mode, servers, endpoint, IPv6.
 fn dns_section(store: AppStore) -> View {
     let dns_value = computed(move || {
@@ -225,14 +320,26 @@ fn dns_section(store: AppStore) -> View {
     });
     let dns_store = store;
     let ipv6_store = store;
+    let reset_store = store;
     view()
         .gap_2()
-        .child(section_header("DNS"))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(section_header("DNS"))
+                .child(view().flex_1())
+                .child(secondary_button("Reset DNS", move || {
+                    reset_store.reset_dns();
+                })),
+        )
         .child(
             text("Applied by corsax-netd in TUN mode; in proxy modes it is not started by the UI.")
                 .text_sm()
                 .text_color(move || theme().muted_foreground),
         )
+        .child(system_dns_row(store))
         .child(select_field(
             "DNS mode",
             vec![
@@ -271,6 +378,7 @@ fn dns_section(store: AppStore) -> View {
         .child(switch_row(
             SharedString::from("Enable IPv6 resolvers"),
             move || ipv6_store.settings.with(|s| s.dns_enable_ipv6),
+            || false,
             move |on: bool| {
                 ipv6_store.edit_settings(|s| s.dns_enable_ipv6 = on);
             },
@@ -319,6 +427,14 @@ fn validation_line(store: AppStore) -> AnyElement {
 
 /// The settings sheet.
 pub fn settings_sheet(store: AppStore) -> impl IntoElement {
+    // Opening Settings re-queries the always-on helper's real state
+    // (a read-only `is-active`; a no-op off Linux / on the mock).
+    let refresh_store = store;
+    effect(move || {
+        if refresh_store.open_sheet.get() == Some(SheetKind::Settings) {
+            refresh_store.refresh_system_dns();
+        }
+    });
     let open = computed(move || store.open_sheet.get() == Some(SheetKind::Settings));
     let close_store = store;
     sheet_panel(

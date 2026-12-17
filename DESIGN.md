@@ -44,11 +44,17 @@ respect the platform reduced-motion setting (nsh transitions do).
 | Hop chips add/remove/reorder | `each` keyed rows; colors transition | fast |
 | Speed numbers ticking | text bindings only (no layout animation; values are tabular) | — |
 | Diag running → results | button busy/disabled state + result rows appear | fast |
+| System DNS toggle (Settings → DNS) | switch track/thumb transition (confirmed state only) + badge text/color | fast switches, standard badge |
 
 ## States
 
 Connection: Disconnected / Connecting / Connected / Disconnecting /
 Error(message). Power is disabled during Connecting/Disconnecting.
+System DNS (always-on `corsax-netd.service`, Linux + live backend
+only): Active / Inactive / Updating... / Unsupported. The switch
+shows the last confirmed state and is disabled while updating or
+unsupported; failures (including a cancelled `pkexec` prompt) appear
+as inline text under the row and never flip the switch.
 Empty hops, invalid JSON config, invalid ports/CIDRs/fwmark and DNS
 problems surface as inline error text next to the field or sheet header,
 never as modal dialogs.
