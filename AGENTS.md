@@ -97,6 +97,10 @@ dependencies (`opt-level = 3`), and it shares this repo's `target/`. Do not alte
 `nsh test` with `cargo build` / `cargo test` in one work session: each switch recompiles the UI
 stack under the other profile. Pick one per session.
 
+For UI iteration, filter the NSH tests instead of running the whole suite:
+`nsh test App.test.tsx --filter '<name>'` takes seconds, while the full `nsh test` takes minutes
+(all tests of one file run sequentially).
+
 Other commands:
 
 ```sh
