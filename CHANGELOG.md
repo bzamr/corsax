@@ -2,6 +2,18 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.16.0](https://github.com/bzamr/corsax/compare/a34e4b5f0b129d36bdcaad5699745e898bb3ad87..v0.16.0) - 2026-12-17
+#### Features
+- (**app**) add System DNS (Always-On) toggle - ([b48240c](https://github.com/bzamr/corsax/commit/b48240c6be52c9570f12bb4e30016e576275d1d6)) - Amirreza
+- (**app**) add reset button for DNS settings - ([eb86f2f](https://github.com/bzamr/corsax/commit/eb86f2fe8a40ac17459bcd32c524e364d0532db4)) - Amirreza
+- (**arch**) add PKGBUILD for corsax, cli and netd - ([1598254](https://github.com/bzamr/corsax/commit/1598254222005d60c2bf76dadb69424657d14628)) - Amirreza
+#### Bug Fixes
+- (**netd**) grant CAP_CHOWN, bind dual loopback DNS - ([a34e4b5](https://github.com/bzamr/corsax/commit/a34e4b5f0b129d36bdcaad5699745e898bb3ad87)) - Amirreza
+#### Tests
+- (**app**) wait for sheet content to disappear before assertions - ([d4923cb](https://github.com/bzamr/corsax/commit/d4923cb8306b5a5194fb676796dc62eda19962df)) - Amirreza
+
+- - -
+
 ## [v0.15.0](https://github.com/bzamr/corsax/compare/857f47a48df2d0e510ca5f510e13bc34732d1d9d..v0.15.0) - 2026-12-15
 #### Features
 - (**ui**) add compact GPUI desktop shell wired to core backend - ([857f47a](https://github.com/bzamr/corsax/commit/857f47a48df2d0e510ca5f510e13bc34732d1d9d)) - Amirreza
