@@ -79,4 +79,18 @@ nsh-testing = { version = "0.7.2", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos", windows))'.dependencies]
 gpui-kit = { version = "0.11.0", features = ["gpui-fast"] }
-nsh-platform-gpui = { version = "0.7.2", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg", "net"] }
+# Only what the shell uses: `svg` for icons, `plot` for future throughput graphs,
+# `websocket`/`net` for plugin and update traffic. No editor, rich text, emoji
+# picker, math, highlighting, terminal, shaders or updater: they bloated the
+# dependency graph without being referenced (see the build-speed audit).
+nsh-platform-gpui = { version = "0.7.2", default-features = false, features = ["plot", "websocket", "svg", "net"] }
+
+# Dev builds: full (level 2) debuginfo for the whole NSH/GPUI dependency graph
+# dominates codegen, linking and target/ size, and it is re-done on every
+# profile switch (nsh builds its workspace with its own profile). Workspace
+# crates keep line tables for usable backtraces; dependencies get none.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

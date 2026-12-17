@@ -87,6 +87,16 @@ Focused runs: `cargo test -p corsax-dns --test dns_server`, `cargo test -p corsa
 The workspace suite needs no root: netd tests use the in-memory mock backend, TUN tests use a
 virtual device, DNS/SOCKS5 tests bind ephemeral loopback ports with mock servers.
 
+While iterating, scope clippy and test to the crate you are changing (`cargo clippy -p corsax-dns
+--all-targets -- -D warnings`, `cargo test -p corsax-dns`): the root `nsh-app-corsax` package alone
+reaches ~950 crates (the whole NSH/GPUI stack), while a non-UI crate needs 170–260. Keep the full
+workspace gate for the commit.
+
+`nsh` builds through its generated workspace (`.nsh/rust/Cargo.toml`), whose dev profile optimizes
+dependencies (`opt-level = 3`), and it shares this repo's `target/`. Do not alternate `nsh check` /
+`nsh test` with `cargo build` / `cargo test` in one work session: each switch recompiles the UI
+stack under the other profile. Pick one per session.
+
 Other commands:
 
 ```sh
