@@ -1,11 +1,12 @@
-//! Top bar: logs (left), connection badge and exit IP (center), and
-//! settings plus the quick theme/appearance cycle (right).
+//! Top bar: the brand mark and logs (left), connection badge and exit IP
+//! (center), and settings plus the quick theme/appearance cycle (right).
 
 use corsax_domain::ConnectionState;
 use nsh_base::theme;
 use nsh_core::prelude::*;
 
 use crate::app::store::{AppStore, SheetKind, exit_ip_text, state_word};
+use crate::ui::branding::mark;
 use crate::ui::controls::{
     BadgeVariant, badge, icon_button, icon_button_bound, labeled_icon_button,
 };
@@ -38,6 +39,7 @@ pub fn top_bar(store: AppStore) -> View {
         .border_b_1()
         .border_color(move || theme().border)
         .bg(move || theme().card)
+        .child(mark(26.0))
         .child(labeled_icon_button(IconKind::Terminal, "Logs", move || {
             logs_store.open_sheet(SheetKind::Logs);
         }))

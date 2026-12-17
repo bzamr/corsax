@@ -20,6 +20,7 @@ mod config;
 mod diag;
 mod keys;
 mod output;
+mod plugin_new;
 #[cfg(unix)]
 mod tun_mode;
 
@@ -27,7 +28,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
-use crate::cli::{Cli, CliError, Command, DiagRequest, UpRequest};
+use crate::cli::{Cli, CliError, Command, DiagRequest, PluginCommand, UpRequest};
 
 /// Parses arguments and runs the selected subcommand.
 ///
@@ -44,6 +45,9 @@ async fn run() -> Result<(), CliError> {
             out,
         } => crate::keys::pack(&manifest, &bin, &key, &out),
         Command::Verify { bundle, pubkey } => crate::keys::verify(&bundle, &pubkey),
+        Command::Plugin { command } => match command {
+            PluginCommand::New(args) => crate::plugin_new::scaffold(&args).map_err(CliError::from),
+        },
         Command::Up {
             plugin,
             pubkey,

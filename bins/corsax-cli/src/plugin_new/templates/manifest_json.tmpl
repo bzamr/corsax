@@ -1,0 +1,31 @@
+{
+  "manifest_version": 1,
+  "id": "{{plugin_name}}",
+  "name": "{{plugin_display_name}}",
+  "version": "{{plugin_version}}",
+  "license": {{license_json}},
+  "entrypoint": "{{plugin_name}}",
+  "target_triple": "{{target_triple}}",
+  "config_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "{{plugin_display_name}} configuration",
+    "description": "Configuration accepted by the {{plugin_name}} plugin's start request.",
+    "type": "object",
+    "properties": {
+      "endpoint": {
+        "type": "string",
+        "description": "Upstream server address, e.g. vpn.example.com:51820"
+      },
+      "username": {
+        "type": "string",
+        "description": "Optional username for the upstream server"
+      },
+      "password": {
+        "type": "string",
+        "description": "Optional password for the upstream server"
+      }
+    },
+    "required": ["endpoint"],
+    "additionalProperties": false
+  }
+}

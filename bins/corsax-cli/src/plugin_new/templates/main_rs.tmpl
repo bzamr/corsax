@@ -1,0 +1,155 @@
+//! {{description}}
+//!
+//! Scaffolded by `corsax plugin new`: a minimal Corsax `.cxp` plugin that
+//! speaks line-delimited JSON-RPC 2.0 over stdin/stdout with the
+//! `corsax-plugin-sdk` wire types and holds a local TCP listener for the
+//! Host to chain onto.
+
+use std::io::{self, BufRead, Write};
+use std::net::TcpListener;
+
+use corsax_plugin_sdk::{
+    JsonRpcNotification, JsonRpcRequest, JsonRpcResponse, PluginNotification, PluginRequest,
+    PluginResponse,
+};
+use serde_json::Value;
+
+/// Plugin identifier, matching the `id` field of `manifest.json`.
+const PLUGIN_ID: &str = "{{plugin_name}}";
+
+fn main() -> io::Result<()> {
+    eprintln!("{PLUGIN_ID}: starting (stdin/stdout JSON-RPC)");
+
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    // The listener of an active `start` session, if any.
+    let mut listener: Option<TcpListener> = None;
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        if input.read_line(&mut line)? == 0 {
+            // The Host closed the pipe: shut down cleanly.
+            return Ok(());
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let request: JsonRpcRequest = match serde_json::from_str(trimmed) {
+            Ok(request) => request,
+            Err(error) => {
+                // Without an id there is nobody to answer.
+                eprintln!("{PLUGIN_ID}: ignoring malformed request: {error}");
+                continue;
+            }
+        };
+
+        let (response, stop) = match handle(&request.params, &mut listener, &mut output) {
+            Ok(outcome) => outcome,
+            Err(error) => (
+                PluginResponse::Err {
+                    code: -32603,
+                    message: error.to_string(),
+                },
+                false,
+            ),
+        };
+        write_response(&mut output, request.id, &response)?;
+        if stop {
+            eprintln!("{PLUGIN_ID}: stopped");
+            return Ok(());
+        }
+    }
+}
+
+/// Handles one request; the bool is `true` when the plugin should exit.
+fn handle(
+    params: &Value,
+    listener: &mut Option<TcpListener>,
+    output: &mut impl Write,
+) -> io::Result<(PluginResponse, bool)> {
+    let request: PluginRequest = serde_json::from_value(params.clone())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, format!("invalid params: {error}")))?;
+
+    let outcome = match request {
+        PluginRequest::Initialize { data_dir } => {
+            eprintln!("{PLUGIN_ID}: data directory: {data_dir}");
+            (PluginResponse::Ok { payload: None }, false)
+        }
+        PluginRequest::Start {
+            socks_listen_addr,
+            upstream_socks_addr,
+            config,
+        } => {
+            let bound = TcpListener::bind(&socks_listen_addr)?;
+            let listen_addr = bound.local_addr()?.to_string();
+            drop(listener.replace(bound));
+            eprintln!(
+                "{PLUGIN_ID}: listening on {listen_addr} \
+                 (upstream {upstream_socks_addr:?}, config {config})"
+            );
+            notify_ready(output, &listen_addr)?;
+            // TODO: accept SOCKS5 connections on the listener and forward
+            // them through your tunnel. Keep the listener alive while the
+            // session runs: dropping it closes the local endpoint.
+            (
+                PluginResponse::Ok {
+                    payload: Some(serde_json::json!({ "listen_addr": listen_addr })),
+                },
+                false,
+            )
+        }
+        PluginRequest::Stop => {
+            drop(listener.take());
+            (PluginResponse::Ok { payload: None }, true)
+        }
+        PluginRequest::HealthCheck => (PluginResponse::Ok { payload: None }, false),
+        PluginRequest::ProtectSocket { fd } => {
+            // Android: call `VpnService.protect(fd)` here. Desktop builds
+            // have nothing to protect, so just acknowledge the request.
+            eprintln!("{PLUGIN_ID}: protect_socket fd={fd} (stub)");
+            (PluginResponse::Ok { payload: None }, false)
+        }
+        _ => (
+            PluginResponse::Err {
+                code: -32601,
+                message: "unsupported request".to_owned(),
+            },
+            false,
+        ),
+    };
+    Ok(outcome)
+}
+
+/// Sends a `Ready` notification announcing the bound local address.
+fn notify_ready(output: &mut impl Write, listen_addr: &str) -> io::Result<()> {
+    let params = serde_json::to_value(PluginNotification::Ready {
+        listen_addr: listen_addr.to_owned(),
+    })
+    .map_err(io::Error::other)?;
+    let frame = JsonRpcNotification::new("plugin_notification", params);
+    write_line(
+        output,
+        &serde_json::to_string(&frame).map_err(io::Error::other)?,
+    )
+}
+
+/// Answers one request with a `PluginResponse` result.
+fn write_response(output: &mut impl Write, id: u64, response: &PluginResponse) -> io::Result<()> {
+    let result = serde_json::to_value(response).map_err(io::Error::other)?;
+    let frame = JsonRpcResponse::ok(id, result);
+    write_line(
+        output,
+        &serde_json::to_string(&frame).map_err(io::Error::other)?,
+    )
+}
+
+/// Writes one NDJSON frame and flushes it.
+fn write_line(output: &mut impl Write, line: &str) -> io::Result<()> {
+    output.write_all(line.as_bytes())?;
+    output.write_all(b"\n")?;
+    output.flush()
+}

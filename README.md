@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/corsax.svg" alt="Corsax icon" width="96" height="96">
+</p>
+
 # corsax
 
 An app written in Rust: its UI is `src/lib.rs`, and `nsh.json` names the root component (`"root": "App"`).

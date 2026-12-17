@@ -3,8 +3,11 @@ name = "corsax-plugin-sdk"
 version.workspace = true
 edition.workspace = true
 license = "MIT OR Apache-2.0"
-publish = false
 description = "Wire protocol and manifest types for Corsax .cxp plugin bundles"
+repository = "https://github.com/bzamr/corsax"
+readme = "README.md"
+keywords = ["corsax", "plugin", "json-rpc", "wire-protocol"]
+categories = ["api-bindings", "encoding"]
 
 [lints]
 workspace = true

@@ -1,0 +1,68 @@
+# {{plugin_name}}
+
+{{description}}
+
+A Corsax `.cxp` plugin scaffolded by `corsax plugin new`. It speaks
+line-delimited JSON-RPC 2.0 over stdin/stdout using `corsax-plugin-sdk`.
+
+## Layout
+
+- `src/main.rs` - the plugin loop (`initialize`, `start`, `health_check`,
+  `stop`, `protect_socket`) and the place for your tunnel/proxy logic.
+- `manifest.json` - the signed bundle manifest, including the starter
+  `config_schema` for `start` configuration.
+- `Cargo.toml` - takes `corsax-plugin-sdk` from {{sdk_summary}}.
+
+## Build
+
+```sh
+cargo build --release
+```
+
+## Package and verify
+
+Generate a local test keypair (never commit the secret key):
+
+```sh
+corsax-cli keygen --out-dir keys
+```
+
+Pack the manifest and the release binary into a signed bundle. The manifest's
+`entrypoint` (`{{plugin_name}}`) is the name the binary is stored under inside
+the bundle:
+
+```sh
+corsax-cli pack \
+  --manifest manifest.json \
+  --bin target/release/{{plugin_name}} \
+  --key keys/signing.key \
+  --out {{plugin_name}}.cxp
+```
+
+Verify the bundle against the generated public key:
+
+```sh
+corsax-cli verify {{plugin_name}}.cxp --pubkey keys/verifying.pub
+```
+
+Run it through the Host with a hop config:
+
+```sh
+corsax-cli up --plugin {{plugin_name}}.cxp --pubkey keys/verifying.pub --config hop.json
+```
+
+where `hop.json` matches the starter schema, for example:
+
+```json
+{ "endpoint": "vpn.example.com:51820" }
+```
+
+On Windows the built binary is `target/release/{{plugin_name}}.exe`; pass that
+to `--bin`.
+
+## Next steps
+
+- Implement the SOCKS5 accept loop and your tunnel in `src/main.rs`.
+- Extend `config_schema` in `manifest.json` and read the matching fields from
+  the `start` request's `config`.
+- Update `target_triple` in `manifest.json` when building for another platform.

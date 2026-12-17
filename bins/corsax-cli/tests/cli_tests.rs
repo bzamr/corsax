@@ -2803,3 +2803,276 @@ fn up_tun_refuses_when_netd_already_has_an_active_tun() {
         recorded.events
     );
 }
+
+/// Locates the Corsax workspace root: the ancestor holding `Cargo.lock`.
+fn workspace_root() -> PathBuf {
+    let mut dir = Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf();
+    loop {
+        if dir.join("Cargo.lock").is_file() {
+            return dir;
+        }
+        assert!(dir.pop(), "workspace root with Cargo.lock should exist");
+    }
+}
+
+/// Path to the `corsax-plugin-sdk` crate checkout in this workspace.
+fn sdk_crate_path() -> PathBuf {
+    workspace_root().join("crates").join("corsax-plugin-sdk")
+}
+
+/// Parses a scaffolded project's `manifest.json` with the SDK manifest type.
+fn read_generated_manifest(project: &Path) -> corsax_plugin_sdk::PluginManifest {
+    let bytes = fs::read(project.join("manifest.json")).expect("manifest.json should be readable");
+    serde_json::from_slice(&bytes).expect("manifest.json should parse as PluginManifest")
+}
+
+#[test]
+fn plugin_new_scaffolds_git_sdk_project_with_valid_manifest() {
+    let temp = TempDir::new("plugin-new-git");
+    let project = temp.join("git-plugin");
+
+    let output = run_cli(&[
+        "plugin",
+        "new",
+        "--name",
+        "git-plugin",
+        "--dir",
+        &project.to_string_lossy(),
+        "--sdk-source",
+        "git",
+        "--sdk-git-url",
+        "https://github.com/bzamr/corsax",
+        "--sdk-git-ref",
+        "v0.16.0",
+        "--description",
+        "Git SDK test plugin",
+        "--license",
+        "MIT OR Apache-2.0",
+        "--no-prompt",
+    ]);
+    assert_success(&output, "plugin new with a git SDK");
+
+    let cargo_toml =
+        fs::read_to_string(project.join("Cargo.toml")).expect("Cargo.toml should be readable");
+    assert!(
+        cargo_toml.contains(
+            r#"corsax-plugin-sdk = { git = "https://github.com/bzamr/corsax", tag = "v0.16.0" }"#
+        ),
+        "git SDK dependency should be rendered:\n{cargo_toml}"
+    );
+
+    let manifest = read_generated_manifest(&project);
+    assert_eq!(manifest.id, "git-plugin");
+    assert_eq!(manifest.name, "Git Plugin");
+    assert_eq!(manifest.entrypoint, "git-plugin");
+    assert_eq!(manifest.license, "MIT OR Apache-2.0");
+    assert_eq!(
+        manifest.manifest_version,
+        corsax_plugin_sdk::CURRENT_MANIFEST_VERSION
+    );
+    assert!(
+        !manifest.target_triple.is_empty(),
+        "the wizard should fill in the host target triple"
+    );
+    assert_eq!(
+        manifest.config_schema["required"],
+        serde_json::json!(["endpoint"]),
+        "the starter schema should require the endpoint"
+    );
+
+    let readme = fs::read_to_string(project.join("README.md")).expect("README should be readable");
+    for command in [
+        "cargo build --release",
+        "corsax-cli keygen --out-dir keys",
+        "corsax-cli pack",
+        "corsax-cli verify",
+    ] {
+        assert!(readme.contains(command), "README should mention {command}");
+    }
+    let gitignore =
+        fs::read_to_string(project.join(".gitignore")).expect(".gitignore should be readable");
+    for ignored in ["/target/", "*.key", "*.cxp"] {
+        assert!(
+            gitignore.contains(ignored),
+            ".gitignore should ignore {ignored}"
+        );
+    }
+}
+
+#[test]
+fn plugin_new_path_sdk_builds_and_packs_end_to_end() {
+    let temp = TempDir::new("plugin-new-e2e");
+    let project = temp.join("e2e-plugin");
+    let sdk = sdk_crate_path();
+
+    let output = run_cli(&[
+        "plugin",
+        "new",
+        "--name",
+        "e2e-plugin",
+        "--dir",
+        &project.to_string_lossy(),
+        "--sdk-path",
+        &sdk.to_string_lossy(),
+        "--no-prompt",
+    ]);
+    assert_success(&output, "plugin new with a path SDK");
+
+    let cargo_toml =
+        fs::read_to_string(project.join("Cargo.toml")).expect("Cargo.toml should be readable");
+    assert!(
+        cargo_toml.contains("corsax-plugin-sdk = { path = "),
+        "path SDK dependency should be rendered:\n{cargo_toml}"
+    );
+
+    // Reuse the workspace lock so the offline build resolves exactly the
+    // dependency versions already present in the local cargo cache.
+    fs::copy(
+        workspace_root().join("Cargo.lock"),
+        project.join("Cargo.lock"),
+    )
+    .expect("workspace lock should be copyable");
+
+    let build = Command::new("cargo")
+        .arg("build")
+        .arg("--offline")
+        .current_dir(&project)
+        .output()
+        .expect("cargo should run");
+    assert_success(&build, "cargo build of the generated plugin");
+
+    let keys_dir = temp.join("keys");
+    keygen_into(&keys_dir);
+
+    let binary = project
+        .join("target")
+        .join("debug")
+        .join(format!("e2e-plugin{}", env::consts::EXE_SUFFIX));
+    let bundle = temp.join("e2e-plugin.cxp");
+    let pack = run_cli(&[
+        "pack",
+        "--manifest",
+        &project.join("manifest.json").to_string_lossy(),
+        "--bin",
+        &binary.to_string_lossy(),
+        "--key",
+        &keys_dir.join("signing.key").to_string_lossy(),
+        "--out",
+        &bundle.to_string_lossy(),
+    ]);
+    assert_success(&pack, "pack of the generated plugin");
+
+    let verify = run_cli(&[
+        "verify",
+        &bundle.to_string_lossy(),
+        "--pubkey",
+        &keys_dir.join("verifying.pub").to_string_lossy(),
+    ]);
+    assert_success(&verify, "verify of the generated plugin");
+    let stdout = String::from_utf8_lossy(&verify.stdout).into_owned();
+    assert!(
+        stdout.contains("id: e2e-plugin"),
+        "core verification should accept the generated manifest:\n{stdout}"
+    );
+}
+
+#[test]
+fn plugin_new_rejects_invalid_names_and_non_empty_dirs() {
+    let temp = TempDir::new("plugin-new-reject");
+    let sdk = sdk_crate_path();
+
+    let invalid = run_cli(&[
+        "plugin",
+        "new",
+        "--name",
+        "../escape",
+        "--dir",
+        &temp.join("escape").to_string_lossy(),
+        "--sdk-path",
+        &sdk.to_string_lossy(),
+        "--no-prompt",
+    ]);
+    assert!(
+        !invalid.status.success(),
+        "a path-traversal name should be rejected: {}",
+        output_text(&invalid)
+    );
+    assert!(
+        String::from_utf8_lossy(&invalid.stderr).contains("invalid plugin name"),
+        "the failure should name the invalid plugin name: {}",
+        output_text(&invalid)
+    );
+
+    let occupied = temp.join("occupied");
+    fs::create_dir_all(&occupied).expect("fixture directory should be creatable");
+    fs::write(occupied.join("keep.txt"), "keep").expect("fixture file should be writable");
+    let refused = run_cli(&[
+        "plugin",
+        "new",
+        "--name",
+        "occupied-plugin",
+        "--dir",
+        &occupied.to_string_lossy(),
+        "--sdk-path",
+        &sdk.to_string_lossy(),
+        "--no-prompt",
+    ]);
+    assert!(
+        !refused.status.success(),
+        "a non-empty output directory should be refused: {}",
+        output_text(&refused)
+    );
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("not empty"),
+        "the failure should explain the directory is not empty: {}",
+        output_text(&refused)
+    );
+}
+
+#[test]
+fn plugin_new_requires_a_name_without_a_terminal() {
+    let temp = TempDir::new("plugin-new-no-name");
+    let output = run_cli(&[
+        "plugin",
+        "new",
+        "--dir",
+        &temp.join("unnamed").to_string_lossy(),
+        "--no-prompt",
+    ]);
+    assert!(
+        !output.status.success(),
+        "omitting --name without a terminal should fail: {}",
+        output_text(&output)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("plugin name is required"),
+        "the failure should ask for --name: {}",
+        output_text(&output)
+    );
+}
+
+#[test]
+fn plugin_new_defaults_to_the_name_directory_outside_the_repo() {
+    let temp = TempDir::new("plugin-new-default-dir");
+    let sdk = sdk_crate_path();
+    // Running from a directory outside the Corsax repo: the default
+    // output is ./<name> under the current directory.
+    let output = Command::new(cli_path())
+        .args([
+            "plugin",
+            "new",
+            "--name",
+            "sibling-plugin",
+            "--sdk-path",
+            &sdk.to_string_lossy(),
+            "--no-prompt",
+        ])
+        .current_dir(&temp.path)
+        .output()
+        .expect("corsax-cli binary should run");
+    assert_success(&output, "plugin new with a default output directory");
+    assert!(
+        temp.join("sibling-plugin").join("manifest.json").is_file(),
+        "the project should be created under ./<name>"
+    );
+}

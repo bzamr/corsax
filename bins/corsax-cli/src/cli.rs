@@ -5,7 +5,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use thiserror::Error;
 use zip::result::ZipError;
 
@@ -350,6 +350,9 @@ pub(crate) enum CliError {
          handoff are Unix-only)"
     )]
     UnsupportedTunPlatform,
+    /// Scaffolding a plugin project failed.
+    #[error("plugin scaffolding failed: {0}")]
+    PluginNew(#[from] crate::plugin_new::ScaffoldError),
 }
 
 /// How `up` exposes the connected chain to local traffic.
@@ -440,6 +443,12 @@ pub(crate) enum Command {
         /// Path to the raw 32-byte verifying key (`verifying.pub`).
         #[arg(long, value_name = "VERIFYING_KEY")]
         pubkey: PathBuf,
+    },
+    /// Scaffold and manage `.cxp` plugin projects.
+    Plugin {
+        /// Plugin subcommand to run.
+        #[command(subcommand)]
+        command: PluginCommand,
     },
     /// Start verified `.cxp` bundle(s) as a connection chain.
     ///
@@ -585,6 +594,78 @@ pub(crate) enum Command {
         #[arg(long = "json")]
         json: bool,
     },
+}
+
+/// Subcommands of `corsax plugin`.
+#[derive(Debug, Subcommand)]
+pub(crate) enum PluginCommand {
+    /// Scaffold a new `.cxp` plugin project from the embedded template.
+    ///
+    /// Writes `Cargo.toml`, `src/main.rs`, `manifest.json`, `.gitignore`,
+    /// and `README.md` into the output directory. Missing values are
+    /// prompted for on a terminal; with `--no-prompt` (or a non-terminal
+    /// stdin) defaults are used and required values must be passed as
+    /// flags.
+    New(PluginNewArgs),
+}
+
+/// Arguments of `corsax plugin new`.
+#[derive(Debug, Args)]
+pub(crate) struct PluginNewArgs {
+    /// Plugin name and ID: a lowercase slug such as `my-plugin`.
+    ///
+    /// It becomes the crate name, the manifest `id`, and the bundle
+    /// entrypoint. Letters `a-z`, digits, `-`, and `_` only.
+    #[arg(long, value_name = "NAME")]
+    pub(crate) name: Option<String>,
+    /// Output directory.
+    ///
+    /// Defaults to a sibling of the Corsax repository (so a plugin is
+    /// never scaffolded inside the Host repo), or `./<name>` when the
+    /// current directory is not inside that repository. Pass
+    /// `--dir ./<name>` to create it next to the current directory.
+    #[arg(long, value_name = "DIR")]
+    pub(crate) dir: Option<PathBuf>,
+    /// One-line description of the plugin.
+    #[arg(long, value_name = "TEXT")]
+    pub(crate) description: Option<String>,
+    /// SPDX license expression for the generated plugin.
+    #[arg(long, value_name = "SPDX")]
+    pub(crate) license: Option<String>,
+    /// Where the generated `Cargo.toml` takes `corsax-plugin-sdk` from.
+    ///
+    /// Inferred from `--sdk-path` / `--sdk-git-url` / `--sdk-git-ref`
+    /// when omitted.
+    #[arg(long, value_enum, value_name = "git|path")]
+    pub(crate) sdk_source: Option<SdkSourceArg>,
+    /// Git URL of the Corsax repository.
+    #[arg(long, value_name = "URL")]
+    pub(crate) sdk_git_url: Option<String>,
+    /// Git ref of the SDK.
+    ///
+    /// Version-like refs (`v0.16.0`, `1.2`) render as a Cargo `tag`,
+    /// hexadecimal commit hashes as `rev`, and everything else as a
+    /// `branch`.
+    #[arg(long, value_name = "REF")]
+    pub(crate) sdk_git_ref: Option<String>,
+    /// Path to a local `crates/corsax-plugin-sdk` checkout.
+    ///
+    /// Implies `--sdk-source path`. Relative paths are resolved against
+    /// the current directory.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) sdk_path: Option<PathBuf>,
+    /// Never prompt, even on a terminal.
+    #[arg(long)]
+    pub(crate) no_prompt: bool,
+}
+
+/// Where the generated plugin's `Cargo.toml` takes `corsax-plugin-sdk` from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum SdkSourceArg {
+    /// Git dependency on the Corsax GitHub repository.
+    Git,
+    /// Local path dependency on a `corsax-plugin-sdk` checkout.
+    Path,
 }
 
 /// Arguments of the `up` subcommand, grouped so `up` takes one value

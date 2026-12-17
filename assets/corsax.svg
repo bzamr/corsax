@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <!-- Deep charcoal-black Apple squircle background -->
+    <linearGradient id="bgSquircle" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#19191B"/>
+      <stop offset="100%" stop-color="#050506"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Apple-Style Dark Squircle App Icon Frame -->
+  <rect x="0" y="0" width="512" height="512" rx="114" fill="url(#bgSquircle)"/>
+
+  <!--
+    corsax — Harmonized, Overlap-Free Monochrome Stroke Icon
+    Single continuous outer silhouette (no ear/mask collisions),
+    consistent breathing gaps between all inner elements, and unified stroke weights.
+  -->
+  <g transform="translate(256, 258) scale(0.82) translate(-256, -249)"
+     fill="none"
+     stroke="#FFFFFF"
+     stroke-linejoin="round"
+     stroke-linecap="round">
+
+    <!-- 1. Single Continuous Outer Contour: Crown + Alert Corsac Ears + Chiseled Jaw -->
+    <path stroke-width="18"
+          d="M 256 106
+             L 204 106
+             L 116 44
+             C 104 35, 90 45, 93 60
+             L 116 174
+             L 100 226
+             C 96 240, 99 256, 108 269
+             L 156 340
+             C 167 356, 180 370, 196 382
+             L 234 408
+             C 242 413, 249 415, 256 415
+             C 263 415, 270 413, 278 408
+             L 316 382
+             C 332 370, 345 356, 356 340
+             L 404 269
+             C 413 256, 416 240, 412 226
+             L 396 174
+             L 419 60
+             C 422 45, 408 35, 396 44
+             L 308 106
+             Z"/>
+
+    <!-- 2. Inner Ear Accents (centered cleanly inside ears with even gaps) -->
+    <polyline stroke-width="12" points="134,142 126,96 168,124"/>
+    <polyline stroke-width="12" points="378,142 386,96 344,124"/>
+
+    <!-- 3. Narrow, Focused Sigma Eyes (clear spacing from mask & snout) -->
+    <path stroke="none" fill="#FFFFFF"
+          d="M 142 186
+             L 216 206
+             C 221 207, 222 212, 219 216
+             L 215 222
+             C 212 226, 207 227, 202 226
+             L 158 214
+             C 152 212, 148 207, 145 201
+             Z"/>
+
+    <path stroke="none" fill="#FFFFFF"
+          d="M 370 186
+             L 296 206
+             C 291 207, 290 212, 293 216
+             L 297 222
+             C 300 226, 305 227, 310 226
+             L 354 214
+             C 360 212, 364 207, 367 201
+             Z"/>
+
+    <!-- 4. Sculpted Fox Snout (dropped cleanly below eyes with uniform breathing gap) -->
+    <path stroke-width="14"
+          d="M 256 238
+             L 228 262
+             L 186 280
+             C 180 283, 178 290, 182 297
+             L 202 336
+             C 208 347, 217 355, 228 360
+             L 256 372
+             L 284 360
+             C 295 355, 304 347, 310 336
+             L 330 297
+             C 334 290, 332 283, 326 280
+             L 284 262
+             Z"/>
+
+    <!-- 5. Sharp Triangular Fox Nose (centered with generous clearance above snout floor) -->
+    <path stroke="none" fill="#FFFFFF"
+          d="M 236 308
+             L 276 308
+             C 281 308, 284 314, 280 319
+             L 262 339
+             C 259 343, 253 343, 250 339
+             L 232 319
+             C 228 314, 231 308, 236 308 Z"/>
+
+    <!-- 6. Parallel Sock-Cuff Collar Band (clean uniform offset below jaw, zero overlap) -->
+    <path stroke-width="16"
+          d="M 192 426
+             L 234 454
+             C 242 459, 249 461, 256 461
+             C 263 461, 270 459, 278 454
+             L 320 426"/>
+
+  </g>
+</svg>
