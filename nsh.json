@@ -1,0 +1,17 @@
+{
+  "name": "Corsax",
+  "id": "io.github.bzamr.corsax",
+  "version": "0.1.0",
+  "build": 1,
+  "rust": ".",
+  "root": "Root",
+  "icon": {
+    "android": {
+      "foreground": "assets/icon-android-fg.png",
+      "background": "assets/icon-android-bg.png",
+      "monochrome": "assets/icon-android-fg.png"
+    },
+    "windows": "assets/icon.svg",
+    "linux": "assets/icon.svg"
+  }
+}
