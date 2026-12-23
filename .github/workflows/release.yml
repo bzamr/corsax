@@ -2,14 +2,14 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
-  workflow_dispatch: # builds the files without publishing a release
+    branches: [main] # bump, tag, build and publish
+  workflow_dispatch: # test build only, nothing is published
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release
   cancel-in-progress: false
 
 env:
@@ -17,21 +17,48 @@ env:
   NSH_VERSION: "0.10.1" # keep equal to the nsh-* crates in Cargo.toml
 
 jobs:
-  verify:
+  version:
     runs-on: ubuntu-24.04
+    if: "!contains(github.event.head_commit.message, 'chore(version)')"
+    permissions:
+      contents: write
+    outputs:
+      new: ${{ steps.tag.outputs.new }}
+      tag: ${{ steps.tag.outputs.tag }}
+      ref: ${{ steps.tag.outputs.ref }}
     steps:
       - uses: actions/checkout@v7
-      - name: Tag must match the manifests
-        if: github.ref_type == 'tag'
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable # sync-version.sh runs cargo update
+      - id: before
+        run: echo "tag=$(git describe --tags --abbrev=0 2>/dev/null || echo none)" >> "$GITHUB_OUTPUT"
+      - uses: cocogitto/cocogitto-action@v4
+        if: github.event_name == 'push'
+        continue-on-error: true # no feat/fix commits means no release
+        with:
+          command: bump
+          args: --auto
+          git-user: "github-actions[bot]"
+          git-user-email: "41898282+github-actions[bot]@users.noreply.github.com"
+      - id: tag
         env:
-          TAG: ${{ github.ref_name }}
+          BEFORE: ${{ steps.before.outputs.tag }}
         run: |
-          v="${TAG#v}"
-          test "$(jq -r .version nsh.json)" = "$v" || { echo "::error::nsh.json version is not $v"; exit 1; }
-          grep -qx "version = \"$v\"" Cargo.toml || { echo "::error::Cargo.toml version is not $v"; exit 1; }
+          after="$(git describe --tags --abbrev=0 2>/dev/null || echo none)"
+          if [ "$after" != "$BEFORE" ]; then
+            git push --atomic origin HEAD:main "$after"
+            echo "new=true" >> "$GITHUB_OUTPUT"
+            echo "tag=$after" >> "$GITHUB_OUTPUT"
+            echo "ref=$after" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          fi
 
   android:
-    needs: verify
+    needs: version
+    if: needs.version.outputs.new == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -41,6 +68,8 @@ jobs:
           - { abi: armeabi-v7a, rust: armv7-linux-androideabi }
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.rust }}
@@ -56,6 +85,10 @@ jobs:
         run: |
           test -n "$KEYSTORE_BASE64" || { echo "::error::ANDROID_KEYSTORE_BASE64 is missing"; exit 1; }
           echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev libasound2-dev clang libxkbcommon-x11-dev
       - name: Build APK
         env:
           ABI: ${{ matrix.abi }}
@@ -73,12 +106,15 @@ jobs:
           if-no-files-found: error
 
   linux:
-    needs: verify
+    needs: version
+    if: needs.version.outputs.new == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     env:
       APPIMAGE_EXTRACT_AND_RUN: "1"
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.version.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install system dependencies
@@ -107,8 +143,8 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [android, linux]
-    if: github.ref_type == 'tag'
+    needs: [version, android, linux]
+    if: needs.version.outputs.new == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -116,6 +152,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          ref: ${{ needs.version.outputs.tag }}
       - uses: actions/download-artifact@v4
         with:
           pattern: dist-*
@@ -124,7 +161,7 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           # the tag's section of cocogitto's CHANGELOG.md, or the commit list
           if [ -f CHANGELOG.md ]; then
