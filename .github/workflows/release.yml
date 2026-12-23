@@ -30,7 +30,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@stable # sync-version.sh runs cargo update
       - id: before
         run: echo "tag=$(git describe --tags --abbrev=0 2>/dev/null || echo none)" >> "$GITHUB_OUTPUT"
       - uses: cocogitto/cocogitto-action@v4
@@ -38,7 +37,7 @@ jobs:
         continue-on-error: true # no feat/fix commits means no release
         with:
           command: bump
-          args: --auto
+          args: --auto --hook-profile ci
           git-user: "github-actions[bot]"
           git-user-email: "41898282+github-actions[bot]@users.noreply.github.com"
       - id: tag

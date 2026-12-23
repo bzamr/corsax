@@ -32,4 +32,6 @@ owner = "bzamr"
 repository = "corsax"
 authors = []
 
-[bump_profiles]
+[bump_profiles.ci]
+pre_bump_hooks = ["scripts/sync-version.sh {{version}}"]
+post_bump_hooks = []
