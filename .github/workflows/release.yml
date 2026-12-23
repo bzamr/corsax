@@ -1,0 +1,138 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch: # builds the files without publishing a release
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  NSH_VERSION: "0.10.1" # keep equal to the nsh-* crates in Cargo.toml
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag must match the manifests
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          v="${TAG#v}"
+          test "$(jq -r .version nsh.json)" = "$v" || { echo "::error::nsh.json version is not $v"; exit 1; }
+          grep -qx "version = \"$v\"" Cargo.toml || { echo "::error::Cargo.toml version is not $v"; exit 1; }
+
+  android:
+    needs: verify
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { abi: arm64-v8a, rust: aarch64-linux-android }
+          - { abi: armeabi-v7a, rust: armv7-linux-androideabi }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.abi }}
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ env.NSH_VERSION }}
+      - name: Restore keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          test -n "$KEYSTORE_BASE64" || { echo "::error::ANDROID_KEYSTORE_BASE64 is missing"; exit 1; }
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
+      - name: Build APK
+        env:
+          ABI: ${{ matrix.abi }}
+          NSH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          nsh package --target android --abi "$ABI" \
+            --keystore "$RUNNER_TEMP/release.jks" --key-alias upload
+          mkdir dist
+          cp .nsh/out/*.apk "dist/corsax-android-$ABI.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-android-${{ matrix.abi }}
+          path: dist/*
+          if-no-files-found: error
+
+  linux:
+    needs: verify
+    runs-on: ubuntu-24.04
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev libasound2-dev clang libxkbcommon-x11-dev
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: ${{ env.NSH_VERSION }}
+      - name: Install appimagetool
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/appimagetool" https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          chmod +x "$RUNNER_TEMP/appimagetool"
+          echo "NSH_APPIMAGETOOL=$RUNNER_TEMP/appimagetool" >> "$GITHUB_ENV"
+      - name: Build packages
+        run: |
+          for format in deb rpm appimage; do
+            nsh package --target linux --format "$format"
+          done
+          mkdir dist
+          cp .nsh/out/*.deb .nsh/out/*.rpm .nsh/out/*.AppImage dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [android, linux]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # the tag's section of cocogitto's CHANGELOG.md, or the commit list
+          if [ -f CHANGELOG.md ]; then
+            awk -v tag="$TAG" '/^## / { found = index($0, "## " tag " ") == 1 || index($0, "## [" tag "]") == 1 } /^- - -/ { found = 0 } found' CHANGELOG.md > notes.md
+          fi
+          if [ ! -s notes.md ]; then
+            prev="$(git describe --tags --abbrev=0 "$TAG^" 2>/dev/null || true)"
+            git log --no-merges --format='- %s' ${prev:+$prev..}"$TAG" > notes.md
+          fi
+          (cd dist && sha256sum * > ../checksums.txt)
+          gh release create "$TAG" dist/* checksums.txt --verify-tag --title "$TAG" --notes-file notes.md
