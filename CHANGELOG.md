@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.3.1](https://github.com/bzamr/corsax/compare/13abb76d52ef0c1cdb96897e068bf6234abb3ac2..v0.3.1) - 2026-12-24
+#### Bug Fixes
+- sync lockfile and build number on bump - ([13abb76](https://github.com/bzamr/corsax/commit/13abb76d52ef0c1cdb96897e068bf6234abb3ac2)) - Amirreza
+
+- - -
+
 ## [v0.3.0](https://github.com/bzamr/corsax/compare/b23384c48edbb509c183d33f1a2ca5b9859d47af..v0.3.0) - 2026-12-24
 #### Features
 - (**core**) add plugin host crate (#3) - ([b23384c](https://github.com/bzamr/corsax/commit/b23384c48edbb509c183d33f1a2ca5b9859d47af)) - Amirreza
