@@ -1,0 +1,27 @@
+name: PR title
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify PR title
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Save pull request title
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: printf '%s\n' "$PR_TITLE" > "$RUNNER_TEMP/pr-title.txt"
+
+      - name: Verify pull request title
+        uses: cocogitto/cocogitto-action@v4.1.0
+        with:
+          command: verify
+          args: --file ${{ runner.temp }}/pr-title.txt
