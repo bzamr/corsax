@@ -2,6 +2,17 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.2.0](https://github.com/bzamr/corsax/compare/c92c6c6caf7c06193a5096ba11fa6dce89ad5ec7..v0.2.0) - 2026-12-24
+#### Features
+- (**plugin-sdk**) add plugin protocol spec and SDK crate (#2) - ([bf449d4](https://github.com/bzamr/corsax/commit/bf449d41407c88619682307436912173f91cbc61)) - Amirreza
+#### Documentation
+- add copilot instructions and pr title validation workflow - ([54bb867](https://github.com/bzamr/corsax/commit/54bb86758cce76d55f1a58741acb494ce7ed14ca)) - Amirreza
+- add ADR documentation - ([f1b05a2](https://github.com/bzamr/corsax/commit/f1b05a26bb7883fb820355781fedfa54956486e6)) - Amirreza
+#### Continuous Integration
+- (**release**) update artifact action versions - ([c92c6c6](https://github.com/bzamr/corsax/commit/c92c6c6caf7c06193a5096ba11fa6dce89ad5ec7)) - Amirreza
+
+- - -
+
 ## [v0.1.0](https://github.com/bzamr/corsax/compare/4f23095cdd766e13d324f2a34f435aba334431f3..v0.1.0) - 2026-12-23
 #### Features
 - (**ci**) add CI workflow configuration - ([6c03c47](https://github.com/bzamr/corsax/commit/6c03c470ec9ef9fcfcedb86dc589658130c00f13)) - Amirreza
