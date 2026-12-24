@@ -5,6 +5,8 @@ edition = "2024"
 publish = false
 
 [workspace]
+members = ["crates/corsax-plugin-sdk"]
+resolver = "3"
 
 [dependencies]
 nsh-core = "0.10.1"
