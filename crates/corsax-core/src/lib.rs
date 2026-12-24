@@ -1,0 +1,19 @@
+//! Host-side plugin loader and JSON-RPC 2.0 client for Corsax plugins.
+//!
+//! This crate loads a single plugin folder, launches its executable, and speaks
+//! newline-delimited JSON-RPC 2.0 over a user-only Unix domain socket as defined
+//! in `docs/plugin-protocol.md`. It has no dependency on the UI stack or on an
+//! async runtime.
+
+mod error;
+#[cfg(unix)]
+mod host;
+mod manifest;
+
+pub use corsax_plugin_sdk::{
+    HelloResult, Manifest, PluginState, SDK_VERSION, StartParams, StartResult, StatusResult,
+    StopResult,
+};
+pub use error::HostError;
+#[cfg(unix)]
+pub use host::PluginHost;
