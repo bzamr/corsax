@@ -9,7 +9,7 @@ use nsh_platform_windows as platform;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
-    env_logger::init();
+    tracing_subscriber::fmt::init();
     platform::run_app(
         platform::AppSource::Rust(platform::Root::of::<corsax::Root>()),
         platform::AppOptions {

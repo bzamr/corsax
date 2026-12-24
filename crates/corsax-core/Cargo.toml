@@ -1,0 +1,15 @@
+[package]
+name = "corsax-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "Apache-2.0"
+description = "Host-side plugin loader and Unix domain socket JSON-RPC client for Corsax plugins"
+publish = false
+
+[dependencies]
+corsax-plugin-sdk = { path = "../corsax-plugin-sdk" }
+jsonrpc-lite = "0.7"
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
