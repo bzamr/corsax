@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.4.0](https://github.com/bzamr/corsax/compare/6bbec05a4fa6918054b73eed3dc50e31c9a77772..v0.4.0) - 2026-12-25
+#### Features
+- add tray icon and connection window with plugin harness (#4) - ([6bbec05](https://github.com/bzamr/corsax/commit/6bbec05a4fa6918054b73eed3dc50e31c9a77772)) - Amirreza
+
+- - -
+
 ## [v0.3.1](https://github.com/bzamr/corsax/compare/13abb76d52ef0c1cdb96897e068bf6234abb3ac2..v0.3.1) - 2026-12-24
 #### Bug Fixes
 - sync lockfile and build number on bump - ([13abb76](https://github.com/bzamr/corsax/commit/13abb76d52ef0c1cdb96897e068bf6234abb3ac2)) - Amirreza
