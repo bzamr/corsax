@@ -2,13 +2,15 @@
 
 mod app;
 mod cli;
+mod config;
 mod connection;
 mod platform;
 mod store;
 mod ui;
 
-pub use app::{Root, RootProps, root_with_plugin};
+pub use app::{Root, RootProps, root_with_config, root_with_plugin};
 pub use cli::{CliAction, USAGE, parse_args};
+pub use config::load_plugin_config;
 
 use nsh_core::prelude::*;
 

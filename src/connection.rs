@@ -7,6 +7,7 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use corsax_core::{PluginHost, PluginState, StartParams};
+use serde_json::{Map, Value};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const WORKER_NAME: &str = "corsax-plugin-worker";
@@ -58,12 +59,19 @@ pub(crate) struct WorkerHandle {
 
 impl WorkerHandle {
     pub(crate) fn spawn(plugin_path: Option<PathBuf>) -> Self {
+        Self::spawn_with_config(plugin_path, Map::new())
+    }
+
+    pub(crate) fn spawn_with_config(
+        plugin_path: Option<PathBuf>,
+        config: Map<String, Value>,
+    ) -> Self {
         let (command_sender, command_receiver) = mpsc::channel();
         let (event_sender, event_receiver) = mpsc::channel();
         let worker_events = event_sender.clone();
         let thread = thread::Builder::new()
             .name(WORKER_NAME.to_owned())
-            .spawn(move || run_worker(plugin_path, command_receiver, worker_events));
+            .spawn(move || run_worker(plugin_path, config, command_receiver, worker_events));
         let thread = match thread {
             Ok(handle) => Some(handle),
             Err(error) => {
@@ -118,6 +126,7 @@ type Host = ();
 
 fn run_worker(
     plugin_path: Option<PathBuf>,
+    config: Map<String, Value>,
     commands: Receiver<Command>,
     events: Sender<WorkerEvent>,
 ) {
@@ -125,7 +134,9 @@ fn run_worker(
     let mut quit = false;
     while !quit {
         match commands.recv_timeout(POLL_INTERVAL) {
-            Ok(command) => quit = handle_command(command, &plugin_path, &mut host, &events),
+            Ok(command) => {
+                quit = handle_command(command, &plugin_path, &config, &mut host, &events)
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
@@ -144,6 +155,7 @@ fn run_worker(
 fn handle_command(
     command: Command,
     plugin_path: &Option<PathBuf>,
+    config: &Map<String, Value>,
     host: &mut Option<Host>,
     events: &Sender<WorkerEvent>,
 ) -> bool {
@@ -158,11 +170,15 @@ fn handle_command(
                 );
                 return false;
             }
-            match connect(plugin_path) {
-                Ok(new_host) => {
+            match connect(plugin_path, config) {
+                Ok((new_host, socks5_addr)) => {
                     *host = Some(new_host);
                     send_status(events, ConnectionStatus::Connected, None);
-                    tracing::info!(target: "corsax", "dummy plugin connected");
+                    tracing::info!(
+                        target: "corsax",
+                        socks5_addr = %socks5_addr,
+                        "plugin connected"
+                    );
                 }
                 Err(detail) => {
                     tracing::error!(target: "corsax", "{detail}");
@@ -173,7 +189,7 @@ fn handle_command(
         Command::Disconnect => match stop_host(host) {
             Ok(()) => {
                 send_status(events, ConnectionStatus::Disconnected, None);
-                tracing::info!(target: "corsax", "dummy plugin disconnected");
+                tracing::info!(target: "corsax", "plugin disconnected");
             }
             Err(error) => {
                 tracing::error!(target: "corsax", "plugin disconnect failed: {error}");
@@ -190,7 +206,10 @@ fn send_status(events: &Sender<WorkerEvent>, status: ConnectionStatus, detail: O
 }
 
 #[cfg(unix)]
-fn connect(plugin_path: &Option<PathBuf>) -> Result<Host, String> {
+fn connect(
+    plugin_path: &Option<PathBuf>,
+    config: &Map<String, Value>,
+) -> Result<(Host, String), String> {
     let path = plugin_path
         .as_ref()
         .ok_or_else(|| "no plugin configured; pass --plugin <path>".to_owned())?;
@@ -200,16 +219,25 @@ fn connect(plugin_path: &Option<PathBuf>) -> Result<Host, String> {
         drop(host);
         return Err(detail);
     }
-    if let Err(error) = host.start(StartParams::default()) {
-        let detail = error.to_string();
-        drop(host);
-        return Err(detail);
-    }
-    Ok(host)
+    let start_params = StartParams {
+        config: config.clone(),
+    };
+    let result = match host.start(start_params) {
+        Ok(result) => result,
+        Err(error) => {
+            let detail = error.to_string();
+            drop(host);
+            return Err(detail);
+        }
+    };
+    Ok((host, result.socks5_addr))
 }
 
 #[cfg(not(unix))]
-fn connect(_plugin_path: &Option<PathBuf>) -> Result<Host, String> {
+fn connect(
+    _plugin_path: &Option<PathBuf>,
+    _config: &Map<String, Value>,
+) -> Result<(Host, String), String> {
     Err("the out-of-process plugin host requires a Unix platform".to_owned())
 }
 
