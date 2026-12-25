@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.5.0](https://github.com/bzamr/corsax/compare/d120aac7950d107fe35f74c433c625cb2b676bf6..v0.5.0) - 2026-12-25
+#### Features
+- add --config JSON input for plugin start params (#5) - ([d120aac](https://github.com/bzamr/corsax/commit/d120aac7950d107fe35f74c433c625cb2b676bf6)) - Amirreza
+
+- - -
+
 ## [v0.4.0](https://github.com/bzamr/corsax/compare/6bbec05a4fa6918054b73eed3dc50e31c9a77772..v0.4.0) - 2026-12-25
 #### Features
 - add tray icon and connection window with plugin harness (#4) - ([6bbec05](https://github.com/bzamr/corsax/commit/6bbec05a4fa6918054b73eed3dc50e31c9a77772)) - Amirreza
