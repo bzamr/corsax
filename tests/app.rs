@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -15,8 +16,21 @@ use serde_json::json;
 use common::{PluginFixture, read_trimmed};
 
 fn start(fixture: &PluginFixture) -> Result<Headless, String> {
-    let mut config =
-        EngineConfig::new(corsax::root_with_plugin(Some(fixture.path().to_path_buf())));
+    start_with_root(corsax::root_with_plugin(Some(fixture.path().to_path_buf())))
+}
+
+fn start_with_config(
+    fixture: &PluginFixture,
+    config: serde_json::Map<String, serde_json::Value>,
+) -> Result<Headless, String> {
+    start_with_root(corsax::root_with_config(
+        Some(fixture.path().to_path_buf()),
+        config,
+    ))
+}
+
+fn start_with_root(root: nsh_core::element::Root) -> Result<Headless, String> {
+    let mut config = EngineConfig::new(root);
     // Headless starts as iOS; this app's tray and close-to-tray paths are
     // desktop behavior, so run the same Linux desktop environment as the app.
     config.environment.os = nsh_core::platform::Os::Linux;
@@ -361,5 +375,66 @@ fn hung_stop_does_not_block_the_window() -> Result<(), String> {
     );
     app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
     assert!(!socket_path.exists(), "stop must remove the UDS socket");
+    Ok(())
+}
+
+#[test]
+fn window_connect_passes_config_object_to_plugin() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({
+        "start_config_file": "start-config.json",
+    }));
+    let config = json!({
+        "ovpn_path": "/tmp/profile.ovpn",
+        "keyring_service": "corsax",
+        "keyring_key": "vpn-primary",
+        "keyring_username": "alice",
+        "dns_servers": ["1.1.1.1", "9.9.9.9"],
+    })
+    .as_object()
+    .expect("config object")
+    .clone();
+    let mut app = start_with_config(&fixture, config)?;
+    app.wait_for("Status: Disconnected")?;
+    app.press("role:button[Connect]")?;
+    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+
+    let received =
+        fs::read(fixture.path().join("start-config.json")).expect("read captured start config");
+    let received: serde_json::Value =
+        serde_json::from_slice(&received).expect("captured config is JSON");
+    assert_eq!(
+        received,
+        json!({
+            "ovpn_path": "/tmp/profile.ovpn",
+            "keyring_service": "corsax",
+            "keyring_key": "vpn-primary",
+            "keyring_username": "alice",
+            "dns_servers": ["1.1.1.1", "9.9.9.9"],
+        })
+    );
+
+    app.press("role:button[Disconnect]")?;
+    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    Ok(())
+}
+
+#[test]
+fn window_connect_without_config_passes_empty_object() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({
+        "start_config_file": "start-config.json",
+    }));
+    let mut app = start(&fixture)?;
+    app.wait_for("Status: Disconnected")?;
+    app.press("role:button[Connect]")?;
+    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+
+    let received =
+        fs::read(fixture.path().join("start-config.json")).expect("read captured start config");
+    let received: serde_json::Value =
+        serde_json::from_slice(&received).expect("captured config is JSON");
+    assert_eq!(received, json!({}));
+
+    app.press("role:button[Disconnect]")?;
+    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
     Ok(())
 }

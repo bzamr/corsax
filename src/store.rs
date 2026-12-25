@@ -6,6 +6,7 @@ use std::time::Duration;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use nsh_core::element::desktop::WindowRef;
 use nsh_core::prelude::*;
+use serde_json::{Map, Value};
 
 use crate::connection::{Command, ConnectionStatus, WorkerEvent, WorkerHandle};
 
@@ -33,6 +34,17 @@ pub(crate) struct AppStore {
 
 impl AppStore {
     pub(crate) fn new(plugin_path: Option<PathBuf>) -> Self {
+        Self::from_worker(WorkerHandle::spawn(plugin_path))
+    }
+
+    pub(crate) fn new_with_config(
+        plugin_path: Option<PathBuf>,
+        config: Map<String, Value>,
+    ) -> Self {
+        Self::from_worker(WorkerHandle::spawn_with_config(plugin_path, config))
+    }
+
+    fn from_worker(worker: WorkerHandle) -> Self {
         Self {
             status: signal(ConnectionStatus::Disconnected),
             busy: signal(false),
@@ -41,7 +53,7 @@ impl AppStore {
             window_open: signal(true),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             window_ref: stored(None),
-            worker: stored(WorkerHandle::spawn(plugin_path)),
+            worker: stored(worker),
         }
     }
 

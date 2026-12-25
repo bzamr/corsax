@@ -7,6 +7,7 @@ mod common;
 #[path = "../src/connection.rs"]
 mod connection;
 
+use std::fs;
 use std::path::PathBuf;
 use std::process::Command as ProcessCommand;
 use std::thread;
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use common::{PluginFixture, read_trimmed};
 use connection::{Command, ConnectionStatus, WorkerEvent, WorkerHandle};
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn wait_for_event(
     worker: &WorkerHandle,
@@ -93,4 +94,65 @@ fn quit_stops_plugin_and_removes_socket() {
 
     assert!(!socket_path.exists(), "quit must remove the UDS socket");
     assert!(!process_exists(pid), "quit must reap the plugin process");
+}
+
+#[test]
+fn start_receives_configured_object() {
+    let fixture = PluginFixture::dummy(json!({
+        "start_config_file": "start-config.json",
+    }));
+    let config = json!({
+        "ovpn_path": "/tmp/profile.ovpn",
+        "keyring_key": "vpn-primary",
+        "dns_servers": ["1.1.1.1"],
+    })
+    .as_object()
+    .expect("config object")
+    .clone();
+    let mut worker = WorkerHandle::spawn_with_config(Some(fixture.path().to_path_buf()), config);
+    worker.send(Command::Connect).expect("send connect");
+    wait_for_status(&worker, ConnectionStatus::Connected);
+
+    let received =
+        fs::read(fixture.path().join("start-config.json")).expect("read captured start config");
+    let received: Value = serde_json::from_slice(&received).expect("captured config is JSON");
+    assert_eq!(
+        received,
+        json!({
+            "ovpn_path": "/tmp/profile.ovpn",
+            "keyring_key": "vpn-primary",
+            "dns_servers": ["1.1.1.1"],
+        })
+    );
+
+    worker.send(Command::Quit).expect("send quit");
+    wait_for_event(
+        &worker,
+        |event| matches!(event, WorkerEvent::QuitComplete),
+        Duration::from_secs(8),
+    );
+    worker.join();
+}
+
+#[test]
+fn start_receives_empty_object_by_default() {
+    let fixture = PluginFixture::dummy(json!({
+        "start_config_file": "start-config.json",
+    }));
+    let mut worker = WorkerHandle::spawn(Some(fixture.path().to_path_buf()));
+    worker.send(Command::Connect).expect("send connect");
+    wait_for_status(&worker, ConnectionStatus::Connected);
+
+    let received =
+        fs::read(fixture.path().join("start-config.json")).expect("read captured start config");
+    let received: Value = serde_json::from_slice(&received).expect("captured config is JSON");
+    assert_eq!(received, json!({}));
+
+    worker.send(Command::Quit).expect("send quit");
+    wait_for_event(
+        &worker,
+        |event| matches!(event, WorkerEvent::QuitComplete),
+        Duration::from_secs(8),
+    );
+    worker.join();
 }

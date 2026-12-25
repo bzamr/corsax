@@ -10,8 +10,11 @@ use nsh_platform_windows as platform;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
     tracing_subscriber::fmt::init();
-    let plugin_path = match corsax::parse_args(std::env::args_os().skip(1)) {
-        Ok(corsax::CliAction::Run(plugin_path)) => plugin_path,
+    let (plugin_path, config_path) = match corsax::parse_args(std::env::args_os().skip(1)) {
+        Ok(corsax::CliAction::Run {
+            plugin_path,
+            config_path,
+        }) => (plugin_path, config_path),
         Ok(corsax::CliAction::Help) => {
             println!("{}", corsax::USAGE);
             std::process::exit(0);
@@ -21,8 +24,18 @@ fn main() -> impl std::process::Termination {
             std::process::exit(2);
         }
     };
+    let root = match config_path {
+        Some(path) => match corsax::load_plugin_config(&path) {
+            Ok(config) => corsax::root_with_config(plugin_path, config),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+        },
+        None => corsax::root_with_plugin(plugin_path),
+    };
     platform::run_app(
-        platform::AppSource::Rust(corsax::root_with_plugin(plugin_path)),
+        platform::AppSource::Rust(root),
         platform::AppOptions {
             title: "Corsax".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]

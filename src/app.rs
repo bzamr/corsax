@@ -8,6 +8,7 @@ use nsh_core::desktop::WindowAttributes;
 use nsh_core::element::desktop::current_window;
 use nsh_core::element::desktop::{OpenChange, window as app_window};
 use nsh_core::prelude::*;
+use serde_json::{Map, Value};
 
 use crate::platform;
 use crate::store::{AppStore, ConnectionAction};
@@ -21,14 +22,39 @@ pub struct RootProps {
     /// Optional plugin folder passed to the connection worker.
     #[prop(default)]
     pub plugin_path: Prop<Option<SharedString>>,
+    /// Serialized JSON object passed as the plugin `start` config; `None`
+    /// means `{}`.
+    #[prop(default)]
+    pub config_json: Prop<Option<SharedString>>,
 }
 
 /// Builds the NSH root with an optional CLI-provided plugin folder.
+#[must_use]
 pub fn root_with_plugin(plugin_path: Option<PathBuf>) -> nsh_core::element::Root {
+    build_root(plugin_path, None)
+}
+
+/// Builds the NSH root with a plugin folder and a `start` config object.
+#[must_use]
+pub fn root_with_config(
+    plugin_path: Option<PathBuf>,
+    config: Map<String, Value>,
+) -> nsh_core::element::Root {
+    build_root(plugin_path, Some(Value::Object(config).to_string()))
+}
+
+fn build_root(
+    plugin_path: Option<PathBuf>,
+    config_json: Option<String>,
+) -> nsh_core::element::Root {
     nsh_core::element::Root::new::<Root>(move || RootProps {
         plugin_path: plugin_path
             .as_ref()
             .map(|path| SharedString::from(path.to_string_lossy().into_owned()))
+            .into(),
+        config_json: config_json
+            .as_ref()
+            .map(|json| SharedString::from(json.clone()))
             .into(),
     })
 }
@@ -40,7 +66,14 @@ pub fn Root(props: RootProps) -> impl IntoElement {
         .plugin_path
         .get_untracked()
         .map(|path| PathBuf::from(path.as_str()));
-    let store = AppStore::new(plugin_path);
+    let config = props
+        .config_json
+        .get_untracked()
+        .map(|json| parse_config_json(json.as_str()));
+    let store = match config {
+        Some(config) => AppStore::new_with_config(plugin_path, config),
+        None => AppStore::new(plugin_path),
+    };
     store.start_polling();
     platform::configure();
     platform::install_tray(store);
@@ -72,6 +105,12 @@ pub fn Root(props: RootProps) -> impl IntoElement {
             }
             connection_view(store)
         })
+}
+
+/// Parses the config JSON built by [`root_with_config`]. The builder only
+/// emits a serialized JSON object, so a parse failure is a programming error.
+fn parse_config_json(json: &str) -> Map<String, Value> {
+    serde_json::from_str(json).expect("config_json is built from a JSON object")
 }
 
 fn connection_view(store: AppStore) -> impl IntoElement {

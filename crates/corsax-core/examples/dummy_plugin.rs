@@ -10,6 +10,8 @@
 //! - `hello_id`, `hello_version`, `hello_sdk_version`: override the `hello` result.
 //! - `pid_file`: write the plugin process id to this relative path.
 //! - `socket_path_file`: write the received `--socket` path to this relative path.
+//! - `start_config_file`: write the `start` request `config` object to this
+//!   relative path.
 //! - `fail_start`: return a JSON-RPC error from `start` and report `error` state.
 //! - `hang_on_stop`: ignore `stop` and Host disconnect, forcing the Host to kill it.
 //! - `exit_before_connect`: exit immediately without connecting to the control socket.
@@ -181,12 +183,15 @@ mod unix {
                     JsonRpc::success(id, &serde_json::to_value(result)?)
                 }
                 METHOD_START => {
-                    let _params: StartParams = match serde_json::from_value(params_value) {
+                    let params: StartParams = match serde_json::from_value(params_value) {
                         Ok(params) => params,
                         Err(_) => {
                             return Ok(Some(JsonRpc::error(id, RpcErrorObject::invalid_params())));
                         }
                     };
+                    if let Some(path) = &self.behavior.start_config_file {
+                        fs::write(path, serde_json::to_vec(&params.config)?)?;
+                    }
                     if matches!(self.state, PluginState::Starting | PluginState::Running) {
                         return Ok(Some(rpc_error(
                             id,
@@ -252,6 +257,7 @@ mod unix {
         hello_sdk_version: u32,
         pid_file: Option<PathBuf>,
         socket_path_file: Option<PathBuf>,
+        start_config_file: Option<PathBuf>,
         fail_start: bool,
         hang_on_stop: bool,
         exit_before_connect: bool,
@@ -266,6 +272,7 @@ mod unix {
                 hello_sdk_version: SDK_VERSION,
                 pid_file: None,
                 socket_path_file: None,
+                start_config_file: None,
                 fail_start: false,
                 hang_on_stop: false,
                 exit_before_connect: false,
@@ -291,6 +298,9 @@ mod unix {
             }
             if let Some(path) = value.get("socket_path_file").and_then(Value::as_str) {
                 behavior.socket_path_file = Some(PathBuf::from(path));
+            }
+            if let Some(path) = value.get("start_config_file").and_then(Value::as_str) {
+                behavior.start_config_file = Some(PathBuf::from(path));
             }
             if let Some(fail) = value.get("fail_start").and_then(Value::as_bool) {
                 behavior.fail_start = fail;
