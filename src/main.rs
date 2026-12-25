@@ -10,13 +10,24 @@ use nsh_platform_windows as platform;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
     tracing_subscriber::fmt::init();
+    let plugin_path = match corsax::parse_args(std::env::args_os().skip(1)) {
+        Ok(corsax::CliAction::Run(plugin_path)) => plugin_path,
+        Ok(corsax::CliAction::Help) => {
+            println!("{}", corsax::USAGE);
+            std::process::exit(0);
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            std::process::exit(2);
+        }
+    };
     platform::run_app(
-        platform::AppSource::Rust(platform::Root::of::<corsax::Root>()),
+        platform::AppSource::Rust(corsax::root_with_plugin(plugin_path)),
         platform::AppOptions {
-            title: "corsax".to_owned(),
+            title: "Corsax".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
-            app_id: "com.example.corsax".to_owned(),
-            size: (480, 640),
+            app_id: "io.github.bzamr.corsax".to_owned(),
+            size: (360, 240),
             ..Default::default()
         },
     )
