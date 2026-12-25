@@ -5,6 +5,10 @@
   "build": 2,
   "rust": ".",
   "root": "Root",
+  "capabilities": {
+    "application": true,
+    "windows": true
+  },
   "icon": {
     "android": {
       "foreground": "assets/icon-android-fg.png",

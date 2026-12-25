@@ -378,6 +378,7 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 name = "corsax"
 version = "0.3.1"
 dependencies = [
+ "corsax-core",
  "nsh-base",
  "nsh-core",
  "nsh-engine",
@@ -385,6 +386,8 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-windows",
  "nsh-testing",
+ "serde_json",
+ "tracing",
  "tracing-subscriber",
 ]
 

@@ -13,6 +13,7 @@
 //! - `fail_start`: return a JSON-RPC error from `start` and report `error` state.
 //! - `hang_on_stop`: ignore `stop` and Host disconnect, forcing the Host to kill it.
 //! - `exit_before_connect`: exit immediately without connecting to the control socket.
+//! - `connect_delay_ms`: delay before connecting, to exercise non-blocking startup.
 
 #[cfg(unix)]
 mod unix {
@@ -30,7 +31,7 @@ mod unix {
         HelloResult, LogLevel, LogParams, METHOD_HELLO, METHOD_LOG, METHOD_START, METHOD_STATUS,
         METHOD_STOP, PluginState, SDK_VERSION, StartParams, StartResult, StatusResult, StopResult,
     };
-    use jsonrpc_lite::{Error as RpcErrorObject, JsonRpc};
+    use jsonrpc_lite::{JsonRpc, error::Error as RpcErrorObject};
     use serde_json::Value;
 
     const PLUGIN_ID: &str = "io.example.dummy";
@@ -61,6 +62,9 @@ mod unix {
         }
         if behavior.exit_before_connect {
             return Err("simulated startup failure before connecting".into());
+        }
+        if behavior.connect_delay_ms > 0 {
+            thread::sleep(Duration::from_millis(behavior.connect_delay_ms));
         }
 
         let stream = UnixStream::connect(&socket_path)?;
@@ -251,6 +255,7 @@ mod unix {
         fail_start: bool,
         hang_on_stop: bool,
         exit_before_connect: bool,
+        connect_delay_ms: u64,
     }
 
     impl Behavior {
@@ -264,6 +269,7 @@ mod unix {
                 fail_start: false,
                 hang_on_stop: false,
                 exit_before_connect: false,
+                connect_delay_ms: 0,
             };
             let Ok(contents) = fs::read_to_string(BEHAVIOR_FILE) else {
                 return behavior;
@@ -294,6 +300,9 @@ mod unix {
             }
             if let Some(exit) = value.get("exit_before_connect").and_then(Value::as_bool) {
                 behavior.exit_before_connect = exit;
+            }
+            if let Some(delay) = value.get("connect_delay_ms").and_then(Value::as_u64) {
+                behavior.connect_delay_ms = delay;
             }
             behavior
         }

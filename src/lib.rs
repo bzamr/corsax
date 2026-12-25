@@ -1,25 +1,19 @@
-use nsh_base::theme;
-use nsh_core::element::desktop::window as app_window;
+//! Corsax desktop application and its native NSH root.
+
+mod app;
+mod cli;
+mod connection;
+mod platform;
+mod store;
+mod ui;
+
+pub use app::{Root, RootProps, root_with_plugin};
+pub use cli::{CliAction, USAGE, parse_args};
+
 use nsh_core::prelude::*;
 
 /// Required by `nsh` for crates listed in `nsh.json` "rust".
 #[native_module("corsax/native")]
 fn native(registry: &mut Registry) {
     registry.register::<Root>();
-}
-
-#[component]
-pub fn Root() -> impl IntoElement {
-    // One declaration everywhere: off the desktops `window()` shows its
-    // content in the app's one surface.
-    app_window().id("main").content(move || {
-        view()
-            .flex_1()
-            .p_safe_area()
-            .items_center()
-            .justify_center()
-            .bg(move || theme().background)
-            .text_color(move || theme().foreground)
-            .child(text("Hello, World!").text_size(px(28.0)))
-    })
 }
