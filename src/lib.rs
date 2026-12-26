@@ -4,13 +4,20 @@ mod app;
 mod cli;
 mod config;
 mod connection;
+mod forwarder;
+mod mode;
 mod platform;
 mod store;
+#[cfg(target_os = "linux")]
+mod tunnel;
 mod ui;
 
-pub use app::{Root, RootProps, root_with_config, root_with_plugin};
+pub use app::{
+    Root, RootProps, root_with_config, root_with_config_and_mode, root_with_mode, root_with_plugin,
+};
 pub use cli::{CliAction, USAGE, parse_args};
 pub use config::load_plugin_config;
+pub use mode::RouteMode;
 
 use nsh_core::prelude::*;
 

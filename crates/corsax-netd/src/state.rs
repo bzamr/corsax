@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{BypassMark, IfName, Priorities, TableId};
+use crate::protocol::{BypassMark, BypassSelector, IfName, Priorities, TableId};
 
 /// Default runtime state file path.
 pub const DEFAULT_STATE_PATH: &str = "/run/corsax-netd/state.json";
@@ -39,6 +39,12 @@ pub struct StateRecord {
     pub priorities: Priorities,
     /// Nonzero bypass fwmark.
     pub fwmark: BypassMark,
+    /// Bypass selector used to install the high-priority rule.
+    ///
+    /// `None` denotes a legacy state file without a selector; cleanup then
+    /// falls back to [`BypassSelector::Fwmark`] using `fwmark`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass: Option<BypassSelector>,
     /// Daemon process id.
     pub pid: u32,
     /// Clean-state policy in effect for this session.
@@ -49,8 +55,9 @@ impl StateRecord {
     /// Checks cross-field invariants after deserialization.
     ///
     /// # Errors
-    /// Returns [`StateError::Corrupt`] if the priorities are not consecutive or
-    /// the recorded pid is zero.
+    /// Returns [`StateError::Corrupt`] if the priorities are not consecutive,
+    /// the recorded pid is zero, or the bypass selector is invalid or disagrees
+    /// with the recorded fwmark.
     pub fn validate(&self) -> Result<(), StateError> {
         if !self.priorities.is_consecutive() {
             return Err(StateError::Corrupt("non-consecutive priorities".to_owned()));
@@ -58,7 +65,29 @@ impl StateRecord {
         if self.pid == 0 {
             return Err(StateError::Corrupt("zero daemon pid".to_owned()));
         }
+        if let Some(bypass) = self.bypass {
+            bypass
+                .validate()
+                .map_err(|err| StateError::Corrupt(format!("invalid bypass selector: {err}")))?;
+            if let BypassSelector::Fwmark(mark) = bypass
+                && mark != self.fwmark
+            {
+                return Err(StateError::Corrupt(format!(
+                    "bypass selector fwmark {mark} does not match recorded fwmark {}",
+                    self.fwmark
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// Returns the recorded bypass selector, falling back to the legacy fwmark.
+    #[must_use]
+    pub const fn bypass_selector(&self) -> BypassSelector {
+        match self.bypass {
+            Some(bypass) => bypass,
+            None => BypassSelector::Fwmark(self.fwmark),
+        }
     }
 }
 
@@ -144,12 +173,14 @@ mod tests {
     use std::net::Ipv4Addr;
 
     fn sample_state() -> StateRecord {
+        let mark = BypassMark::new(0x00c0_ffee).expect("valid mark");
         StateRecord {
             ifname: IfName::new("corsax0").expect("valid ifname"),
             table_id: TableId::new(520).expect("valid table"),
             priorities: Priorities::from_base(Priority::new(1000).expect("valid priority"))
                 .expect("valid tiers"),
-            fwmark: BypassMark::new(0x00c0_ffee).expect("valid mark"),
+            fwmark: mark,
+            bypass: Some(BypassSelector::Fwmark(mark)),
             pid: 4242,
             teardown_policy: TeardownPolicy::CleanAll,
         }
@@ -209,6 +240,22 @@ mod tests {
             valid.replace("\"pid\":4242", "\"pid\":0"),
             valid.replace("\"high\":1000", "\"high\":999"),
             valid.replace("\"low\":1002", "\"low\":1003"),
+            valid.replace(
+                "\"bypass\":{\"fwmark\":12648430}",
+                "\"bypass\":{\"uid_range\":{\"start\":0,\"end\":10}}",
+            ),
+            valid.replace(
+                "\"bypass\":{\"fwmark\":12648430}",
+                "\"bypass\":{\"uid_range\":{\"start\":20,\"end\":10}}",
+            ),
+            valid.replace(
+                "\"bypass\":{\"fwmark\":12648430}",
+                "\"bypass\":{\"cgroup_v2\":{\"plugin_pid\":0}}",
+            ),
+            valid.replace(
+                "\"bypass\":{\"fwmark\":12648430}",
+                "\"bypass\":{\"fwmark\":7}",
+            ),
             r#"{"ifname":"corsax0","table_id":520,"priorities":{"high":1000,"mid":1001,"low":1002},"fwmark":1,"pid":1,"teardown_policy":"clean_all","extra":1}"#.to_owned(),
         ];
         for (i, content) in corrupt_cases.iter().enumerate() {
@@ -233,6 +280,7 @@ mod tests {
         assert_eq!(json["ifname"], "corsax0");
         assert_eq!(json["table_id"], 520);
         assert_eq!(json["fwmark"], 0x00c0_ffee);
+        assert_eq!(json["bypass"], serde_json::json!({"fwmark": 0x00c0_ffee}));
         assert_eq!(json["priorities"]["high"], 1000);
         assert_eq!(json["priorities"]["mid"], 1001);
         assert_eq!(json["priorities"]["low"], 1002);
@@ -245,5 +293,63 @@ mod tests {
                 .expect("serialize prefix"),
             r#"{"addr":"127.0.0.1","prefix_len":8}"#
         );
+    }
+
+    #[test]
+    fn legacy_state_without_bypass_falls_back_to_fwmark() {
+        let mut record = sample_state();
+        record.bypass = None;
+        let json = serde_json::to_value(&record).expect("serialize legacy state");
+        assert!(json.get("bypass").is_none(), "legacy bypass omitted");
+        let parsed: StateRecord = serde_json::from_value(json).expect("parse legacy state");
+        assert_eq!(parsed.bypass, None);
+        assert_eq!(
+            parsed.bypass_selector(),
+            BypassSelector::Fwmark(record.fwmark)
+        );
+
+        let mut uid_range = record.clone();
+        uid_range.bypass = Some(BypassSelector::uid_range(1000, 1999).expect("valid range"));
+        let json = serde_json::to_value(&uid_range).expect("serialize uid state");
+        assert_eq!(
+            json["bypass"],
+            serde_json::json!({"uid_range": {"start": 1000, "end": 1999}})
+        );
+        let parsed: StateRecord = serde_json::from_value(json).expect("parse uid state");
+        assert_eq!(parsed, uid_range);
+
+        let mut cgroup = record;
+        cgroup.bypass = Some(BypassSelector::cgroup_v2(777).expect("valid pid"));
+        let json = serde_json::to_value(&cgroup).expect("serialize cgroup state");
+        assert_eq!(
+            json["bypass"],
+            serde_json::json!({"cgroup_v2": {"plugin_pid": 777}})
+        );
+        let parsed: StateRecord = serde_json::from_value(json).expect("parse cgroup state");
+        assert_eq!(parsed, cgroup);
+    }
+
+    #[test]
+    fn corrupt_bypass_selector_is_rejected() {
+        for bypass in [
+            r#"{"uid_range":{"start":0,"end":1}}"#,
+            r#"{"uid_range":{"start":9,"end":1}}"#,
+            r#"{"cgroup_v2":{"plugin_pid":0}}"#,
+        ] {
+            let mut record = sample_state();
+            record.bypass = None;
+            let mut json = serde_json::to_value(&record).expect("serialize");
+            json["bypass"] = serde_json::from_str(bypass).expect("parse bypass json");
+            assert!(
+                serde_json::from_value::<StateRecord>(json).is_err(),
+                "invalid bypass accepted: {bypass}"
+            );
+        }
+
+        let mut mismatch = sample_state();
+        mismatch.bypass = Some(BypassSelector::Fwmark(
+            BypassMark::new(7).expect("valid mark"),
+        ));
+        assert!(matches!(mismatch.validate(), Err(StateError::Corrupt(_))));
     }
 }

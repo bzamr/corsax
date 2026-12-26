@@ -1,7 +1,7 @@
 //! Narrow system seam for TUN creation, policy application, and cleanup.
 //!
-//! Phase 1 defines the trait only; Phase 2 supplies the real `tun-rs` and
-//! direct-netlink implementation behind it, keeping this crate's protocol,
+//! [`crate::linux::LinuxSystem`] supplies the real `tun-rs`, direct-netlink,
+//! and cgroup v2/eBPF implementation behind it, keeping this crate's protocol,
 //! validation, and state logic testable without root privileges.
 
 use std::io;
@@ -9,10 +9,6 @@ use std::os::fd::OwnedFd;
 
 use crate::protocol::Request;
 use crate::state::StateRecord;
-
-// Phase 2 builds the TUN device with tun-rs (default features disabled, so no
-// CLI-based address management). Keep the dependency linked at compile time.
-const _: Option<tun_rs::DeviceImpl> = None;
 
 /// Which policy resources are known to belong to the daemon during cleanup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +31,9 @@ pub enum SystemError {
     /// Netlink policy routing application failed.
     #[error("netlink policy application failed: {0}")]
     Netlink(#[source] io::Error),
+    /// Cgroup v2 bypass setup failed or is unavailable.
+    #[error("cgroup v2 bypass failed: {0}")]
+    Cgroup(#[source] io::Error),
     /// Cleanup of daemon-owned resources failed.
     #[error("cleanup failed: {0}")]
     Cleanup(#[source] io::Error),
@@ -51,13 +50,17 @@ pub trait SystemOps {
     /// Returns [`SystemError::Tun`] on failure.
     fn create_tun(&self, request: &Request) -> Result<OwnedFd, SystemError>;
 
-    /// Applies the three-tier policy routing and custom table routes.
+    /// Applies the `CgroupV2` socket-mark bypass (when selected), three-tier
+    /// policy routing, and custom table routes.
     ///
     /// # Errors
-    /// Returns [`SystemError::Netlink`] on failure.
+    /// Returns [`SystemError::Cgroup`] if cgroup v2/BPF setup fails and
+    /// [`SystemError::Netlink`] if policy application fails. Any partial setup
+    /// created by this call is rolled back before returning an error.
     fn apply_policy(&self, request: &Request, tun_fd: &OwnedFd) -> Result<(), SystemError>;
 
-    /// Removes daemon-owned rules, custom table routes, and the TUN link.
+    /// Removes daemon-owned rules, custom table routes, the TUN link, and any
+    /// cgroup v2 bypass resources.
     ///
     /// `mode` controls whether the IPv6 unreachable route is removed.
     ///
@@ -101,26 +104,30 @@ mod tests {
     #[test]
     fn seam_is_object_safe_and_callable() {
         use crate::protocol::{
-            BypassMark, IfName, Ipv4Prefix, Priorities, Priority, RequestCommand, TableId,
+            BypassMark, BypassSelector, IfName, Ipv4Prefix, Priorities, Priority, RequestCommand,
+            TableId,
         };
         use crate::state::TeardownPolicy;
         use std::net::Ipv4Addr;
 
         let system: &dyn SystemOps = &MockSystem::default();
+        let mark = BypassMark::new(1).expect("valid mark");
         let request = Request {
             command: RequestCommand::CreateTun,
             table_id: TableId::new(520).expect("valid table"),
-            bypass_mark: BypassMark::new(1).expect("valid mark"),
+            bypass_mark: mark,
             ifname: IfName::new("corsax0").expect("valid ifname"),
             priorities: Priorities::from_base(Priority::new(1000).expect("valid priority"))
                 .expect("valid tiers"),
             tun_prefix: Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 1), 24).expect("valid prefix"),
+            bypass: BypassSelector::Fwmark(mark),
         };
         let state = StateRecord {
             ifname: request.ifname.clone(),
             table_id: request.table_id,
             priorities: request.priorities,
             fwmark: request.bypass_mark,
+            bypass: Some(request.bypass),
             pid: 1,
             teardown_policy: TeardownPolicy::CleanAll,
         };
@@ -142,12 +149,21 @@ mod tests {
             .source()
             .and_then(|source| source.downcast_ref::<io::Error>());
         assert_eq!(source.and_then(io::Error::raw_os_error), Some(libc::EEXIST));
+
+        let err = SystemError::Cgroup(io::Error::from(io::ErrorKind::Unsupported));
+        let source = err
+            .source()
+            .and_then(|source| source.downcast_ref::<io::Error>());
+        assert_eq!(
+            source.map(io::Error::kind),
+            Some(io::ErrorKind::Unsupported)
+        );
     }
 
     #[test]
-    fn tun_rs_without_default_features_is_usable_by_phase_2() {
+    fn tun_rs_without_default_features_exposes_builder_api() {
         // Verify the declared tun-rs version/features expose the builder API
-        // needed in Phase 2 without creating a device or invoking CLI tools.
+        // used to create the device without spawning CLI tools.
         let builder = tun_rs::DeviceBuilder::default().name("corsax0");
         let _: &tun_rs::DeviceBuilder = &builder;
     }

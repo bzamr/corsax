@@ -49,3 +49,78 @@ For MVP testing, run `corsax-netd` manually or via a minimal systemd unit with a
 The design minimizes the trusted computing base, avoids stray CLI-injection bugs, restores state cleanly on crash or exit, avoids DNS-vs-TUN coupling, and uses one shared unprivileged data plane across Linux and Android.
 
 Trade-offs include more careful netlink and `SCM_RIGHTS` code in `corsax-netd`, IPv4-first focus with IPv6 blocked or deferred if full dual-stack is not ready, and Android lockdown mode deferred to per-socket `protect()`.
+
+## Implementation notes (2026-12-26)
+
+### Bypass selectors and cgroup v2 socket marking
+
+`corsax-netd` protocol version 2 keeps the fixed 64-byte request layout and adds a
+validated `BypassSelector` (`Fwmark`, `UidRange`, or `CgroupV2`). All three keep
+the same three-tier policy layout; `Fwmark` is the default and the selector used
+by the standalone netns script, `UidRange` installs a `from all uidrange`
+high-priority rule, and `CgroupV2` installs the high-priority `fwmark` rule while
+a scoped eBPF program marks unprivileged plugin sockets.
+
+For `CgroupV2`, the daemon (running as root) creates and owns
+`/sys/fs/cgroup/corsax-netd` on the unified cgroup v2 hierarchy, loads a
+four-instruction `BPF_PROG_TYPE_CGROUP_SOCK` program at
+`BPF_CGROUP_INET_SOCK_CREATE` through raw `SYS_bpf` (`BPF_PROG_LOAD`), and
+attaches it with `BPF_LINK_CREATE`. The program sets `struct bpf_sock.mark` to
+the session fwmark (the app default is `0x00c0ffee`), so rule `1000` matches
+plugin sockets without `CAP_NET_ADMIN` or `SO_MARK` on the plugin. The plugin
+PID from the request is moved into the cgroup before the plugin's VPN sockets are
+created. The returned link fd is owned by `LinuxSystem` for the session: closing
+it or crashing the daemon auto-detaches the program. Rollback and teardown move
+PIDs back to the root cgroup and remove the daemon-owned directory; startup
+stale-state recovery does the same for recorded `CgroupV2` state. BPF/verifier
+failures map to `SystemFailure` (`SystemError::Cgroup`). Because real cgroup v2
+and BPF attach require root capabilities, this runtime is covered by layout and
+filesystem/rollback unit tests rather than the unprivileged `unshare -rn` script;
+the `CgroupV2` path still needs manual privileged verification.
+
+### App `--mode` workflow
+
+The desktop CLI selects routing mode with `--mode proxy_only|tun` (the
+`proxy-only` spelling is accepted for `proxy_only`); the default is
+`proxy_only`, and it never contacts `corsax-netd` or creates a TUN device. Tun
+mode is Linux-only and requires `corsax-netd` to be running at
+`/run/corsax-netd/netd.sock` with peer authorization for the desktop user.
+
+In tun mode the worker follows the ordering above: load and `launch()` the
+plugin, read its PID, request `CreateTun` from netd with `CgroupV2 { plugin_pid }`
+and the defaults (`corsax0`, table `520`, priority base `1000`, fwmark
+`0x00c0ffee`, prefix `10.20.30.1/24`), call `host.start()` while the plugin is in
+the marked cgroup, then start the unprivileged TUN → SOCKS5 forwarder against the
+plugin's `socks5_addr`. The netd UDS stream stays open in the active session for
+the tunnel lifetime. Disconnect, Quit, plugin monitor errors, and tun setup
+failures stop the forwarder, close the netd stream (triggering netd teardown of
+TUN, rules, table routes, cgroup/BPF link, and state), and then stop the plugin;
+`kill -9` of the app closes the UDS stream automatically and produces the same
+teardown. Tun mode reports a clear error when netd is unavailable and does not
+silently fall back to `proxy_only`; non-Linux builds report tun mode as
+unsupported.
+
+System Proxy, Split Tunneling, Kill Switch, and DNS changes remain out of scope
+for this implementation.
+
+### UDS socket ownership and peer authorization
+
+The daemon publishes `/run/corsax-netd/netd.sock` with mode `0660` under the
+root-owned `/run/corsax-netd` directory (`0755`), applying final ownership and
+mode to a temporary socket inode before an atomic `RENAME_NOREPLACE`. The
+`SO_PEERCRED` allowlist and the filesystem ownership are kept aligned:
+
+- `--client-uid` authorizes that uid and chowns the socket owner to it, so the
+  desktop user can connect to the `0660` socket in the single-user MVP.
+- `--client-gid` authorizes that gid and sets the socket group ownership.
+- With neither flag the socket stays `root:root` and only root is authorized.
+
+The root-owned parent directory prevents clients from unlinking or replacing
+the socket. Chowning the socket owner follows the authorized uid, which is safe
+for the single-user MVP but gives that uid ownership of the socket inode (it
+can change its mode; `SO_PEERCRED` still rejects unauthorized peers) and does
+not scale to multiple uids. The group-ownership path (`root:<dedicated-group>`
+with `--client-gid`) remains the preferred policy for multi-user deployments.
+A failed chown logs a warning and continues for user-namespace test tolerance;
+on a normal host it leaves the socket root-owned and should be treated as a
+configuration error (the client would otherwise see `EACCES`).

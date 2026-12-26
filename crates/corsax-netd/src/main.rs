@@ -1,9 +1,9 @@
 //! `corsax-netd`: hardened Linux root helper for TUN mode.
 //!
-//! Owns the TUN device and direct-netlink policy routing for one client at a
-//! time, passing the raw TUN fd over a `SO_PEERCRED`-authorized Unix stream
-//! socket via `SCM_RIGHTS`. Every teardown path removes daemon-owned resources
-//! immediately.
+//! Owns the TUN device, direct-netlink policy routing, and optional cgroup v2
+//! eBPF socket-mark setup for one client at a time, passing the raw TUN fd over
+//! a `SO_PEERCRED`-authorized Unix stream socket via `SCM_RIGHTS`. Every
+//! teardown path removes daemon-owned resources immediately.
 
 use std::env;
 use std::ffi::{CString, OsString};
@@ -94,7 +94,13 @@ impl Config {
                 "--help" | "-h" => {
                     println!(
                         "usage: corsax-netd [--socket PATH] [--state PATH] \
-                         [--client-uid UID] [--client-gid GID]"
+                         [--client-uid UID] [--client-gid GID]\n\
+                         \n\
+                         defaults: --socket /run/corsax-netd/netd.sock, \
+                         --state /run/corsax-netd/state.json\n\
+                         --client-uid/--client-gid authorize matching peers and \
+                         set socket owner/group respectively;\n\
+                         with neither flag only root (uid 0) is authorized"
                     );
                     return Ok(ConfigAction::Help);
                 }
@@ -148,7 +154,7 @@ struct Daemon {
 
 impl Daemon {
     fn new(config: &Config) -> Result<Self, DaemonError> {
-        let listener = bind_socket(&config.socket_path, config.client_gid)?;
+        let listener = bind_socket(&config.socket_path, config.client_uid, config.client_gid)?;
         let signals = install_signals()?;
         let daemon = Self {
             listener,
@@ -293,6 +299,7 @@ impl Daemon {
             table_id: request.table_id,
             priorities: request.priorities,
             fwmark: request.bypass_mark,
+            bypass: Some(request.bypass),
             pid: std::process::id(),
             teardown_policy: TeardownPolicy::CleanAll,
         };
@@ -431,7 +438,25 @@ fn socket_temp_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-fn bind_socket(path: &Path, client_gid: Option<u32>) -> Result<UnixListener, DaemonError> {
+/// Maps configured client credentials to the socket ownership to apply.
+///
+/// `None` means no credential was configured, so the socket stays root-owned.
+/// `u32::MAX` is `(uid_t)-1` / `(gid_t)-1`, which leaves that half unchanged.
+fn socket_owner_ids(client_uid: Option<u32>, client_gid: Option<u32>) -> Option<(u32, u32)> {
+    if client_uid.is_none() && client_gid.is_none() {
+        return None;
+    }
+    Some((
+        client_uid.unwrap_or(u32::MAX),
+        client_gid.unwrap_or(u32::MAX),
+    ))
+}
+
+fn bind_socket(
+    path: &Path,
+    client_uid: Option<u32>,
+    client_gid: Option<u32>,
+) -> Result<UnixListener, DaemonError> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -464,10 +489,10 @@ fn bind_socket(path: &Path, client_gid: Option<u32>) -> Result<UnixListener, Dae
 
     // Linux refuses bind(2) onto an existing path, and fchmod/fchown on a bound
     // AF_UNIX fd affect the sockfs inode rather than the path inode. Bind in the
-    // same directory under a restrictive umask, apply the final group and mode
-    // to that temporary inode, then atomically rename it onto the public path.
-    // The public path therefore never exists with permissive mode or the wrong
-    // group, eliminating the bind()->chmod()/chown() race.
+    // same directory under a restrictive umask, apply the final ownership and
+    // mode to that temporary inode, then atomically rename it onto the public
+    // path. The public path therefore never exists with permissive mode or the
+    // wrong owner/group, eliminating the bind()->chmod()/chown() race.
     let temp_path = socket_temp_path(path);
     match fs::symlink_metadata(&temp_path) {
         Ok(metadata) if metadata.file_type().is_socket() => {
@@ -490,14 +515,14 @@ fn bind_socket(path: &Path, client_gid: Option<u32>) -> Result<UnixListener, Dae
 
     let temp_c = CString::new(temp_path.as_os_str().as_encoded_bytes())
         .map_err(|_| DaemonError::Message("socket path contains NUL".to_owned()))?;
-    if let Some(gid) = client_gid {
+    if let Some((uid, gid)) = socket_owner_ids(client_uid, client_gid) {
         // SAFETY: `temp_c` is a valid NUL-terminated path to the socket we just
-        // bound; `u32::MAX` is (uid_t)-1, leaving the owner uid unchanged.
-        let rc = unsafe { libc::chown(temp_c.as_ptr(), u32::MAX, gid) };
+        // bound; `u32::MAX` is (uid_t)/(gid_t)-1, leaving that id unchanged.
+        let rc = unsafe { libc::chown(temp_c.as_ptr(), uid, gid) };
         if rc != 0 {
             eprintln!(
-                "corsax-netd: warning: chown to gid {gid} failed ({}); \
-                 unmapped gid in userns is tolerated",
+                "corsax-netd: warning: chown to uid {client_uid:?} gid {client_gid:?} \
+                 failed ({}); unmapped id in userns is tolerated",
                 io::Error::last_os_error()
             );
         }
@@ -638,12 +663,20 @@ mod tests {
     }
 
     #[test]
+    fn socket_owner_ids_map_client_credentials() {
+        assert_eq!(socket_owner_ids(None, None), None);
+        assert_eq!(socket_owner_ids(Some(1000), None), Some((1000, u32::MAX)));
+        assert_eq!(socket_owner_ids(None, Some(1000)), Some((u32::MAX, 1000)));
+        assert_eq!(socket_owner_ids(Some(1000), Some(1001)), Some((1000, 1001)));
+    }
+
+    #[test]
     fn bind_socket_refuses_regular_file() {
         let dir = test_dir("regular");
         let path = dir.join("netd.sock");
         fs::write(&path, b"keep me").expect("write file");
 
-        let err = bind_socket(&path, None).expect_err("must refuse regular file");
+        let err = bind_socket(&path, None, None).expect_err("must refuse regular file");
         assert!(err.to_string().contains("not a socket"), "error: {err}");
         assert_eq!(fs::read(&path).expect("file still present"), b"keep me");
         let _ = fs::remove_dir_all(&dir);
@@ -657,7 +690,7 @@ mod tests {
         let path = dir.join("netd.sock");
         symlink(&target, &path).expect("create symlink");
 
-        let err = bind_socket(&path, None).expect_err("must refuse symlink");
+        let err = bind_socket(&path, None, None).expect_err("must refuse symlink");
         assert!(err.to_string().contains("not a socket"), "error: {err}");
         assert!(
             fs::symlink_metadata(&path)
@@ -676,7 +709,7 @@ mod tests {
         let temp = socket_temp_path(&path);
         fs::write(&temp, b"keep temp").expect("write temp file");
 
-        let err = bind_socket(&path, None).expect_err("must refuse temp file");
+        let err = bind_socket(&path, None, None).expect_err("must refuse temp file");
         assert!(err.to_string().contains("not a socket"), "error: {err}");
         assert_eq!(fs::read(&temp).expect("temp still present"), b"keep temp");
         assert!(!path.exists(), "public socket must not be created");
@@ -695,7 +728,7 @@ mod tests {
                 .is_socket()
         );
 
-        let listener = bind_socket(&path, None).expect("replace stale socket");
+        let listener = bind_socket(&path, None, None).expect("replace stale socket");
         let metadata = fs::symlink_metadata(&path).expect("new socket metadata");
         assert!(metadata.file_type().is_socket());
         assert_eq!(metadata.permissions().mode() & 0o777, SOCKET_MODE);

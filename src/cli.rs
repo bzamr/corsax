@@ -3,27 +3,49 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use crate::mode::RouteMode;
+
 /// The usage text shown for `--help` and argument errors.
-pub const USAGE: &str = "Usage: corsax [--plugin <path>] [--config <path.json>]";
+pub const USAGE: &str = "\
+Usage: corsax [--plugin <path>] [--config <path.json>] [--mode proxy_only|tun]
+
+Options:
+  --plugin <path>        Plugin folder to launch (required to connect)
+  --config <path.json>   JSON object file passed as the plugin start config
+  --mode <mode>          Routing mode: proxy_only (default) or tun
+  -h, --help             Print this help and exit
+
+Modes:
+  proxy_only  Use only the plugin's local SOCKS5 endpoint; never contacts
+              corsax-netd or creates a TUN device.
+  tun         Route system traffic through corsax-netd and the TUN forwarder.
+              Requires corsax-netd running at /run/corsax-netd/netd.sock.";
 
 /// The action requested on the command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
-    /// Run with an optional plugin folder and JSON config file.
+    /// Run with an optional plugin folder, JSON config file, and route mode.
     Run {
         /// Plugin folder passed to the connection worker.
         plugin_path: Option<PathBuf>,
         /// JSON object file passed as the plugin `start` config.
         config_path: Option<PathBuf>,
+        /// Routing mode for connections; defaults to `proxy_only`.
+        mode: RouteMode,
     },
     /// Print usage and exit successfully.
     Help,
 }
 
 /// Parses desktop arguments after the executable name.
+///
+/// # Errors
+/// Returns a usage-formatted message for a missing option value, an unknown
+/// option, an unexpected positional argument, or an unknown `--mode` value.
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, String> {
     let mut plugin_path = None;
     let mut config_path = None;
+    let mut mode = RouteMode::default();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy();
@@ -41,6 +63,15 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction,
                     .ok_or_else(|| format!("--config requires a path\n{USAGE}"))?;
                 config_path = Some(PathBuf::from(value));
             }
+            "--mode" => {
+                let value = args
+                    .next()
+                    .ok_or_else(|| format!("--mode requires a value\n{USAGE}"))?;
+                mode = value
+                    .to_string_lossy()
+                    .parse::<RouteMode>()
+                    .map_err(|error| format!("{error}\n{USAGE}"))?;
+            }
             _ => {
                 if let Some(value) = text.strip_prefix("--plugin=") {
                     if value.is_empty() {
@@ -52,6 +83,13 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction,
                         return Err(format!("--config requires a path\n{USAGE}"));
                     }
                     config_path = Some(PathBuf::from(value));
+                } else if let Some(value) = text.strip_prefix("--mode=") {
+                    if value.is_empty() {
+                        return Err(format!("--mode requires a value\n{USAGE}"));
+                    }
+                    mode = value
+                        .parse::<RouteMode>()
+                        .map_err(|error| format!("{error}\n{USAGE}"))?;
                 } else if text.starts_with('-') {
                     return Err(format!("unknown option `{text}`\n{USAGE}"));
                 } else {
@@ -63,6 +101,7 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction,
     Ok(CliAction::Run {
         plugin_path,
         config_path,
+        mode,
     })
 }
 
@@ -82,6 +121,7 @@ mod tests {
             CliAction::Run {
                 plugin_path: Some(PathBuf::from("/tmp/dummy plugin")),
                 config_path: None,
+                mode: RouteMode::ProxyOnly,
             }
         );
     }
@@ -100,6 +140,7 @@ mod tests {
             CliAction::Run {
                 plugin_path: Some(PathBuf::from("/tmp/dummy plugin")),
                 config_path: Some(PathBuf::from("/tmp/config.json")),
+                mode: RouteMode::ProxyOnly,
             }
         );
     }
@@ -116,6 +157,7 @@ mod tests {
             CliAction::Run {
                 plugin_path: Some(PathBuf::from("/tmp/plugin")),
                 config_path: Some(PathBuf::from("/tmp/config.json")),
+                mode: RouteMode::ProxyOnly,
             }
         );
     }
@@ -139,10 +181,84 @@ mod tests {
     }
 
     #[test]
+    fn parses_tun_mode() {
+        let action = parse_args([
+            OsString::from("--plugin"),
+            OsString::from("/tmp/plugin"),
+            OsString::from("--mode"),
+            OsString::from("tun"),
+        ])
+        .expect("valid arguments");
+        assert_eq!(
+            action,
+            CliAction::Run {
+                plugin_path: Some(PathBuf::from("/tmp/plugin")),
+                config_path: None,
+                mode: RouteMode::Tun,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_proxy_only_mode_spellings_and_equals_form() {
+        for raw in ["--mode=proxy_only", "--mode=proxy-only"] {
+            let action = parse_args([OsString::from(raw)]).expect("valid arguments");
+            assert_eq!(
+                action,
+                CliAction::Run {
+                    plugin_path: None,
+                    config_path: None,
+                    mode: RouteMode::ProxyOnly,
+                },
+                "argument {raw:?}"
+            );
+        }
+        let action = parse_args([OsString::from("--mode"), OsString::from("proxy-only")])
+            .expect("valid arguments");
+        assert_eq!(
+            action,
+            CliAction::Run {
+                plugin_path: None,
+                config_path: None,
+                mode: RouteMode::ProxyOnly,
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_mode() {
+        let error =
+            parse_args([OsString::from("--mode"), OsString::from("system")]).expect_err("bad mode");
+        assert!(error.contains("unknown mode"), "{error}");
+        assert!(error.contains("proxy_only"), "{error}");
+        assert!(error.contains("tun"), "{error}");
+    }
+
+    #[test]
+    fn rejects_missing_mode_value() {
+        let error = parse_args([OsString::from("--mode")]).expect_err("missing value");
+        assert!(error.contains("--mode requires a value"), "{error}");
+    }
+
+    #[test]
+    fn rejects_empty_mode_equals_value() {
+        let error = parse_args([OsString::from("--mode=")]).expect_err("empty value");
+        assert!(error.contains("--mode requires a value"), "{error}");
+    }
+
+    #[test]
     fn help_is_an_action() {
         assert_eq!(
             parse_args([OsString::from("--help")]).expect("help"),
             CliAction::Help
         );
+    }
+
+    #[test]
+    fn usage_documents_modes_and_netd_requirement() {
+        assert!(USAGE.contains("--mode"), "{USAGE}");
+        assert!(USAGE.contains("proxy_only (default)"), "{USAGE}");
+        assert!(USAGE.contains("tun"), "{USAGE}");
+        assert!(USAGE.contains("/run/corsax-netd/netd.sock"), "{USAGE}");
     }
 }
