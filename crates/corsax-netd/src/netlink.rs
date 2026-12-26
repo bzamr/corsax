@@ -17,11 +17,11 @@ use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
 use netlink_packet_route::route::{
     RouteAttribute, RouteMessage, RouteProtocol, RouteScope, RouteType,
 };
-use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleMessage};
+use netlink_packet_route::rule::{RuleAction, RuleAttribute, RuleMessage, RuleUidRange};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_ROUTE};
 
-use crate::protocol::{BypassMark, Ipv4Prefix, Priorities, TableId};
+use crate::protocol::{BypassMark, BypassSelector, Ipv4Prefix, Priorities, TableId};
 use crate::system::CleanupMode;
 
 const NLMSG_HEADER_LEN: usize = 16;
@@ -148,16 +148,18 @@ impl Netlink {
     /// this call so the caller never observes a half-applied policy.
     ///
     /// # Errors
-    /// Returns an [`io::Error`] on conflict or kernel rejection.
+    /// Returns an [`io::Error`] on invalid selector, conflict, or kernel rejection.
     pub fn apply_policy(
         &mut self,
         priorities: Priorities,
         table_id: TableId,
+        bypass: BypassSelector,
         fwmark: BypassMark,
         tun_index: u32,
     ) -> io::Result<()> {
+        validate_selector(bypass)?;
         self.check_rule_priorities(priorities)?;
-        let specs = rule_specs(priorities, table_id, fwmark);
+        let specs = rule_specs(priorities, table_id, bypass, fwmark);
         let mut added_rules: Vec<RuleSpec> = Vec::new();
         let mut added_routes = false;
         let result = (|| -> io::Result<()> {
@@ -190,16 +192,18 @@ impl Netlink {
     /// Idempotent: ignores missing rules, routes, and links.
     ///
     /// # Errors
-    /// Returns an [`io::Error`] on unexpected kernel errors.
+    /// Returns an [`io::Error`] on an invalid selector or unexpected kernel error.
     pub fn remove_policy(
         &mut self,
         ifname: &str,
         priorities: Priorities,
         table_id: TableId,
+        bypass: BypassSelector,
         fwmark: BypassMark,
         mode: CleanupMode,
     ) -> io::Result<()> {
-        let specs = rule_specs(priorities, table_id, fwmark);
+        validate_selector(bypass)?;
+        let specs = rule_specs(priorities, table_id, bypass, fwmark);
         for family in [AddressFamily::Inet, AddressFamily::Inet6] {
             let existing: Vec<RuleSpec> = self
                 .rules(family)?
@@ -465,10 +469,27 @@ struct RuleSpec {
     priority: u32,
     table: u32,
     fwmark: Option<u32>,
+    uid_range: Option<RuleUidRange>,
     suppress_prefixlen: Option<u32>,
 }
 
-fn rule_specs(priorities: Priorities, table_id: TableId, fwmark: BypassMark) -> [RuleSpec; 6] {
+fn validate_selector(bypass: BypassSelector) -> io::Result<()> {
+    bypass
+        .validate()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))
+}
+
+fn rule_specs(
+    priorities: Priorities,
+    table_id: TableId,
+    bypass: BypassSelector,
+    fwmark: BypassMark,
+) -> [RuleSpec; 6] {
+    let (high_fwmark, high_uid_range) = match bypass {
+        BypassSelector::Fwmark(mark) => (Some(mark.get()), None),
+        BypassSelector::UidRange { start, end } => (None, Some(RuleUidRange { start, end })),
+        BypassSelector::CgroupV2 { .. } => (Some(fwmark.get()), None),
+    };
     [AddressFamily::Inet, AddressFamily::Inet6]
         .into_iter()
         .flat_map(|family| {
@@ -477,7 +498,8 @@ fn rule_specs(priorities: Priorities, table_id: TableId, fwmark: BypassMark) -> 
                     family,
                     priority: priorities.high.get(),
                     table: MAIN_TABLE,
-                    fwmark: Some(fwmark.get()),
+                    fwmark: high_fwmark,
+                    uid_range: high_uid_range,
                     suppress_prefixlen: None,
                 },
                 RuleSpec {
@@ -485,6 +507,7 @@ fn rule_specs(priorities: Priorities, table_id: TableId, fwmark: BypassMark) -> 
                     priority: priorities.mid.get(),
                     table: MAIN_TABLE,
                     fwmark: None,
+                    uid_range: None,
                     suppress_prefixlen: Some(0),
                 },
                 RuleSpec {
@@ -492,6 +515,7 @@ fn rule_specs(priorities: Priorities, table_id: TableId, fwmark: BypassMark) -> 
                     priority: priorities.low.get(),
                     table: table_id.get(),
                     fwmark: None,
+                    uid_range: None,
                     suppress_prefixlen: None,
                 },
             ]
@@ -508,12 +532,14 @@ fn rule_spec(rule: &RuleMessage) -> Option<RuleSpec> {
     let mut priority = 0;
     let mut table = u32::from(rule.header.table);
     let mut fwmark = None;
+    let mut uid_range = None;
     let mut suppress_prefixlen = None;
     for attr in &rule.attributes {
         match attr {
             RuleAttribute::Priority(value) => priority = *value,
             RuleAttribute::Table(value) => table = *value,
             RuleAttribute::FwMark(value) => fwmark = Some(*value),
+            RuleAttribute::UidRange(value) => uid_range = Some(*value),
             RuleAttribute::SuppressPrefixLen(value) => {
                 // Kernel reports -1 (u32::MAX) when suppression is disabled.
                 if *value != u32::MAX {
@@ -528,6 +554,7 @@ fn rule_spec(rule: &RuleMessage) -> Option<RuleSpec> {
         priority,
         table,
         fwmark,
+        uid_range,
         suppress_prefixlen,
     })
 }
@@ -539,6 +566,9 @@ fn rule_message(spec: &RuleSpec) -> RuleMessage {
     ];
     if let Some(mark) = spec.fwmark {
         attributes.push(RuleAttribute::FwMark(mark));
+    }
+    if let Some(range) = spec.uid_range {
+        attributes.push(RuleAttribute::UidRange(range));
     }
     if let Some(prefixlen) = spec.suppress_prefixlen {
         attributes.push(RuleAttribute::SuppressPrefixLen(prefixlen));
@@ -584,14 +614,20 @@ fn ignore_missing(result: io::Result<()>) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{BypassMark, Priority};
+    use crate::protocol::Priority;
 
-    fn specs() -> [RuleSpec; 6] {
+    fn specs_with(bypass: BypassSelector, fwmark: BypassMark) -> [RuleSpec; 6] {
         rule_specs(
             Priorities::from_base(Priority::new(1000).expect("valid")).expect("valid"),
             TableId::new(520).expect("valid"),
-            BypassMark::new(7).expect("valid"),
+            bypass,
+            fwmark,
         )
+    }
+
+    fn specs() -> [RuleSpec; 6] {
+        let fwmark = BypassMark::new(7).expect("valid");
+        specs_with(BypassSelector::Fwmark(fwmark), fwmark)
     }
 
     #[test]
@@ -604,20 +640,77 @@ mod tests {
             assert_eq!(tiers[0].priority, 1000);
             assert_eq!(tiers[0].table, MAIN_TABLE);
             assert_eq!(tiers[0].fwmark, Some(7));
+            assert_eq!(tiers[0].uid_range, None);
             assert_eq!(tiers[1].priority, 1001);
             assert_eq!(tiers[1].table, MAIN_TABLE);
             assert_eq!(tiers[1].suppress_prefixlen, Some(0));
+            assert_eq!(tiers[1].uid_range, None);
             assert_eq!(tiers[2].priority, 1002);
             assert_eq!(tiers[2].table, 520);
+            assert_eq!(tiers[2].uid_range, None);
+        }
+    }
+
+    #[test]
+    fn uid_range_selector_replaces_high_tier_fwmark() {
+        let fwmark = BypassMark::new(7).expect("valid");
+        let bypass = BypassSelector::uid_range(1000, 1999).expect("valid uid range");
+        let all = specs_with(bypass, fwmark);
+        for spec in &all {
+            if spec.priority == 1000 {
+                assert_eq!(spec.table, MAIN_TABLE);
+                assert_eq!(spec.fwmark, None);
+                assert_eq!(
+                    spec.uid_range,
+                    Some(RuleUidRange {
+                        start: 1000,
+                        end: 1999,
+                    })
+                );
+            } else {
+                assert_eq!(spec.fwmark, None);
+                assert_eq!(spec.uid_range, None);
+            }
+        }
+    }
+
+    #[test]
+    fn cgroup_v2_selector_uses_request_fwmark_for_high_tier() {
+        let fwmark = BypassMark::new(0x00c0_ffee).expect("valid");
+        let bypass = BypassSelector::cgroup_v2(4242).expect("valid pid");
+        let all = specs_with(bypass, fwmark);
+        for spec in all.iter().filter(|spec| spec.priority == 1000) {
+            assert_eq!(spec.table, MAIN_TABLE);
+            assert_eq!(spec.fwmark, Some(0x00c0_ffee));
+            assert_eq!(spec.uid_range, None);
+        }
+        for spec in all.iter().filter(|spec| spec.priority != 1000) {
+            assert_eq!(spec.fwmark, None);
+            assert_eq!(spec.uid_range, None);
         }
     }
 
     #[test]
     fn rule_message_roundtrips_through_rule_spec() {
-        for spec in specs() {
-            let msg = rule_message(&spec);
-            assert_eq!(rule_spec(&msg), Some(spec));
+        let fwmark = BypassMark::new(7).expect("valid");
+        let selectors = [
+            BypassSelector::Fwmark(fwmark),
+            BypassSelector::uid_range(1000, 1999).expect("valid uid range"),
+            BypassSelector::cgroup_v2(4242).expect("valid pid"),
+        ];
+        for bypass in selectors {
+            for spec in specs_with(bypass, fwmark) {
+                let msg = rule_message(&spec);
+                assert_eq!(rule_spec(&msg), Some(spec), "selector {bypass}");
+            }
         }
+    }
+
+    #[test]
+    fn validate_selector_rejects_invalid_selector() {
+        let invalid = BypassSelector::UidRange { start: 9, end: 1 };
+        let err = validate_selector(invalid).expect_err("invalid selector");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

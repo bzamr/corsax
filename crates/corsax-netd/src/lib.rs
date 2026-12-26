@@ -1,9 +1,14 @@
 //! Hardened Linux privileged helper primitives for Corsax TUN mode.
 //!
-//! Phase 1 provides the strictly validated UDS IPC protocol, peer credential
-//! policy, strict `SCM_RIGHTS` fd passing, atomic state persistence, and a
-//! narrow system seam. Phase 2 plugs in the `tun-rs` device and netlink engine.
+//! The crate provides the strictly validated UDS IPC protocol, peer credential
+//! policy, strict `SCM_RIGHTS` fd passing, atomic state persistence, direct
+//! netlink policy management, cgroup v2 eBPF socket marking, and a narrow
+//! system seam.
 
+#[cfg(target_os = "linux")]
+pub mod bpf;
+#[cfg(target_os = "linux")]
+pub mod cgroup;
 pub mod fdpass;
 #[cfg(target_os = "linux")]
 pub mod linux;
@@ -23,9 +28,9 @@ pub use peercred::{AllowedPeers, PeerCred, PeerCredError, check_peer_cred};
 #[cfg(target_os = "linux")]
 pub use protocol::ensure_no_trailing_bytes;
 pub use protocol::{
-    BypassMark, IfName, Ipv4Prefix, MAGIC, MIN_PRIORITY, POLICY_TIERS, PrefixLen, Priorities,
-    Priority, ProtocolError, REQUEST_LEN, RESPONSE_LEN, Request, RequestCommand, Response,
-    ResponseErrorCode, TableId, VERSION, ValidationError, read_frame, write_frame,
+    BypassMark, BypassSelector, IfName, Ipv4Prefix, MAGIC, MIN_PRIORITY, POLICY_TIERS, PrefixLen,
+    Priorities, Priority, ProtocolError, REQUEST_LEN, RESPONSE_LEN, Request, RequestCommand,
+    Response, ResponseErrorCode, TableId, VERSION, ValidationError, read_frame, write_frame,
 };
 pub use state::{
     DEFAULT_STATE_PATH, StateError, StateRecord, TeardownPolicy, read_state, remove_state,

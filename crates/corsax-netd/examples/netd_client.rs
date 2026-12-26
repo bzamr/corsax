@@ -15,11 +15,18 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use corsax_netd::{
-    BypassMark, IfName, Ipv4Prefix, Priorities, Priority, Request, RequestCommand, Response,
-    ResponseErrorCode, TableId, recv_fd,
+    BypassMark, BypassSelector, IfName, Ipv4Prefix, Priorities, Priority, Request, RequestCommand,
+    Response, ResponseErrorCode, TableId, recv_fd,
 };
 
 const DEFAULT_SOCKET: &str = "/run/corsax-netd/netd.sock";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectorArg {
+    Fwmark,
+    UidRange,
+    CgroupV2,
+}
 
 struct ClientArgs {
     socket: String,
@@ -29,6 +36,10 @@ struct ClientArgs {
     ifname: String,
     tun_addr: Ipv4Addr,
     tun_len: u8,
+    selector: SelectorArg,
+    uid_start: u32,
+    uid_end: u32,
+    plugin_pid: u32,
     expect_error: Option<ResponseErrorCode>,
     bad_request: bool,
     trailing: bool,
@@ -46,6 +57,10 @@ impl ClientArgs {
             ifname: "corsax0".to_owned(),
             tun_addr: Ipv4Addr::new(10, 20, 30, 1),
             tun_len: 24,
+            selector: SelectorArg::Fwmark,
+            uid_start: 1000,
+            uid_end: 1999,
+            plugin_pid: 0,
             expect_error: None,
             bad_request: false,
             trailing: false,
@@ -62,6 +77,17 @@ impl ClientArgs {
                 "--priority" => cfg.priority = parse_u32(&value()?)?,
                 "--fwmark" => cfg.fwmark = parse_u32(&value()?)?,
                 "--ifname" => cfg.ifname = value()?,
+                "--selector" => {
+                    cfg.selector = match value()?.as_str() {
+                        "fwmark" => SelectorArg::Fwmark,
+                        "uidrange" | "uid_range" | "uid-range" => SelectorArg::UidRange,
+                        "cgroup_v2" | "cgroup-v2" | "cgroup" => SelectorArg::CgroupV2,
+                        other => return Err(format!("unknown selector {other:?}")),
+                    };
+                }
+                "--uid-start" => cfg.uid_start = parse_u32(&value()?)?,
+                "--uid-end" => cfg.uid_end = parse_u32(&value()?)?,
+                "--plugin-pid" => cfg.plugin_pid = parse_u32(&value()?)?,
                 "--tun-prefix" => {
                     let raw = value()?;
                     let (addr, len) = raw
@@ -97,13 +123,22 @@ impl ClientArgs {
                         "usage: netd_client [--socket PATH] [--table ID] \
                          [--priority BASE] [--fwmark MARK] [--ifname NAME] \
                          [--tun-prefix ADDR/LEN] \
+                         [--selector fwmark|uidrange|cgroup_v2] \
+                         [--uid-start UID --uid-end UID] [--plugin-pid PID] \
                          [--expect-error CODE] [--bad-request] [--trailing] \
-                         [--stall-ms MS]"
+                         [--stall-ms MS]\n\
+                         (--selector cgroup_v2 requires --plugin-pid; \
+                         defaults: socket /run/corsax-netd/netd.sock, \
+                         table 520, priority 1000, fwmark 0x00c0ffee, \
+                         ifname corsax0, tun-prefix 10.20.30.1/24)"
                     );
                     return Err(String::new());
                 }
                 other => return Err(format!("unknown argument {other:?}")),
             }
+        }
+        if cfg.selector == SelectorArg::CgroupV2 && cfg.plugin_pid == 0 {
+            return Err("--selector cgroup_v2 requires --plugin-pid".to_owned());
         }
         Ok(cfg)
     }
@@ -128,23 +163,34 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
 
+    let mark = BypassMark::new(cfg.fwmark).map_err(|err| err.to_string())?;
+    let bypass = match cfg.selector {
+        SelectorArg::Fwmark => BypassSelector::Fwmark(mark),
+        SelectorArg::UidRange => {
+            BypassSelector::uid_range(cfg.uid_start, cfg.uid_end).map_err(|err| err.to_string())?
+        }
+        SelectorArg::CgroupV2 => {
+            BypassSelector::cgroup_v2(cfg.plugin_pid).map_err(|err| err.to_string())?
+        }
+    };
     let request = Request {
         command: RequestCommand::CreateTun,
         table_id: TableId::new(cfg.table).map_err(|err| err.to_string())?,
-        bypass_mark: BypassMark::new(cfg.fwmark).map_err(|err| err.to_string())?,
+        bypass_mark: mark,
         ifname: IfName::new(&cfg.ifname).map_err(|err| err.to_string())?,
         priorities: Priorities::from_base(
             Priority::new(cfg.priority).map_err(|err| err.to_string())?,
         )
         .map_err(|err| err.to_string())?,
         tun_prefix: Ipv4Prefix::new(cfg.tun_addr, cfg.tun_len).map_err(|err| err.to_string())?,
+        bypass,
     };
 
     if cfg.bad_request {
         let mut frame = Vec::new();
         frame.extend_from_slice(&(corsax_netd::REQUEST_LEN as u32).to_le_bytes());
         let mut payload = request.encode();
-        payload[11] = 0x01; // Nonzero reserved byte.
+        payload[29] = 0x01; // Nonzero reserved byte.
         frame.extend_from_slice(&payload);
         stream.write_all(&frame).map_err(|err| err.to_string())?;
     } else {
@@ -180,19 +226,21 @@ fn run() -> Result<(), String> {
     }
     let p = request.priorities;
     println!(
-        "READY ifname={} table={} priorities={}/{}/{} fwmark={} fd={} json={}",
+        "READY ifname={} table={} priorities={}/{}/{} fwmark={} selector={} fd={} json={}",
         request.ifname,
         request.table_id,
         p.high,
         p.mid,
         p.low,
         request.bypass_mark,
+        request.bypass,
         tun_fd.as_raw_fd(),
         serde_json::json!({
             "ifname": request.ifname.as_str(),
             "table": request.table_id.get(),
             "priorities": [p.high.get(), p.mid.get(), p.low.get()],
             "fwmark": request.bypass_mark.get(),
+            "bypass": serde_json::to_value(request.bypass).expect("serialize selector"),
             "fd": tun_fd.as_raw_fd(),
         })
     );
