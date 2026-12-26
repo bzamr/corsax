@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.7.0](https://github.com/bzamr/corsax/compare/9b3a993eea26e65e1458698fb2c02c06e460d76c..v0.7.0) - 2026-12-26
+#### Features
+- implement RouteMode enum and TUN device management features (#7) - ([9b3a993](https://github.com/bzamr/corsax/commit/9b3a993eea26e65e1458698fb2c02c06e460d76c)) - Amirreza
+
+- - -
+
 ## [v0.6.0](https://github.com/bzamr/corsax/compare/9dd229db2645a58235c6c39e81bacddf815d2268..v0.6.0) - 2026-12-26
 #### Features
 - implement least-privilege tun mode and network helper daemon (#6) - ([9dd229d](https://github.com/bzamr/corsax/commit/9dd229db2645a58235c6c39e81bacddf815d2268)) - Amirreza
