@@ -10,6 +10,7 @@ use nsh_core::element::desktop::{OpenChange, window as app_window};
 use nsh_core::prelude::*;
 use serde_json::{Map, Value};
 
+use crate::mode::RouteMode;
 use crate::platform;
 use crate::store::{AppStore, ConnectionAction};
 use crate::ui;
@@ -26,12 +27,15 @@ pub struct RootProps {
     /// means `{}`.
     #[prop(default)]
     pub config_json: Prop<Option<SharedString>>,
+    /// Routing mode for connections; defaults to `proxy_only`.
+    #[prop(default)]
+    pub mode: Prop<RouteMode>,
 }
 
 /// Builds the NSH root with an optional CLI-provided plugin folder.
 #[must_use]
 pub fn root_with_plugin(plugin_path: Option<PathBuf>) -> nsh_core::element::Root {
-    build_root(plugin_path, None)
+    build_root(plugin_path, None, RouteMode::ProxyOnly)
 }
 
 /// Builds the NSH root with a plugin folder and a `start` config object.
@@ -40,12 +44,33 @@ pub fn root_with_config(
     plugin_path: Option<PathBuf>,
     config: Map<String, Value>,
 ) -> nsh_core::element::Root {
-    build_root(plugin_path, Some(Value::Object(config).to_string()))
+    build_root(
+        plugin_path,
+        Some(Value::Object(config).to_string()),
+        RouteMode::ProxyOnly,
+    )
+}
+
+/// Builds the NSH root with a plugin folder and a routing mode.
+#[must_use]
+pub fn root_with_mode(plugin_path: Option<PathBuf>, mode: RouteMode) -> nsh_core::element::Root {
+    build_root(plugin_path, None, mode)
+}
+
+/// Builds the NSH root with a plugin folder, `start` config, and routing mode.
+#[must_use]
+pub fn root_with_config_and_mode(
+    plugin_path: Option<PathBuf>,
+    config: Map<String, Value>,
+    mode: RouteMode,
+) -> nsh_core::element::Root {
+    build_root(plugin_path, Some(Value::Object(config).to_string()), mode)
 }
 
 fn build_root(
     plugin_path: Option<PathBuf>,
     config_json: Option<String>,
+    mode: RouteMode,
 ) -> nsh_core::element::Root {
     nsh_core::element::Root::new::<Root>(move || RootProps {
         plugin_path: plugin_path
@@ -56,6 +81,7 @@ fn build_root(
             .as_ref()
             .map(|json| SharedString::from(json.clone()))
             .into(),
+        mode: mode.into(),
     })
 }
 
@@ -70,9 +96,12 @@ pub fn Root(props: RootProps) -> impl IntoElement {
         .config_json
         .get_untracked()
         .map(|json| parse_config_json(json.as_str()));
-    let store = match config {
-        Some(config) => AppStore::new_with_config(plugin_path, config),
-        None => AppStore::new(plugin_path),
+    let mode = props.mode.get_untracked();
+    let store = match (config, mode) {
+        (Some(config), RouteMode::ProxyOnly) => AppStore::new_with_config(plugin_path, config),
+        (None, RouteMode::ProxyOnly) => AppStore::new(plugin_path),
+        (Some(config), mode) => AppStore::new_with_config_and_mode(plugin_path, config, mode),
+        (None, mode) => AppStore::new_with_mode(plugin_path, mode),
     };
     store.start_polling();
     platform::configure();

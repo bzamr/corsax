@@ -9,6 +9,7 @@ use nsh_core::prelude::*;
 use serde_json::{Map, Value};
 
 use crate::connection::{Command, ConnectionStatus, WorkerEvent, WorkerHandle};
+use crate::mode::RouteMode;
 
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -42,6 +43,26 @@ impl AppStore {
         config: Map<String, Value>,
     ) -> Self {
         Self::from_worker(WorkerHandle::spawn_with_config(plugin_path, config))
+    }
+
+    pub(crate) fn new_with_mode(plugin_path: Option<PathBuf>, mode: RouteMode) -> Self {
+        Self::from_worker(WorkerHandle::spawn_with_config_and_mode(
+            plugin_path,
+            Map::new(),
+            mode,
+        ))
+    }
+
+    pub(crate) fn new_with_config_and_mode(
+        plugin_path: Option<PathBuf>,
+        config: Map<String, Value>,
+        mode: RouteMode,
+    ) -> Self {
+        Self::from_worker(WorkerHandle::spawn_with_config_and_mode(
+            plugin_path,
+            config,
+            mode,
+        ))
     }
 
     fn from_worker(worker: WorkerHandle) -> Self {
