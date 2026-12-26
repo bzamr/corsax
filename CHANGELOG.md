@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.6.0](https://github.com/bzamr/corsax/compare/9dd229db2645a58235c6c39e81bacddf815d2268..v0.6.0) - 2026-12-26
+#### Features
+- implement least-privilege tun mode and network helper daemon (#6) - ([9dd229d](https://github.com/bzamr/corsax/commit/9dd229db2645a58235c6c39e81bacddf815d2268)) - Amirreza
+
+- - -
+
 ## [v0.5.0](https://github.com/bzamr/corsax/compare/d120aac7950d107fe35f74c433c625cb2b676bf6..v0.5.0) - 2026-12-25
 #### Features
 - add --config JSON input for plugin start params (#5) - ([d120aac](https://github.com/bzamr/corsax/commit/d120aac7950d107fe35f74c433c625cb2b676bf6)) - Amirreza
