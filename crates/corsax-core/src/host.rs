@@ -114,6 +114,24 @@ impl PluginHost {
         &self.entrypoint
     }
 
+    /// Returns the OS process id of the launched plugin, if any.
+    ///
+    /// Returns `None` before [`PluginHost::launch`] succeeds and after
+    /// [`PluginHost::stop`] removes the launched runtime.
+    ///
+    /// # Panics
+    /// Panics if the plugin child process lock was poisoned by another thread.
+    #[must_use]
+    pub fn pid(&self) -> Option<u32> {
+        self.runtime.as_ref().map(|runtime| {
+            runtime
+                .child
+                .lock()
+                .expect("plugin child lock poisoned")
+                .id()
+        })
+    }
+
     /// Returns the current Host-side lifecycle state.
     pub fn state(&self) -> PluginState {
         self.shared.state()

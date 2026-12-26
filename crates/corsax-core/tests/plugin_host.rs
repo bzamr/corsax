@@ -399,6 +399,30 @@ fn end_to_end_lifecycle() {
 }
 
 #[test]
+fn pid_tracks_the_launched_plugin_process() {
+    let _ = logs();
+    let fixture = PluginFixture::dummy(Some(json!({
+        "pid_file": "dummy.pid",
+        "socket_path_file": "socket.path",
+    })));
+
+    let mut host = PluginHost::load(fixture.path()).expect("load plugin");
+    assert_eq!(host.pid(), None, "unlaunched host has no plugin pid");
+
+    host.launch().expect("launch plugin");
+    let pid = host.pid().expect("launched host exposes its pid");
+    let file_pid: u32 = read_trimmed(&fixture.path().join("dummy.pid"))
+        .parse()
+        .expect("pid file contains a number");
+    assert_eq!(pid, file_pid, "reported pid must match the child process");
+    assert!(process_exists(pid), "reported plugin process must be alive");
+
+    host.stop().expect("stop plugin");
+    assert_eq!(host.pid(), None, "stopped host has no plugin pid");
+    assert!(!process_exists(file_pid), "plugin process must be reaped");
+}
+
+#[test]
 fn sdk_version_mismatch_transitions_to_error() {
     let _ = logs();
     let fixture = PluginFixture::dummy(Some(json!({
