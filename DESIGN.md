@@ -13,6 +13,11 @@ The screen is a small utility window with one primary action and a textual
 status. It deliberately has no plugin selector, log panel, settings, themes
 screen, speedometer, or VPN data-plane controls.
 
+Routing mode is chosen at launch with `--mode` (`proxy_only` by default, or
+`tun`) rather than in the window or tray. `proxy_only` uses only the plugin's
+local SOCKS5 endpoint and never contacts `corsax-netd`; `tun` requires
+`corsax-netd` and the unprivileged TUN → SOCKS5 data plane to be available.
+
 ## Ownership and interaction
 
 - `AppStore` owns connection status, pending operations, window visibility, and
