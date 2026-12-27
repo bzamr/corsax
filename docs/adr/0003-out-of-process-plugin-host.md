@@ -16,7 +16,11 @@ Every VPN backend runs as a separate out-of-process executable. On Linux desktop
 
 The shared `corsax-plugin-sdk` crate is licensed MIT OR Apache-2.0 and defines only the manifest struct and JSON-RPC 2.0 wire types, with no Host dependencies.
 
-The control plane uses full JSON-RPC 2.0 via an existing package over Unix Domain Sockets (UDS) on Unix platforms (Linux, macOS, Android, and iOS where supported). Windows will use Named Pipes behind the same transport abstraction later.
+The control plane uses full JSON-RPC 2.0 over Unix Domain Sockets (UDS) on Linux
+desktop and macOS. Android uses an Android `Messenger` instead, carrying one
+JSON-RPC 2.0 envelope per message as specified in [ADR-0005](0005-android-vpn-service-and-plugin-apk.md).
+Windows will use Named Pipes behind the same transport abstraction later; iOS
+is a future platform.
 
 The data plane is separate: each active plugin exposes one local SOCKS5 endpoint at `127.0.0.1:<port>`. User traffic never flows over JSON-RPC.
 
@@ -24,7 +28,7 @@ The MVP contract consists of four requests (`hello`, `start`, `stop`, and `statu
 
 The MVP uses simple hand-written forms for its VPN backends; a dynamic `config_schema` UI engine is out of scope. Ed25519 signature verification through `manifest.sig` is also deferred.
 
-The folder-based child-process loader targets Linux desktop in the MVP. Mobile plugin packaging for Android and iOS will be addressed by a separate future ADR.
+The folder-based child-process loader targets Linux desktop in the MVP. Android plugin packaging, separate-APK binding, and `VpnService` integration are covered by [ADR-0005](0005-android-vpn-service-and-plugin-apk.md); iOS plugin packaging remains a future item.
 
 ## Alternatives Considered
 

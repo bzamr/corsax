@@ -6,9 +6,8 @@ The user selects an installed plugin, chooses Proxy or TUN mode, connects or
 disconnects it, sees the current connection state, and can leave the window
 closed while the connection stays alive. The Linux desktop is the primary tray
 target; the same NSH window shares the desktop interaction model on macOS and
-Windows. Android keeps the window and connection code compilable, but has no
-tray adapter in this PR. Android's later background equivalent is a
-foreground-service notification.
+Windows. Android uses the shared window model but has no tray adapter yet; its
+future background equivalent is a foreground-service notification.
 
 The screen remains a small utility window with one primary action, a compact
 plugin picker, compact **Install Plugin** and **Import Config** actions, a mode

@@ -34,10 +34,14 @@ half of [ADR-0004](../../docs/adr/0004-least-privilege-cross-platform-tun-mode.m
 
 Out of scope for this crate and MVP (per ADR-0004): packet parsing, TLS,
 plugins, DNS configuration (`/etc/resolv.conf`, `systemd-resolved`), legacy
-cgroup v1 / `net_cls`, `/32` host-route bypasses, D-Bus/polkit packaging,
-Windows support, and an enabled strict kill switch. The future strict
-kill-switch seam exists as `TeardownPolicy::PreserveBlockRules` but is not
-enabled; every MVP session records and uses `TeardownPolicy::CleanAll`.
+cgroup v1 / `net_cls`, `/32` host-route bypasses, Windows support, and an
+enabled strict kill switch. The future strict kill-switch seam exists as
+`TeardownPolicy::PreserveBlockRules` but is not enabled; every MVP session
+records and uses `TeardownPolicy::CleanAll`. A one-click `pkexec`/polkit helper
+installer is implemented: the desktop app stages `install-helper.sh`, the
+systemd unit, and the daemon binary, then runs the script through `pkexec` (see
+[INSTALL.md](INSTALL.md)). D-Bus/polkit packaging as separate system
+integration remains deferred.
 
 ## Crate layout
 
