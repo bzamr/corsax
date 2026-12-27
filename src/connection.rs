@@ -13,7 +13,11 @@ use std::time::Duration;
 use corsax_core::{PluginHost, PluginState, StartParams};
 use serde_json::{Map, Value};
 
+#[cfg(unix)]
+use crate::config::load_config_for_plugin;
 use crate::mode::RouteMode;
+use crate::netd::{ConnectionError, NetdConnectionError};
+use crate::state::{PersistedState, save_state};
 #[cfg(all(test, target_os = "linux"))]
 use crate::tunnel::ForwarderStart;
 #[cfg(all(unix, target_os = "linux"))]
@@ -43,10 +47,15 @@ impl ConnectionStatus {
 }
 
 /// A command sent from the UI thread to the plugin worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Command {
     Connect,
     Disconnect,
+    SelectPlugin {
+        plugin_id: String,
+        plugin_path: PathBuf,
+    },
+    SetMode(RouteMode),
     Quit,
 }
 
@@ -56,6 +65,7 @@ pub(crate) enum WorkerEvent {
     Status {
         status: ConnectionStatus,
         detail: Option<String>,
+        netd_connection: Option<NetdConnectionError>,
     },
     QuitComplete,
 }
@@ -67,13 +77,60 @@ pub(crate) struct WorkerHandle {
     thread: Option<JoinHandle<()>>,
 }
 
+/// Options shared by the root store and the connection worker.
+pub(crate) struct WorkerOptions {
+    pub(crate) plugin_path: Option<PathBuf>,
+    pub(crate) config: Option<Map<String, Value>>,
+    pub(crate) mode: RouteMode,
+    /// Optional socket path override used by isolated tests and embedders.
+    pub(crate) netd_socket: Option<PathBuf>,
+    pub(crate) state_path: Option<PathBuf>,
+    /// Directory used by the root store to populate the plugin picker.
+    pub(crate) discovery_root: Option<PathBuf>,
+    /// Persisted or initially selected manifest id.
+    pub(crate) selected_plugin_id: Option<String>,
+    /// Fixed development plugin path; it wins over picker commands.
+    pub(crate) plugin_override: Option<PathBuf>,
+    /// Explicit CLI mode; it wins over picker commands and persisted state.
+    pub(crate) mode_override: Option<RouteMode>,
+}
+
 /// Fixed per-worker settings shared by production and test constructors.
 struct WorkerSettings {
     plugin_path: Option<PathBuf>,
-    config: Map<String, Value>,
+    config: Option<Map<String, Value>>,
+    state_path: Option<PathBuf>,
     mode: RouteMode,
+    netd_socket: Option<PathBuf>,
+    selected_plugin_id: Option<String>,
+    plugin_override: Option<PathBuf>,
+    mode_override: Option<RouteMode>,
     #[cfg(all(test, target_os = "linux"))]
     test_net: Option<TestNetwork>,
+}
+
+impl WorkerSettings {
+    fn from_options(options: WorkerOptions) -> Self {
+        // Discovery belongs to the root store, not the connection worker.
+        let _discovery_root = options.discovery_root;
+        let mode = options.mode_override.unwrap_or(options.mode);
+        Self {
+            plugin_path: options.plugin_path,
+            config: options.config,
+            state_path: options.state_path,
+            mode,
+            netd_socket: options.netd_socket,
+            selected_plugin_id: options.selected_plugin_id,
+            plugin_override: options.plugin_override,
+            mode_override: options.mode_override,
+            #[cfg(all(test, target_os = "linux"))]
+            test_net: None,
+        }
+    }
+
+    fn effective_mode(&self) -> RouteMode {
+        self.mode_override.unwrap_or(self.mode)
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -83,29 +140,8 @@ struct TestNetwork {
 }
 
 impl WorkerHandle {
-    pub(crate) fn spawn(plugin_path: Option<PathBuf>) -> Self {
-        Self::spawn_with_config_and_mode(plugin_path, Map::new(), RouteMode::ProxyOnly)
-    }
-
-    pub(crate) fn spawn_with_config(
-        plugin_path: Option<PathBuf>,
-        config: Map<String, Value>,
-    ) -> Self {
-        Self::spawn_with_config_and_mode(plugin_path, config, RouteMode::ProxyOnly)
-    }
-
-    pub(crate) fn spawn_with_config_and_mode(
-        plugin_path: Option<PathBuf>,
-        config: Map<String, Value>,
-        mode: RouteMode,
-    ) -> Self {
-        Self::spawn_settings(WorkerSettings {
-            plugin_path,
-            config,
-            mode,
-            #[cfg(all(test, target_os = "linux"))]
-            test_net: None,
-        })
+    pub(crate) fn spawn_with_options(options: WorkerOptions) -> Self {
+        Self::spawn_settings(WorkerSettings::from_options(options))
     }
 
     #[cfg(all(test, target_os = "linux"))]
@@ -116,15 +152,22 @@ impl WorkerHandle {
         netd_socket: PathBuf,
         forwarder_start: Option<ForwarderStart>,
     ) -> Self {
-        Self::spawn_settings(WorkerSettings {
+        let mut settings = WorkerSettings::from_options(WorkerOptions {
             plugin_path,
-            config,
+            config: Some(config),
             mode,
-            test_net: Some(TestNetwork {
-                netd_socket,
-                forwarder_start,
-            }),
-        })
+            netd_socket: None,
+            state_path: None,
+            discovery_root: None,
+            selected_plugin_id: None,
+            plugin_override: None,
+            mode_override: None,
+        });
+        settings.test_net = Some(TestNetwork {
+            netd_socket,
+            forwarder_start,
+        });
+        Self::spawn_settings(settings)
     }
 
     fn spawn_settings(settings: WorkerSettings) -> Self {
@@ -140,6 +183,7 @@ impl WorkerHandle {
                 let _ = event_sender.send(WorkerEvent::Status {
                     status: ConnectionStatus::Error,
                     detail: Some(format!("failed to spawn connection worker: {error}")),
+                    netd_connection: None,
                 });
                 None
             }
@@ -241,7 +285,9 @@ fn handle_command(
                 send_status(
                     events,
                     ConnectionStatus::Error,
-                    Some(format!("could not clear the previous connection: {error}")),
+                    Some(ConnectionError::message(format!(
+                        "could not clear the previous connection: {error}"
+                    ))),
                 );
                 return false;
             }
@@ -252,7 +298,7 @@ fn handle_command(
                     tracing::info!(
                         target: "corsax",
                         socks5_addr = %socks5_addr,
-                        mode = %settings.mode,
+                        mode = %settings.effective_mode(),
                         "plugin connected"
                     );
                 }
@@ -269,25 +315,70 @@ fn handle_command(
             }
             Err(error) => {
                 tracing::error!(target: "corsax", "plugin disconnect failed: {error}");
-                send_status(events, ConnectionStatus::Error, Some(error));
+                send_status(
+                    events,
+                    ConnectionStatus::Error,
+                    Some(ConnectionError::message(error)),
+                );
             }
         },
+        Command::SelectPlugin {
+            plugin_id,
+            plugin_path,
+        } => {
+            if settings.plugin_override.is_some() {
+                tracing::warn!(target: "corsax", "ignoring plugin selection while a development override is active");
+                return false;
+            }
+            settings.plugin_path = Some(plugin_path);
+            settings.selected_plugin_id = Some(plugin_id);
+            persist_last_used(settings);
+        }
+        Command::SetMode(mode) => {
+            if settings.mode_override.is_some() {
+                tracing::warn!(target: "corsax", "ignoring mode selection while --mode is explicit");
+                return false;
+            }
+            settings.mode = mode;
+            persist_last_used(settings);
+        }
         Command::Quit => return true,
     }
     false
 }
 
-fn send_status(events: &Sender<WorkerEvent>, status: ConnectionStatus, detail: Option<String>) {
-    let _ = events.send(WorkerEvent::Status { status, detail });
+fn send_status(
+    events: &Sender<WorkerEvent>,
+    status: ConnectionStatus,
+    error: Option<ConnectionError>,
+) {
+    let (detail, netd_connection) = match error {
+        Some(ConnectionError {
+            detail,
+            netd_connection,
+        }) => (Some(detail), netd_connection),
+        None => (None, None),
+    };
+    let _ = events.send(WorkerEvent::Status {
+        status,
+        detail,
+        netd_connection,
+    });
 }
 
 #[cfg(unix)]
-fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), String> {
+fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), ConnectionError> {
     let path = settings
-        .plugin_path
-        .as_ref()
-        .ok_or_else(|| "no plugin configured; pass --plugin <path>".to_owned())?;
-    let mut host = PluginHost::load(path).map_err(|error| error.to_string())?;
+        .plugin_override
+        .clone()
+        .or_else(|| settings.plugin_path.clone())
+        .ok_or_else(|| {
+            "no plugin configured; install a plugin or pass --plugin <path>".to_owned()
+        })?;
+    let mut host = PluginHost::load(&path).map_err(|error| error.to_string())?;
+    let plugin_id = host.manifest().id.clone();
+    let config = load_config_for_plugin(host.plugin_dir(), settings.config.as_ref())?;
+    let mode = settings.effective_mode();
     if let Err(error) = host.launch() {
         let detail = error.to_string();
         if let Err(cleanup_error) = stop_host_value(host) {
@@ -296,12 +387,10 @@ fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), 
                 "plugin cleanup after launch failure failed: {cleanup_error}"
             );
         }
-        return Err(detail);
+        return Err(ConnectionError::message(detail));
     }
-    let start_params = StartParams {
-        config: settings.config.clone(),
-    };
-    match settings.mode {
+    let start_params = StartParams { config };
+    let (connection, socks5_addr) = match mode {
         RouteMode::ProxyOnly => {
             let result = match host.start(start_params) {
                 Ok(result) => result,
@@ -313,25 +402,45 @@ fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), 
                             "plugin cleanup after start failure failed: {cleanup_error}"
                         );
                     }
-                    return Err(detail);
+                    return Err(ConnectionError::message(detail));
                 }
             };
             #[cfg(target_os = "linux")]
             let connection = ActiveConnection { host, tunnel: None };
             #[cfg(not(target_os = "linux"))]
             let connection = ActiveConnection { host };
-            Ok((connection, result.socks5_addr))
+            (connection, result.socks5_addr)
         }
-        RouteMode::Tun => start_tun_connection(host, start_params, settings),
+        RouteMode::Tun => start_tun_connection(host, start_params, settings)?,
+    };
+    settings.selected_plugin_id = Some(plugin_id);
+    persist_last_used(settings);
+    Ok((connection, socks5_addr))
+}
+
+fn persist_last_used(settings: &WorkerSettings) {
+    let Some(path) = settings.state_path.as_deref() else {
+        return;
+    };
+    let state = PersistedState::new(
+        settings.selected_plugin_id.clone(),
+        settings.effective_mode(),
+    );
+    if let Err(error) = save_state(path, &state) {
+        tracing::warn!(target: "corsax", "could not persist last-used state: {error}");
     }
 }
 
 #[cfg(not(unix))]
-fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), String> {
-    if settings.mode == RouteMode::Tun {
-        return Err("TUN mode is only supported on Linux with corsax-netd".to_owned());
+fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), ConnectionError> {
+    if settings.effective_mode() == RouteMode::Tun {
+        return Err(ConnectionError::message(
+            "TUN mode is only supported on Linux with corsax-netd",
+        ));
     }
-    Err("the out-of-process plugin host requires a Unix platform".to_owned())
+    Err(ConnectionError::message(
+        "the out-of-process plugin host requires a Unix platform",
+    ))
 }
 
 #[cfg(all(target_os = "linux", test))]
@@ -339,11 +448,13 @@ fn connect_tun(
     host: &mut Host,
     start_params: StartParams,
     settings: &mut WorkerSettings,
-) -> Result<(TunnelSession, String), String> {
-    let socket_path = settings.test_net.as_ref().map_or_else(
-        || PathBuf::from(DEFAULT_NETD_SOCKET),
-        |test_net| test_net.netd_socket.clone(),
-    );
+) -> Result<(TunnelSession, String), ConnectionError> {
+    let socket_path = settings
+        .test_net
+        .as_ref()
+        .map(|test_net| test_net.netd_socket.clone())
+        .or_else(|| settings.netd_socket.clone())
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_NETD_SOCKET));
     let forwarder_start = settings
         .test_net
         .as_mut()
@@ -358,13 +469,13 @@ fn connect_tun(
 fn connect_tun(
     host: &mut Host,
     start_params: StartParams,
-    _settings: &mut WorkerSettings,
-) -> Result<(TunnelSession, String), String> {
-    TunnelSession::connect_at(
-        host,
-        start_params,
-        std::path::Path::new(DEFAULT_NETD_SOCKET),
-    )
+    settings: &mut WorkerSettings,
+) -> Result<(TunnelSession, String), ConnectionError> {
+    let socket_path = settings
+        .netd_socket
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_NETD_SOCKET));
+    TunnelSession::connect_at(host, start_params, &socket_path)
 }
 
 #[cfg(target_os = "linux")]
@@ -372,7 +483,7 @@ fn start_tun_connection(
     mut host: Host,
     start_params: StartParams,
     settings: &mut WorkerSettings,
-) -> Result<(ActiveConnection, String), String> {
+) -> Result<(ActiveConnection, String), ConnectionError> {
     match connect_tun(&mut host, start_params, settings) {
         Ok((tunnel, socks5_addr)) => Ok((
             ActiveConnection {
@@ -398,7 +509,7 @@ fn start_tun_connection(
     host: Host,
     _start_params: StartParams,
     _settings: &mut WorkerSettings,
-) -> Result<(ActiveConnection, String), String> {
+) -> Result<(ActiveConnection, String), ConnectionError> {
     let detail = "TUN mode is only supported on Linux with corsax-netd".to_owned();
     if let Err(cleanup_error) = stop_host_value(host) {
         tracing::warn!(
@@ -406,7 +517,7 @@ fn start_tun_connection(
             "plugin cleanup after TUN failure failed: {cleanup_error}"
         );
     }
-    Err(detail)
+    Err(ConnectionError::message(detail))
 }
 
 #[cfg(unix)]
@@ -458,7 +569,11 @@ fn monitor_connection(active: &mut Option<ActiveConnection>, events: &Sender<Wor
         tracing::warn!(target: "corsax", "plugin error cleanup failed: {error}");
     }
     tracing::error!(target: "corsax", "{detail}");
-    send_status(events, ConnectionStatus::Error, Some(detail));
+    send_status(
+        events,
+        ConnectionStatus::Error,
+        Some(ConnectionError::message(detail)),
+    );
 }
 
 #[cfg(not(unix))]
@@ -493,5 +608,73 @@ mod tests {
         }
         assert!(quit_complete, "worker did not report quit completion");
         worker.join();
+    }
+
+    #[test]
+    fn status_event_preserves_netd_connection_kind() {
+        let (events, receiver) = mpsc::channel();
+        let error = ConnectionError::netd_connect(
+            std::path::Path::new("/tmp/missing-netd.sock"),
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing"),
+        );
+        send_status(&events, ConnectionStatus::Error, Some(error));
+
+        let event = receiver.try_recv().expect("status event");
+        match event {
+            WorkerEvent::Status {
+                detail,
+                netd_connection,
+                ..
+            } => {
+                assert!(
+                    detail
+                        .expect("error detail")
+                        .contains("corsax-netd is not running")
+                );
+                let structured = netd_connection.expect("structured netd error");
+                assert_eq!(structured.kind, std::io::ErrorKind::NotFound);
+                assert!(structured.is_unavailable());
+            }
+            WorkerEvent::QuitComplete => panic!("expected an error status"),
+        }
+    }
+
+    #[test]
+    fn explicit_overrides_reject_setting_commands() {
+        let (events, _events_receiver) = mpsc::channel();
+        let mut settings = WorkerSettings::from_options(WorkerOptions {
+            plugin_path: None,
+            config: None,
+            mode: RouteMode::ProxyOnly,
+            netd_socket: None,
+            state_path: None,
+            discovery_root: None,
+            selected_plugin_id: None,
+            plugin_override: Some(PathBuf::from("/tmp/development-plugin")),
+            mode_override: Some(RouteMode::Tun),
+        });
+        let mut active = None;
+
+        assert!(!handle_command(
+            Command::SetMode(RouteMode::ProxyOnly),
+            &mut settings,
+            &mut active,
+            &events,
+        ));
+        assert_eq!(settings.effective_mode(), RouteMode::Tun);
+        assert!(!handle_command(
+            Command::SelectPlugin {
+                plugin_id: "io.example.other".to_owned(),
+                plugin_path: PathBuf::from("/tmp/other-plugin"),
+            },
+            &mut settings,
+            &mut active,
+            &events,
+        ));
+        assert_eq!(settings.plugin_path, None);
+        assert_eq!(
+            settings.plugin_override,
+            Some(PathBuf::from("/tmp/development-plugin"))
+        );
     }
 }

@@ -80,7 +80,7 @@ the `CgroupV2` path still needs manual privileged verification.
 
 ### App `--mode` workflow
 
-The desktop CLI selects routing mode with `--mode proxy_only|tun` (the
+The desktop window and CLI select routing mode with `proxy_only` or `tun` (the
 `proxy-only` spelling is accepted for `proxy_only`); the default is
 `proxy_only`, and it never contacts `corsax-netd` or creates a TUN device. Tun
 mode is Linux-only and requires `corsax-netd` to be running at
@@ -96,8 +96,10 @@ the tunnel lifetime. Disconnect, Quit, plugin monitor errors, and tun setup
 failures stop the forwarder, close the netd stream (triggering netd teardown of
 TUN, rules, table routes, cgroup/BPF link, and state), and then stop the plugin;
 `kill -9` of the app closes the UDS stream automatically and produces the same
-teardown. Tun mode reports a clear error when netd is unavailable and does not
-silently fall back to `proxy_only`; non-Linux builds report tun mode as
+teardown. Tun mode reports `corsax-netd is not running` in the window when the
+socket is unavailable. It never falls back silently: an explicit **Use Proxy**
+action selects `proxy_only` and retries Connect, while an explicit `--mode`
+CLI lock keeps the fallback disabled. Non-Linux builds report tun mode as
 unsupported.
 
 System Proxy, Split Tunneling, Kill Switch, and DNS changes remain out of scope
@@ -112,7 +114,8 @@ mode to a temporary socket inode before an atomic `RENAME_NOREPLACE`. The
 
 - `--client-uid` authorizes that uid and chowns the socket owner to it, so the
   desktop user can connect to the `0660` socket in the single-user MVP.
-- `--client-gid` authorizes that gid and sets the socket group ownership.
+- `--client-gid` accepts a numeric gid or group name, authorizes effective or
+  supplementary group membership, and sets the socket group ownership.
 - With neither flag the socket stays `root:root` and only root is authorized.
 
 The root-owned parent directory prevents clients from unlinking or replacing
@@ -121,6 +124,8 @@ for the single-user MVP but gives that uid ownership of the socket inode (it
 can change its mode; `SO_PEERCRED` still rejects unauthorized peers) and does
 not scale to multiple uids. The group-ownership path (`root:<dedicated-group>`
 with `--client-gid`) remains the preferred policy for multi-user deployments.
-A failed chown logs a warning and continues for user-namespace test tolerance;
-on a normal host it leaves the socket root-owned and should be treated as a
-configuration error (the client would otherwise see `EACCES`).
+A named-group chown failure aborts startup rather than leaving a root-owned
+socket; numeric ids retain the user-namespace warning-and-continue behavior for
+isolated tests. Supplementary group lookup is size-bounded and fails closed, so
+a normal desktop user can use `usermod -aG corsax` after re-login without changing
+their primary group.

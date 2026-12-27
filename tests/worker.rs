@@ -4,6 +4,8 @@ mod common;
 
 // Include the private worker modules in this test crate so their shutdown API
 // can be exercised without making application-internal types public.
+#[path = "../src/config.rs"]
+mod config;
 #[path = "../src/connection.rs"]
 mod connection;
 #[cfg(target_os = "linux")]
@@ -11,20 +13,41 @@ mod connection;
 mod forwarder;
 #[path = "../src/mode.rs"]
 mod mode;
+#[path = "../src/netd.rs"]
+mod netd;
+#[path = "../src/state.rs"]
+mod state;
 #[cfg(target_os = "linux")]
 #[path = "../src/tunnel/mod.rs"]
 mod tunnel;
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{PluginFixture, read_trimmed};
-use connection::{Command, ConnectionStatus, WorkerEvent, WorkerHandle};
+use common::{PluginFixture, TestDir, read_trimmed};
+use connection::{Command, ConnectionStatus, WorkerEvent, WorkerHandle, WorkerOptions};
 use mode::RouteMode;
 use serde_json::{Value, json};
+
+fn spawn_worker(
+    plugin_path: Option<PathBuf>,
+    config: Option<serde_json::Map<String, Value>>,
+) -> WorkerHandle {
+    WorkerHandle::spawn_with_options(WorkerOptions {
+        plugin_path,
+        config,
+        mode: RouteMode::ProxyOnly,
+        netd_socket: None,
+        state_path: None,
+        discovery_root: None,
+        selected_plugin_id: None,
+        plugin_override: None,
+        mode_override: None,
+    })
+}
 
 fn wait_for_event(
     worker: &WorkerHandle,
@@ -62,6 +85,59 @@ fn wait_for_status(worker: &WorkerHandle, expected: ConnectionStatus) {
     }
 }
 
+fn wait_for_error_detail(worker: &WorkerHandle) -> String {
+    let event = wait_for_event(
+        worker,
+        |event| {
+            matches!(
+                event,
+                WorkerEvent::Status {
+                    status: ConnectionStatus::Error,
+                    ..
+                }
+            )
+        },
+        Duration::from_secs(15),
+    );
+    match event {
+        WorkerEvent::Status { detail, .. } => detail.unwrap_or_default(),
+        WorkerEvent::QuitComplete => panic!("expected an error status"),
+    }
+}
+
+fn plugin_id(fixture: &PluginFixture) -> String {
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(fixture.path().join("manifest.json")).expect("read test manifest"),
+    )
+    .expect("parse test manifest");
+    manifest["id"].as_str().expect("manifest id").to_owned()
+}
+
+fn wait_for_state(path: &Path, expected: &state::PersistedState) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let actual = state::load_state(path);
+        if actual == *expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "state did not become {expected:?}; last value was {actual:?}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn quit_worker(worker: &mut WorkerHandle) {
+    worker.send(Command::Quit).expect("send quit");
+    wait_for_event(
+        worker,
+        |event| matches!(event, WorkerEvent::QuitComplete),
+        Duration::from_secs(8),
+    );
+    worker.join();
+}
+
 fn process_exists(pid: u32) -> bool {
     ProcessCommand::new("kill")
         .args(["-0", &pid.to_string()])
@@ -78,7 +154,10 @@ fn quit_stops_plugin_and_removes_socket() {
         "pid_file": "dummy.pid",
         "socket_path_file": "socket.path",
     }));
-    let mut worker = WorkerHandle::spawn(Some(fixture.path().to_path_buf()));
+    let mut worker = spawn_worker(
+        Some(fixture.path().to_path_buf()),
+        Some(serde_json::Map::new()),
+    );
     worker.send(Command::Connect).expect("send connect");
     wait_for_status(&worker, ConnectionStatus::Connected);
     worker.send(Command::Disconnect).expect("send disconnect");
@@ -118,7 +197,7 @@ fn start_receives_configured_object() {
     .as_object()
     .expect("config object")
     .clone();
-    let mut worker = WorkerHandle::spawn_with_config(Some(fixture.path().to_path_buf()), config);
+    let mut worker = spawn_worker(Some(fixture.path().to_path_buf()), Some(config));
     worker.send(Command::Connect).expect("send connect");
     wait_for_status(&worker, ConnectionStatus::Connected);
 
@@ -148,7 +227,10 @@ fn start_receives_empty_object_by_default() {
     let fixture = PluginFixture::dummy(json!({
         "start_config_file": "start-config.json",
     }));
-    let mut worker = WorkerHandle::spawn(Some(fixture.path().to_path_buf()));
+    let mut worker = spawn_worker(
+        Some(fixture.path().to_path_buf()),
+        Some(serde_json::Map::new()),
+    );
     worker.send(Command::Connect).expect("send connect");
     wait_for_status(&worker, ConnectionStatus::Connected);
 
@@ -164,6 +246,169 @@ fn start_receives_empty_object_by_default() {
         Duration::from_secs(8),
     );
     worker.join();
+}
+
+#[test]
+fn connect_loads_automatic_config_and_persists_last_used_state() {
+    let fixture = PluginFixture::dummy(json!({
+        "start_config_file": "start-config.json",
+    }));
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(fixture.path().join("manifest.json")).expect("read test manifest"),
+    )
+    .expect("parse test manifest");
+    let plugin_id = manifest["id"].as_str().expect("manifest id").to_owned();
+    fs::write(
+        fixture.path().join("config.json"),
+        r#"{"source": "automatic"}"#,
+    )
+    .expect("write automatic config");
+    let state_path = fixture.path().join("state.json");
+
+    let mut worker = WorkerHandle::spawn_with_options(WorkerOptions {
+        plugin_path: Some(fixture.path().to_path_buf()),
+        config: None,
+        mode: RouteMode::ProxyOnly,
+        netd_socket: None,
+        state_path: Some(state_path.clone()),
+        discovery_root: None,
+        selected_plugin_id: None,
+        plugin_override: None,
+        mode_override: None,
+    });
+    worker.send(Command::Connect).expect("send connect");
+    wait_for_status(&worker, ConnectionStatus::Connected);
+
+    let received =
+        fs::read(fixture.path().join("start-config.json")).expect("read captured start config");
+    let received: Value = serde_json::from_slice(&received).expect("captured config is JSON");
+    assert_eq!(received, json!({"source": "automatic"}));
+    let persisted = state::load_state(&state_path);
+    assert_eq!(persisted.selected_plugin_id(), Some(plugin_id.as_str()));
+    assert_eq!(persisted.mode(), RouteMode::ProxyOnly);
+
+    worker.send(Command::Quit).expect("send quit");
+    wait_for_event(
+        &worker,
+        |event| matches!(event, WorkerEvent::QuitComplete),
+        Duration::from_secs(8),
+    );
+    worker.join();
+}
+
+#[test]
+fn select_plugin_loads_new_plugin_config_on_next_connect() {
+    let first = PluginFixture::dummy(json!({ "start_config_file": "start-config.json" }));
+    let second = PluginFixture::dummy(json!({ "start_config_file": "start-config.json" }));
+    let first_id = plugin_id(&first);
+    let second_id = plugin_id(&second);
+    let temp = TestDir::new();
+    fs::write(first.path().join("config.json"), r#"{"source":"first"}"#)
+        .expect("write first automatic config");
+    fs::write(second.path().join("config.json"), r#"{"source":"second"}"#)
+        .expect("write second automatic config");
+    let state_path = temp.path().join("state.json");
+
+    let mut worker = WorkerHandle::spawn_with_options(WorkerOptions {
+        plugin_path: Some(first.path().to_path_buf()),
+        config: None,
+        mode: RouteMode::ProxyOnly,
+        netd_socket: None,
+        state_path: Some(state_path.clone()),
+        discovery_root: None,
+        selected_plugin_id: Some(first_id),
+        plugin_override: None,
+        mode_override: None,
+    });
+    worker
+        .send(Command::SelectPlugin {
+            plugin_id: second_id.clone(),
+            plugin_path: second.path().to_path_buf(),
+        })
+        .expect("send plugin selection");
+    wait_for_state(
+        &state_path,
+        &state::PersistedState::new(Some(second_id.clone()), RouteMode::ProxyOnly),
+    );
+
+    worker.send(Command::Connect).expect("send connect");
+    wait_for_status(&worker, ConnectionStatus::Connected);
+    let received =
+        fs::read(second.path().join("start-config.json")).expect("read selected plugin config");
+    let received: Value = serde_json::from_slice(&received).expect("captured config is JSON");
+    assert_eq!(received, json!({ "source": "second" }));
+    assert!(
+        !first.path().join("start-config.json").exists(),
+        "the first plugin must not receive the second plugin's start"
+    );
+    quit_worker(&mut worker);
+}
+
+#[test]
+fn select_plugin_with_missing_config_sends_empty_object() {
+    let first = PluginFixture::dummy(json!({ "start_config_file": "start-config.json" }));
+    let second = PluginFixture::dummy(json!({ "start_config_file": "start-config.json" }));
+    let first_id = plugin_id(&first);
+    let second_id = plugin_id(&second);
+    fs::write(first.path().join("config.json"), r#"{"source":"first"}"#)
+        .expect("write first automatic config");
+    let state_path = first.path().join("state.json");
+
+    let mut worker = WorkerHandle::spawn_with_options(WorkerOptions {
+        plugin_path: Some(first.path().to_path_buf()),
+        config: None,
+        mode: RouteMode::ProxyOnly,
+        netd_socket: None,
+        state_path: Some(state_path.clone()),
+        discovery_root: None,
+        selected_plugin_id: Some(first_id),
+        plugin_override: None,
+        mode_override: None,
+    });
+    worker
+        .send(Command::SelectPlugin {
+            plugin_id: second_id.clone(),
+            plugin_path: second.path().to_path_buf(),
+        })
+        .expect("send plugin selection");
+    worker.send(Command::Connect).expect("send connect");
+    wait_for_status(&worker, ConnectionStatus::Connected);
+
+    let received =
+        fs::read(second.path().join("start-config.json")).expect("read selected plugin config");
+    let received: Value = serde_json::from_slice(&received).expect("captured config is JSON");
+    assert_eq!(
+        received,
+        json!({}),
+        "missing config must not reuse the first plugin's config"
+    );
+    assert_eq!(
+        state::load_state(&state_path).selected_plugin_id(),
+        Some(second_id.as_str())
+    );
+    quit_worker(&mut worker);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mode_change_applies_to_next_connect_without_host_tun() {
+    let fixture = PluginFixture::dummy(json!({}));
+    let unused_netd = fixture.path().join("unused-netd.sock");
+    let mut worker = WorkerHandle::spawn_with_test_network(
+        Some(fixture.path().to_path_buf()),
+        serde_json::Map::new(),
+        RouteMode::Tun,
+        unused_netd,
+        None,
+    );
+    worker
+        .send(Command::SetMode(RouteMode::ProxyOnly))
+        .expect("send mode change");
+    worker.send(Command::Connect).expect("send connect");
+    wait_for_status(&worker, ConnectionStatus::Connected);
+    worker.send(Command::Disconnect).expect("send disconnect");
+    wait_for_status(&worker, ConnectionStatus::Disconnected);
+    quit_worker(&mut worker);
 }
 
 #[cfg(target_os = "linux")]
@@ -184,8 +429,8 @@ mod tun_worker_tests {
     use serde_json::{Map, json};
 
     use super::{
-        Command, ConnectionStatus, PluginFixture, RouteMode, WorkerEvent, WorkerHandle,
-        process_exists, read_trimmed, wait_for_event, wait_for_status,
+        Command, ConnectionStatus, PluginFixture, RouteMode, TestDir, WorkerEvent, WorkerHandle,
+        process_exists, read_trimmed, wait_for_error_detail, wait_for_event, wait_for_status,
     };
     use crate::tunnel::{DataPlane, ForwarderStart};
 
@@ -383,6 +628,49 @@ mod tun_worker_tests {
             Duration::from_secs(8),
         );
         worker.join();
+    }
+
+    #[test]
+    fn missing_netd_error_can_be_retried_explicitly_in_proxy_mode() {
+        let fixture = PluginFixture::dummy(json!({}));
+        let temp = TestDir::new();
+        let socket_path = temp.path().join("missing-netd.sock");
+        let mut worker = WorkerHandle::spawn_with_test_network(
+            Some(fixture.path().to_path_buf()),
+            Map::new(),
+            RouteMode::Tun,
+            socket_path.clone(),
+            None,
+        );
+        worker.send(Command::Connect).expect("send tun connect");
+
+        let detail = wait_for_error_detail(&worker);
+        assert!(detail.contains("corsax-netd is not running"), "{detail}");
+        assert!(
+            detail.contains(&socket_path.display().to_string()),
+            "{detail}"
+        );
+
+        // A sentinel proves that the explicit Proxy retry does not contact netd.
+        let listener = UnixListener::bind(&socket_path).expect("bind netd sentinel");
+        listener
+            .set_nonblocking(true)
+            .expect("set sentinel nonblocking");
+        worker
+            .send(Command::SetMode(RouteMode::ProxyOnly))
+            .expect("select proxy");
+        worker.send(Command::Connect).expect("retry connect");
+        wait_for_status(&worker, ConnectionStatus::Connected);
+        match listener.accept() {
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            other => panic!("proxy retry contacted netd: {other:?}"),
+        }
+
+        worker.send(Command::Disconnect).expect("send disconnect");
+        wait_for_status(&worker, ConnectionStatus::Disconnected);
+        quit_worker(&mut worker);
+        drop(listener);
+        let _ = std::fs::remove_file(&socket_path);
     }
 
     #[test]

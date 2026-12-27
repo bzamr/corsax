@@ -26,7 +26,7 @@
 mod manifest;
 mod messages;
 
-pub use manifest::Manifest;
+pub use manifest::{Manifest, is_safe_plugin_id, plugin_id_eq, plugin_id_key};
 pub use messages::{
     HelloResult, LogLevel, LogParams, PluginState, StartParams, StartResult, StatusResult,
     StopResult,

@@ -1,17 +1,29 @@
 //! Root-owned UI state and the non-blocking connection command channel.
 
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use corsax_core::{load_plugin_manifest, plugin_id_eq};
+use nsh_core::file_dialog::{FileFilter, OpenDialog};
+
+use crate::connection::{Command, ConnectionStatus, WorkerEvent, WorkerHandle, WorkerOptions};
+use crate::discovery::{DiscoveredPlugin, discover_plugins};
+use crate::mode::RouteMode;
+use crate::netd::NetdConnectionError;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use nsh_core::element::desktop::WindowRef;
 use nsh_core::prelude::*;
-use serde_json::{Map, Value};
-
-use crate::connection::{Command, ConnectionStatus, WorkerEvent, WorkerHandle};
-use crate::mode::RouteMode;
 
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Test/dev seams for the Linux helper installer, mirroring [`WorkerOptions`].
+#[derive(Clone, Default)]
+pub(crate) struct HelperOptions {
+    pub(crate) pkexec_program: Option<PathBuf>,
+    pub(crate) helper_binary: Option<PathBuf>,
+    pub(crate) helper_user: Option<String>,
+}
 
 /// The action represented by the single window button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,67 +36,222 @@ pub(crate) enum ConnectionAction {
 #[derive(Clone, Copy)]
 pub(crate) struct AppStore {
     status: Signal<ConnectionStatus>,
+    error_detail: Signal<Option<SharedString>>,
+    netd_connection_error: Signal<Option<NetdConnectionError>>,
     busy: Signal<bool>,
     disconnect_requested: Signal<bool>,
     quitting: Signal<bool>,
     window_open: Signal<bool>,
+    plugins: Signal<Vec<DiscoveredPlugin>>,
+    selected_plugin_id: Signal<Option<String>>,
+    mode: Signal<RouteMode>,
+    plugin_override: Stored<Option<PathBuf>>,
+    mode_override: Stored<Option<RouteMode>>,
+    discovery_root: Stored<Option<PathBuf>>,
+    notice: Signal<Option<SharedString>>,
+    notice_is_error: Signal<bool>,
+    management_busy: Signal<bool>,
+    helper_busy: Signal<bool>,
+    netd_available: Signal<bool>,
+    netd_socket: Stored<Option<PathBuf>>,
+    pkexec_program: Stored<Option<PathBuf>>,
+    helper_binary: Stored<Option<PathBuf>>,
+    helper_user: Stored<Option<String>>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     window_ref: Stored<Option<WindowRef>>,
     worker: Stored<WorkerHandle>,
 }
 
+struct StoreSeed {
+    worker: WorkerHandle,
+    plugins: Vec<DiscoveredPlugin>,
+    selected_plugin_id: Option<String>,
+    mode: RouteMode,
+    plugin_override: Option<PathBuf>,
+    mode_override: Option<RouteMode>,
+    discovery_root: Option<PathBuf>,
+    netd_socket: Option<PathBuf>,
+    pkexec_program: Option<PathBuf>,
+    helper_binary: Option<PathBuf>,
+    helper_user: Option<String>,
+}
+
+fn netd_socket_available(override_path: Option<&Path>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::FileTypeExt;
+
+        let path = override_path
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(crate::tunnel::DEFAULT_NETD_SOCKET));
+        fs::metadata(&path)
+            .map(|metadata| metadata.is_file() || metadata.file_type().is_socket())
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = override_path;
+        true
+    }
+}
+
+struct NormalizedPluginSelection {
+    plugin_path: Option<PathBuf>,
+    plugin_override: Option<PathBuf>,
+    selected_plugin_id: Option<String>,
+}
+
+fn canonical_path(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn manifest_plugin_id(path: &Path) -> Option<String> {
+    load_plugin_manifest(path)
+        .ok()
+        .map(|manifest| manifest.id)
+        .filter(|id| corsax_core::is_safe_plugin_id(id))
+}
+
+/// Resolves the one plugin path and identity shared by the store and worker.
+/// An explicit or unmatched path is never replaced by a discovered fallback.
+fn normalize_plugin_selection(
+    options: &WorkerOptions,
+    plugins: &[DiscoveredPlugin],
+) -> NormalizedPluginSelection {
+    let requested_path = options
+        .plugin_override
+        .clone()
+        .or_else(|| options.plugin_path.clone());
+    let explicit_request = options.plugin_override.is_some()
+        || options.config.is_some()
+        || options.discovery_root.is_none();
+
+    if let Some(requested_path) = requested_path {
+        let requested_path = canonical_path(&requested_path);
+        if !explicit_request
+            && let Some(plugin) = plugins.iter().find(|plugin| plugin.path == requested_path)
+        {
+            return NormalizedPluginSelection {
+                plugin_path: Some(plugin.path.clone()),
+                plugin_override: None,
+                selected_plugin_id: Some(plugin.id.clone()),
+            };
+        }
+        return NormalizedPluginSelection {
+            plugin_path: Some(requested_path.clone()),
+            plugin_override: Some(requested_path.clone()),
+            selected_plugin_id: manifest_plugin_id(&requested_path),
+        };
+    }
+
+    let selected_plugin_id = options
+        .selected_plugin_id
+        .as_ref()
+        .and_then(|id| {
+            plugins
+                .iter()
+                .find(|plugin| plugin_id_eq(&plugin.id, id))
+                .map(|plugin| plugin.id.clone())
+        })
+        .or_else(|| plugins.first().map(|plugin| plugin.id.clone()));
+    let plugin = selected_plugin_id
+        .as_ref()
+        .and_then(|id| plugins.iter().find(|plugin| plugin_id_eq(&plugin.id, id)))
+        .or_else(|| plugins.first());
+    let plugin_path = plugin.map(|plugin| plugin.path.clone());
+    let plugin_override = if options.config.is_some() {
+        plugin_path.clone()
+    } else {
+        None
+    };
+    NormalizedPluginSelection {
+        plugin_path,
+        plugin_override,
+        selected_plugin_id,
+    }
+}
+
 impl AppStore {
-    pub(crate) fn new(plugin_path: Option<PathBuf>) -> Self {
-        Self::from_worker(WorkerHandle::spawn(plugin_path))
-    }
-
-    pub(crate) fn new_with_config(
-        plugin_path: Option<PathBuf>,
-        config: Map<String, Value>,
-    ) -> Self {
-        Self::from_worker(WorkerHandle::spawn_with_config(plugin_path, config))
-    }
-
-    pub(crate) fn new_with_mode(plugin_path: Option<PathBuf>, mode: RouteMode) -> Self {
-        Self::from_worker(WorkerHandle::spawn_with_config_and_mode(
-            plugin_path,
-            Map::new(),
+    pub(crate) fn new(mut options: WorkerOptions, helper: HelperOptions) -> Self {
+        // Bounded-scope deferral: this is a one-shot scan of direct children of
+        // one local directory, completed before the first frame. Background
+        // discovery with loading/refresh state would be a separate UI
+        // architecture change and is intentionally deferred here.
+        let plugins = options
+            .discovery_root
+            .as_deref()
+            .map(discover_plugins)
+            .unwrap_or_default();
+        let selection = normalize_plugin_selection(&options, &plugins);
+        let mode = options.mode_override.unwrap_or(options.mode);
+        let discovery_root = options.discovery_root.clone();
+        let netd_socket = options.netd_socket.clone();
+        options.plugin_path = selection.plugin_path;
+        options.plugin_override = selection.plugin_override.clone();
+        options.selected_plugin_id = selection.selected_plugin_id.clone();
+        options.mode = mode;
+        let mode_override = options.mode_override;
+        let worker = WorkerHandle::spawn_with_options(options);
+        Self::from_worker(StoreSeed {
+            worker,
+            plugins,
+            selected_plugin_id: selection.selected_plugin_id,
             mode,
-        ))
+            plugin_override: selection.plugin_override,
+            mode_override,
+            discovery_root,
+            netd_socket,
+            pkexec_program: helper.pkexec_program,
+            helper_binary: helper.helper_binary,
+            helper_user: helper.helper_user,
+        })
     }
 
-    pub(crate) fn new_with_config_and_mode(
-        plugin_path: Option<PathBuf>,
-        config: Map<String, Value>,
-        mode: RouteMode,
-    ) -> Self {
-        Self::from_worker(WorkerHandle::spawn_with_config_and_mode(
-            plugin_path,
-            config,
-            mode,
-        ))
-    }
-
-    fn from_worker(worker: WorkerHandle) -> Self {
+    fn from_worker(seed: StoreSeed) -> Self {
+        let netd_available = netd_socket_available(seed.netd_socket.as_deref());
         Self {
             status: signal(ConnectionStatus::Disconnected),
+            error_detail: signal(None),
+            netd_connection_error: signal(None),
             busy: signal(false),
             disconnect_requested: signal(false),
             quitting: signal(false),
             window_open: signal(true),
+            plugins: signal(seed.plugins),
+            selected_plugin_id: signal(seed.selected_plugin_id),
+            mode: signal(seed.mode),
+            plugin_override: stored(seed.plugin_override),
+            mode_override: stored(seed.mode_override),
+            discovery_root: stored(seed.discovery_root),
+            notice: signal(None),
+            notice_is_error: signal(false),
+            management_busy: signal(false),
+            helper_busy: signal(false),
+            netd_available: signal(netd_available),
+            netd_socket: stored(seed.netd_socket),
+            pkexec_program: stored(seed.pkexec_program),
+            helper_binary: stored(seed.helper_binary),
+            helper_user: stored(seed.helper_user),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             window_ref: stored(None),
-            worker: stored(worker),
+            worker: stored(seed.worker),
         }
     }
 
     /// Drains worker events without ever waiting on the plugin thread.
     pub(crate) fn start_polling(self) {
         set_interval(EVENT_POLL_INTERVAL, move || {
+            self.refresh_netd_availability();
             if self.poll_events() {
                 crate::platform::quit();
             }
         });
+    }
+
+    fn refresh_netd_availability(self) {
+        let socket = self.netd_socket.get();
+        let available = netd_socket_available(socket.as_deref());
+        self.netd_available.set(available);
     }
 
     fn poll_events(self) -> bool {
@@ -92,7 +259,11 @@ impl AppStore {
         let mut quit_ready = false;
         for event in events {
             match event {
-                WorkerEvent::Status { status, detail } => self.apply_status(status, detail),
+                WorkerEvent::Status {
+                    status,
+                    detail,
+                    netd_connection,
+                } => self.apply_status(status, detail, netd_connection),
                 WorkerEvent::QuitComplete => {
                     self.finish_quit();
                     quit_ready = true;
@@ -102,24 +273,35 @@ impl AppStore {
         quit_ready
     }
 
-    fn apply_status(self, status: ConnectionStatus, detail: Option<String>) {
+    fn apply_status(
+        self,
+        status: ConnectionStatus,
+        detail: Option<String>,
+        netd_connection: Option<NetdConnectionError>,
+    ) {
+        self.netd_connection_error.set(netd_connection);
+        let detail = detail.map(SharedString::from);
         match status {
             ConnectionStatus::Connecting => {
                 self.status.set(ConnectionStatus::Connecting);
+                self.error_detail.set(None);
                 self.busy.set(true);
             }
             ConnectionStatus::Connected => {
                 self.status.set(ConnectionStatus::Connected);
+                self.error_detail.set(None);
                 self.busy.set(self.disconnect_requested.get_untracked());
             }
             ConnectionStatus::Disconnected => {
                 self.status.set(ConnectionStatus::Disconnected);
+                self.error_detail.set(None);
                 self.busy.set(false);
                 self.disconnect_requested.set(false);
             }
             ConnectionStatus::Error => {
-                let detail = detail.unwrap_or_else(|| "unknown plugin error".to_owned());
-                tracing::error!(target: "corsax_ui", "{detail}");
+                let detail = detail.unwrap_or_else(|| SharedString::from("unknown plugin error"));
+                tracing::error!(target: "corsax_ui", "{}", detail.as_str());
+                self.error_detail.set(Some(detail));
                 self.status.set(ConnectionStatus::Error);
                 self.busy.set(false);
                 self.disconnect_requested.set(false);
@@ -131,8 +313,422 @@ impl AppStore {
         self.worker.with(|worker| worker.send(command))
     }
 
+    pub(crate) fn plugins(self) -> Vec<DiscoveredPlugin> {
+        self.plugins.get()
+    }
+
+    pub(crate) fn selected_plugin_id_signal(self) -> Signal<Option<String>> {
+        self.selected_plugin_id
+    }
+
+    pub(crate) fn plugin_label(self) -> SharedString {
+        if let Some(path) = self.plugin_override.get() {
+            return SharedString::from(format!("{} (CLI)", path.display()));
+        }
+        if self.plugins.with(|plugins| plugins.is_empty()) {
+            return SharedString::from("No plugins found");
+        }
+        self.selected_plugin_id
+            .get()
+            .map(SharedString::from)
+            .unwrap_or_else(|| SharedString::from("No plugins found"))
+    }
+
+    pub(crate) fn mode(self) -> RouteMode {
+        self.mode.get()
+    }
+
+    pub(crate) fn mode_label(self) -> SharedString {
+        let mode = match self.mode.get() {
+            RouteMode::ProxyOnly => "Proxy",
+            RouteMode::Tun => "TUN",
+        };
+        if self.mode_override.get().is_some() {
+            SharedString::from(format!("{mode} (CLI)"))
+        } else {
+            SharedString::from(mode)
+        }
+    }
+
+    pub(crate) fn error_detail(self) -> Option<SharedString> {
+        self.error_detail.get()
+    }
+
+    pub(crate) fn notice(self) -> Option<SharedString> {
+        self.notice.get()
+    }
+
+    pub(crate) fn notice_is_error(self) -> bool {
+        self.notice_is_error.get()
+    }
+
+    fn show_notice(self, message: impl Into<SharedString>, is_error: bool) {
+        self.notice_is_error.set(is_error);
+        self.notice.set(Some(message.into()));
+    }
+
+    fn clear_notice(self) {
+        self.notice.set(None);
+        self.notice_is_error.set(false);
+    }
+
+    fn selected_managed_plugin_id(self) -> Option<String> {
+        if self.plugin_override.get().is_some() {
+            return None;
+        }
+        let selected = self.selected_plugin_id.get()?;
+        self.plugins.with(|plugins| {
+            plugins
+                .iter()
+                .find(|plugin| plugin_id_eq(&plugin.id, &selected))
+                .map(|plugin| plugin.id.clone())
+        })
+    }
+
+    pub(crate) fn install_plugin_disabled(self) -> bool {
+        self.connection_controls_disabled()
+            || self.management_busy.get()
+            || self.discovery_root.get().is_none()
+    }
+
+    pub(crate) fn import_config_disabled(self) -> bool {
+        self.connection_controls_disabled()
+            || self.management_busy.get()
+            || self.discovery_root.get().is_none()
+            || self.selected_managed_plugin_id().is_none()
+    }
+
+    pub(crate) fn request_install_plugin(self) {
+        if self.install_plugin_disabled() {
+            return;
+        }
+        let Some(plugins_root) = self.discovery_root.get() else {
+            return;
+        };
+        let previous_selection = self.selected_plugin_id.get_untracked();
+        let has_override = self.plugin_override.get().is_some();
+        self.clear_notice();
+        self.management_busy.set(true);
+        spawn(async move {
+            let picked = pick_paths(
+                OpenDialog::folders()
+                    .title("Install plugin folder")
+                    .button_label("Install"),
+            )
+            .await;
+            let source = match picked {
+                Ok(Some(paths)) => match paths.into_iter().next() {
+                    Some(path) => path,
+                    None => {
+                        self.management_busy.set(false);
+                        return;
+                    }
+                },
+                Ok(None) => {
+                    self.management_busy.set(false);
+                    return;
+                }
+                Err(error) => {
+                    self.management_busy.set(false);
+                    self.show_notice(
+                        format!("Could not open the plugin folder picker: {error}"),
+                        true,
+                    );
+                    return;
+                }
+            };
+            let root = plugins_root.clone();
+            let outcome = blocking(move || {
+                let was_installed = load_plugin_manifest(&source)
+                    .ok()
+                    .filter(|manifest| corsax_core::is_safe_plugin_id(&manifest.id))
+                    .is_some_and(|manifest| root.join(&manifest.id).is_dir());
+                let result = crate::plugins::install_plugin(&source, &root);
+                let refreshed = if result.is_ok() {
+                    discover_plugins(&root)
+                } else {
+                    Vec::new()
+                };
+                (result, was_installed, refreshed)
+            })
+            .await;
+            self.management_busy.set(false);
+            let (result, was_installed, refreshed) = match outcome {
+                Ok(value) => value,
+                Err(error) if error.is_panic() => {
+                    self.show_notice("Plugin installation task panicked", true);
+                    return;
+                }
+                Err(error) => {
+                    self.show_notice(format!("Plugin installation task failed: {error}"), true);
+                    return;
+                }
+            };
+            match result {
+                Ok(installed) => {
+                    self.plugins.set(refreshed);
+                    if !has_override && previous_selection.is_none() {
+                        self.select_plugin(&installed.id);
+                    }
+                    let verb = if was_installed {
+                        "Updated"
+                    } else {
+                        "Installed"
+                    };
+                    self.show_notice(format!("{verb} plugin {}", installed.id), false);
+                }
+                Err(error) => {
+                    self.show_notice(format!("Plugin installation failed: {error}"), true);
+                }
+            }
+        });
+    }
+
+    pub(crate) fn request_import_config(self) {
+        if self.import_config_disabled() {
+            return;
+        }
+        let Some(plugins_root) = self.discovery_root.get() else {
+            return;
+        };
+        let Some(plugin_id) = self.selected_managed_plugin_id() else {
+            return;
+        };
+        self.clear_notice();
+        self.management_busy.set(true);
+        spawn(async move {
+            let picked = pick_paths(
+                OpenDialog::files()
+                    .filter(FileFilter::new("JSON", ["json"]))
+                    .title("Import plugin config")
+                    .button_label("Import"),
+            )
+            .await;
+            let file = match picked {
+                Ok(Some(paths)) => match paths.into_iter().next() {
+                    Some(path) => path,
+                    None => {
+                        self.management_busy.set(false);
+                        return;
+                    }
+                },
+                Ok(None) => {
+                    self.management_busy.set(false);
+                    return;
+                }
+                Err(error) => {
+                    self.management_busy.set(false);
+                    self.show_notice(
+                        format!("Could not open the config file picker: {error}"),
+                        true,
+                    );
+                    return;
+                }
+            };
+            let root = plugins_root.clone();
+            let target_plugin = plugin_id.clone();
+            let outcome = blocking(move || {
+                crate::plugins::import_plugin_config(&file, &root, &target_plugin)
+            })
+            .await;
+            self.management_busy.set(false);
+            match outcome {
+                Ok(Ok(_path)) => {
+                    self.show_notice(format!("Config imported for {plugin_id}"), false);
+                }
+                Ok(Err(error)) => {
+                    self.show_notice(format!("Config import failed: {error}"), true);
+                }
+                Err(error) if error.is_panic() => {
+                    self.show_notice("Config import task panicked", true);
+                }
+                Err(error) => {
+                    self.show_notice(format!("Config import task failed: {error}"), true);
+                }
+            }
+        });
+    }
+
+    pub(crate) fn helper_visible(self) -> bool {
+        cfg!(target_os = "linux") && self.mode.get() == RouteMode::Tun && !self.netd_available.get()
+    }
+
+    pub(crate) fn helper_in_error_row(self) -> bool {
+        self.helper_visible() && self.show_proxy_fallback()
+    }
+
+    pub(crate) fn show_proactive_helper(self) -> bool {
+        self.helper_visible() && !self.helper_in_error_row()
+    }
+
+    pub(crate) fn helper_disabled(self) -> bool {
+        self.connection_controls_disabled() || self.helper_busy.get() || self.management_busy.get()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn request_install_helper(self) {
+        if !self.helper_visible() || self.helper_disabled() {
+            return;
+        }
+        self.clear_notice();
+        self.helper_busy.set(true);
+        let pkexec_program = self.pkexec_program.get();
+        let helper_binary = self.helper_binary.get();
+        let helper_user = self.helper_user.get();
+        spawn(async move {
+            let outcome = blocking(move || {
+                crate::helper::install_helper(
+                    pkexec_program.as_deref(),
+                    helper_binary.as_deref(),
+                    helper_user.as_deref(),
+                )
+            })
+            .await;
+            self.helper_busy.set(false);
+            self.refresh_netd_availability();
+            let result = match outcome {
+                Ok(result) => result,
+                Err(error) if error.is_panic() => {
+                    self.show_notice("Helper installation task panicked", true);
+                    return;
+                }
+                Err(error) => {
+                    self.show_notice(format!("Helper installation task failed: {error}"), true);
+                    return;
+                }
+            };
+            match result {
+                Ok(result) => {
+                    self.clear_unavailable_netd_error();
+                    if result.relogin_required {
+                        self.show_notice(
+                            "Helper installed. Log out and back in once for the corsax group to take effect.",
+                            false,
+                        );
+                    } else {
+                        self.show_notice("Helper installed.", false);
+                    }
+                }
+                Err(error) => self.show_notice(error, true),
+            }
+        });
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn request_install_helper(self) {}
+
+    fn clear_unavailable_netd_error(self) {
+        if self.status.get_untracked() == ConnectionStatus::Error
+            && self.mode.get_untracked() == RouteMode::Tun
+            && self
+                .netd_connection_error
+                .get_untracked()
+                .is_some_and(|error| error.is_unavailable())
+        {
+            self.status.set(ConnectionStatus::Disconnected);
+            self.error_detail.set(None);
+            self.netd_connection_error.set(None);
+            self.busy.set(false);
+            self.disconnect_requested.set(false);
+        }
+    }
+
+    pub(crate) fn show_proxy_fallback(self) -> bool {
+        self.status.get() == ConnectionStatus::Error
+            && self.mode.get() == RouteMode::Tun
+            && self
+                .netd_connection_error
+                .get()
+                .is_some_and(|error| error.is_unavailable())
+    }
+
+    pub(crate) fn can_use_proxy(self) -> bool {
+        self.show_proxy_fallback()
+            && self.mode_override.get().is_none()
+            && !self.quitting.get()
+            && !self.busy.get()
+    }
+
+    pub(crate) fn plugin_picker_disabled(self) -> bool {
+        self.connection_controls_disabled()
+            || self.plugin_override.get().is_some()
+            || self.plugins.with(|plugins| plugins.is_empty())
+    }
+
+    pub(crate) fn mode_switch_disabled(self) -> bool {
+        self.connection_controls_disabled() || self.mode_override.get().is_some()
+    }
+
+    fn connection_controls_disabled(self) -> bool {
+        self.quitting.get()
+            || self.busy.get()
+            || matches!(
+                self.status.get(),
+                ConnectionStatus::Connecting | ConnectionStatus::Connected
+            )
+    }
+
+    fn connection_settings_editable(self) -> bool {
+        !self.quitting.get_untracked()
+            && !self.busy.get_untracked()
+            && matches!(
+                self.status.get_untracked(),
+                ConnectionStatus::Disconnected | ConnectionStatus::Error
+            )
+    }
+
+    pub(crate) fn select_plugin(self, plugin_id: &str) {
+        if !self.connection_settings_editable()
+            || self.plugin_override.get().is_some()
+            || self.plugins.with(|plugins| plugins.is_empty())
+        {
+            return;
+        }
+        let Some(plugin) = self.plugins.with(|plugins| {
+            plugins
+                .iter()
+                .find(|plugin| plugin_id_eq(&plugin.id, plugin_id))
+                .cloned()
+        }) else {
+            return;
+        };
+        let previous = self.selected_plugin_id.get_untracked();
+        self.clear_notice();
+        self.selected_plugin_id.set(Some(plugin.id.clone()));
+        let command = Command::SelectPlugin {
+            plugin_id: plugin.id,
+            plugin_path: plugin.path,
+        };
+        if let Err(error) = self.send_command(command) {
+            self.selected_plugin_id.set(previous);
+            self.report_send_error(error);
+        }
+    }
+
+    pub(crate) fn set_mode(self, mode: RouteMode) {
+        if !self.connection_settings_editable()
+            || self.mode_override.get().is_some()
+            || self.mode.get_untracked() == mode
+        {
+            return;
+        }
+        let previous = self.mode.get_untracked();
+        self.clear_notice();
+        self.mode.set(mode);
+        self.refresh_netd_availability();
+        self.error_detail.set(None);
+        self.netd_connection_error.set(None);
+        if let Err(error) = self.send_command(Command::SetMode(mode)) {
+            self.mode.set(previous);
+            self.refresh_netd_availability();
+            self.report_send_error(error);
+        }
+    }
+
     fn report_send_error(self, error: String) {
         tracing::error!(target: "corsax_ui", "{error}");
+        self.error_detail.set(Some(SharedString::from(error)));
+        self.netd_connection_error.set(None);
         self.status.set(ConnectionStatus::Error);
         self.busy.set(false);
         self.disconnect_requested.set(false);
@@ -148,9 +744,38 @@ impl AppStore {
         {
             return;
         }
+        self.clear_notice();
+        self.disconnect_requested.set(false);
+        self.error_detail.set(None);
+        self.netd_connection_error.set(None);
+        self.busy.set(true);
+        self.status.set(ConnectionStatus::Connecting);
+        if let Err(error) = self.send_command(Command::Connect) {
+            self.report_send_error(error);
+        }
+    }
+
+    /// Explicitly leaves TUN mode and retries the connection in Proxy mode.
+    /// The two commands are sent in order so the worker uses Proxy for Connect.
+    pub(crate) fn request_use_proxy(self) {
+        if !self.can_use_proxy() {
+            return;
+        }
+        let previous_mode = self.mode.get_untracked();
+        self.clear_notice();
+        self.mode.set(RouteMode::ProxyOnly);
+        self.refresh_netd_availability();
+        self.error_detail.set(None);
+        self.netd_connection_error.set(None);
         self.disconnect_requested.set(false);
         self.busy.set(true);
         self.status.set(ConnectionStatus::Connecting);
+        if let Err(error) = self.send_command(Command::SetMode(RouteMode::ProxyOnly)) {
+            self.mode.set(previous_mode);
+            self.refresh_netd_availability();
+            self.report_send_error(error);
+            return;
+        }
         if let Err(error) = self.send_command(Command::Connect) {
             self.report_send_error(error);
         }
@@ -168,6 +793,7 @@ impl AppStore {
         {
             return;
         }
+        self.clear_notice();
         self.disconnect_requested.set(true);
         self.busy.set(true);
         if let Err(error) = self.send_command(Command::Disconnect) {

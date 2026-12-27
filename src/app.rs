@@ -1,8 +1,9 @@
 //! The minimal Corsax connection window.
 
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
 
-use nsh_base::theme;
+use nsh_base::{SelectItem, theme};
 use nsh_core::desktop::WindowAttributes;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use nsh_core::element::desktop::current_window;
@@ -10,13 +11,75 @@ use nsh_core::element::desktop::{OpenChange, window as app_window};
 use nsh_core::prelude::*;
 use serde_json::{Map, Value};
 
+use crate::connection::WorkerOptions;
 use crate::mode::RouteMode;
 use crate::platform;
-use crate::store::{AppStore, ConnectionAction};
+use crate::store::{AppStore, ConnectionAction, HelperOptions};
 use crate::ui;
 
+/// Startup choices for plugin discovery, configuration, and persisted state.
+///
+/// The default value disables automatic config and state I/O. Desktop startup
+/// fills in the paths after resolving the user's home directory.
+#[derive(Clone, Default)]
+#[non_exhaustive]
+pub struct StartupOptions {
+    /// Initial plugin folder, selected from discovery unless an override is set.
+    pub plugin_path: Option<PathBuf>,
+    /// Optional explicit start config; takes precedence over automatic config.
+    pub config: Option<Map<String, Value>>,
+    /// Effective routing mode for connections.
+    pub mode: RouteMode,
+    /// Optional netd socket path override, primarily for isolated tests.
+    /// `None` uses `/run/corsax-netd/netd.sock`.
+    pub netd_socket: Option<PathBuf>,
+    /// Optional pkexec executable override for isolated helper tests.
+    pub pkexec_program: Option<PathBuf>,
+    /// Optional corsax-netd binary override for isolated helper tests.
+    pub helper_binary: Option<PathBuf>,
+    /// Optional desktop user override for isolated helper tests.
+    pub helper_user: Option<String>,
+    /// Optional file used to persist the last-used selection and mode.
+    pub state_path: Option<PathBuf>,
+    /// Optional directory containing installed plugin subfolders.
+    pub discovery_root: Option<PathBuf>,
+    /// Persisted plugin id used to choose the initial selection.
+    pub selected_plugin_id: Option<String>,
+    /// Fixed development plugin path; disables the picker for this run.
+    pub plugin_override: Option<PathBuf>,
+    /// Explicit CLI mode; disables the mode switch for this run.
+    pub mode_override: Option<RouteMode>,
+}
+
+impl fmt::Debug for StartupOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let selected_plugin_id = self.selected_plugin_id.as_deref().map(|id| {
+            if corsax_core::is_safe_plugin_id(id) {
+                id
+            } else {
+                "<invalid>"
+            }
+        });
+        formatter
+            .debug_struct("StartupOptions")
+            .field("plugin_path", &self.plugin_path)
+            .field("config", &self.config.as_ref().map(|_| "<redacted>"))
+            .field("mode", &self.mode)
+            .field("netd_socket", &self.netd_socket)
+            .field("pkexec_program", &self.pkexec_program)
+            .field("helper_binary", &self.helper_binary)
+            .field("helper_user", &self.helper_user)
+            .field("state_path", &self.state_path)
+            .field("discovery_root", &self.discovery_root)
+            .field("selected_plugin_id", &selected_plugin_id)
+            .field("plugin_override", &self.plugin_override)
+            .field("mode_override", &self.mode_override)
+            .finish()
+    }
+}
+
 /// Props for the root component. Android and headless tests can use the
-/// default empty path; the desktop CLI supplies a plugin folder.
+/// default empty path; desktop startup supplies a discovered or override folder.
 #[derive(Clone, PartialEq, Props)]
 #[non_exhaustive]
 pub struct RootProps {
@@ -24,18 +87,45 @@ pub struct RootProps {
     #[prop(default)]
     pub plugin_path: Prop<Option<SharedString>>,
     /// Serialized JSON object passed as the plugin `start` config; `None`
-    /// means `{}`.
+    /// means `{}` unless the plugin folder supplies `config.json`.
     #[prop(default)]
     pub config_json: Prop<Option<SharedString>>,
     /// Routing mode for connections; defaults to `proxy_only`.
     #[prop(default)]
     pub mode: Prop<RouteMode>,
+    /// Optional netd socket path override, primarily for isolated tests.
+    #[prop(default)]
+    pub netd_socket: Prop<Option<SharedString>>,
+    /// Optional pkexec executable override for isolated helper tests.
+    #[prop(default)]
+    pub pkexec_program: Prop<Option<SharedString>>,
+    /// Optional corsax-netd binary override for isolated helper tests.
+    #[prop(default)]
+    pub helper_binary: Prop<Option<SharedString>>,
+    /// Optional desktop user override for isolated helper tests.
+    #[prop(default)]
+    pub helper_user: Prop<Option<SharedString>>,
+    /// Optional file used to persist the last-used selection and mode.
+    #[prop(default)]
+    pub state_path: Prop<Option<SharedString>>,
+    /// Optional directory containing installed plugin subfolders.
+    #[prop(default)]
+    pub discovery_root: Prop<Option<SharedString>>,
+    /// Persisted plugin id used to choose the initial selection.
+    #[prop(default)]
+    pub selected_plugin_id: Prop<Option<SharedString>>,
+    /// Fixed development plugin path; disables the picker for this run.
+    #[prop(default)]
+    pub plugin_override: Prop<Option<SharedString>>,
+    /// Explicit CLI mode; disables the mode switch for this run.
+    #[prop(default)]
+    pub mode_override: Prop<Option<RouteMode>>,
 }
 
 /// Builds the NSH root with an optional CLI-provided plugin folder.
 #[must_use]
 pub fn root_with_plugin(plugin_path: Option<PathBuf>) -> nsh_core::element::Root {
-    build_root(plugin_path, None, RouteMode::ProxyOnly)
+    build_root(RootOptions::new(plugin_path, None, RouteMode::ProxyOnly))
 }
 
 /// Builds the NSH root with a plugin folder and a `start` config object.
@@ -44,17 +134,17 @@ pub fn root_with_config(
     plugin_path: Option<PathBuf>,
     config: Map<String, Value>,
 ) -> nsh_core::element::Root {
-    build_root(
+    build_root(RootOptions::new(
         plugin_path,
         Some(Value::Object(config).to_string()),
         RouteMode::ProxyOnly,
-    )
+    ))
 }
 
 /// Builds the NSH root with a plugin folder and a routing mode.
 #[must_use]
 pub fn root_with_mode(plugin_path: Option<PathBuf>, mode: RouteMode) -> nsh_core::element::Root {
-    build_root(plugin_path, None, mode)
+    build_root(RootOptions::new(plugin_path, None, mode))
 }
 
 /// Builds the NSH root with a plugin folder, `start` config, and routing mode.
@@ -64,25 +154,251 @@ pub fn root_with_config_and_mode(
     config: Map<String, Value>,
     mode: RouteMode,
 ) -> nsh_core::element::Root {
-    build_root(plugin_path, Some(Value::Object(config).to_string()), mode)
+    build_root(RootOptions::new(
+        plugin_path,
+        Some(Value::Object(config).to_string()),
+        mode,
+    ))
 }
 
-fn build_root(
+/// Builds the NSH root with desktop discovery, automatic config, and state I/O.
+#[must_use]
+pub fn root_with_startup(mut options: StartupOptions) -> nsh_core::element::Root {
+    options.mode = options.mode_override.unwrap_or(options.mode);
+    let plugin_override = options.plugin_override.clone().or_else(|| {
+        if options.config.is_some() {
+            options.plugin_path.clone()
+        } else {
+            None
+        }
+    });
+    let config_json = options
+        .config
+        .map(|config| Value::Object(config).to_string());
+    build_root(RootOptions {
+        plugin_path: options.plugin_path,
+        config_json,
+        mode: options.mode,
+        netd_socket: options.netd_socket,
+        pkexec_program: options.pkexec_program,
+        helper_binary: options.helper_binary,
+        helper_user: options.helper_user,
+        state_path: options.state_path,
+        discovery_root: options.discovery_root,
+        selected_plugin_id: options.selected_plugin_id,
+        plugin_override,
+        mode_override: options.mode_override,
+    })
+}
+
+struct RootOptions {
     plugin_path: Option<PathBuf>,
     config_json: Option<String>,
     mode: RouteMode,
-) -> nsh_core::element::Root {
+    netd_socket: Option<PathBuf>,
+    pkexec_program: Option<PathBuf>,
+    helper_binary: Option<PathBuf>,
+    helper_user: Option<String>,
+    state_path: Option<PathBuf>,
+    discovery_root: Option<PathBuf>,
+    selected_plugin_id: Option<String>,
+    plugin_override: Option<PathBuf>,
+    mode_override: Option<RouteMode>,
+}
+
+impl RootOptions {
+    fn new(plugin_path: Option<PathBuf>, config_json: Option<String>, mode: RouteMode) -> Self {
+        Self {
+            plugin_path,
+            config_json,
+            mode,
+            netd_socket: None,
+            pkexec_program: None,
+            helper_binary: None,
+            helper_user: None,
+            state_path: None,
+            discovery_root: None,
+            selected_plugin_id: None,
+            plugin_override: None,
+            mode_override: None,
+        }
+    }
+}
+
+fn build_root(options: RootOptions) -> nsh_core::element::Root {
     nsh_core::element::Root::new::<Root>(move || RootProps {
-        plugin_path: plugin_path
+        plugin_path: options
+            .plugin_path
             .as_ref()
-            .map(|path| SharedString::from(path.to_string_lossy().into_owned()))
+            .map(|path| shared_path(path))
             .into(),
-        config_json: config_json
+        config_json: options
+            .config_json
             .as_ref()
             .map(|json| SharedString::from(json.clone()))
             .into(),
-        mode: mode.into(),
+        mode: options.mode.into(),
+        netd_socket: options
+            .netd_socket
+            .as_ref()
+            .map(|path| shared_path(path))
+            .into(),
+        pkexec_program: options
+            .pkexec_program
+            .as_ref()
+            .map(|path| shared_path(path))
+            .into(),
+        helper_binary: options
+            .helper_binary
+            .as_ref()
+            .map(|path| shared_path(path))
+            .into(),
+        helper_user: options
+            .helper_user
+            .as_ref()
+            .map(|user| SharedString::from(user.clone()))
+            .into(),
+        state_path: options
+            .state_path
+            .as_ref()
+            .map(|path| shared_path(path))
+            .into(),
+        discovery_root: options
+            .discovery_root
+            .as_ref()
+            .map(|path| shared_path(path))
+            .into(),
+        selected_plugin_id: options
+            .selected_plugin_id
+            .as_ref()
+            .filter(|id| corsax_core::is_safe_plugin_id(id.as_str()))
+            .map(|id| SharedString::from(id.clone()))
+            .into(),
+        plugin_override: options
+            .plugin_override
+            .as_ref()
+            .map(|path| shared_path(path))
+            .into(),
+        mode_override: options.mode_override.into(),
     })
+}
+
+// RootProps uses UTF-8 strings. Keep ordinary UTF-8 paths unchanged for
+// compatibility, and reversibly encode other OS strings instead of replacing
+// bytes. The prefix contains NUL, which cannot occur in a native path, so it
+// cannot collide with an unencoded path.
+const PATH_PROP_PREFIX: &str = "\0corsax-path-v1:";
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+fn shared_path(path: &Path) -> SharedString {
+    if let Some(text) = path.to_str()
+        && !text.contains('\0')
+    {
+        return SharedString::from(text.to_owned());
+    }
+    let mut encoded = String::from(PATH_PROP_PREFIX);
+    encoded.push_str(&encode_path(path));
+    SharedString::from(encoded)
+}
+
+fn path_from_shared(path: &SharedString) -> PathBuf {
+    let text = path.as_str();
+    let Some(encoded) = text.strip_prefix(PATH_PROP_PREFIX) else {
+        // Hand-built RootProps values may still use the original UTF-8 form.
+        return PathBuf::from(text);
+    };
+    decode_hex(encoded)
+        .and_then(|bytes| path_from_bytes(&bytes))
+        .unwrap_or_else(|| {
+            // A malformed hand-built value is kept as exact UTF-8 text. It can
+            // fail at the filesystem boundary, but is never lossy converted.
+            PathBuf::from(text)
+        })
+}
+
+#[cfg(unix)]
+fn encode_path(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+
+    encode_hex(path.as_os_str().as_bytes())
+}
+
+#[cfg(windows)]
+fn encode_path(path: &Path) -> String {
+    use std::os::windows::ffi::OsStrExt;
+
+    let wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
+    let mut bytes = Vec::with_capacity(wide.len() * 2);
+    for unit in wide {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    encode_hex(&bytes)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn encode_path(path: &Path) -> String {
+    let text = path
+        .to_str()
+        .expect("non-UTF-8 paths require Unix or Windows OS strings");
+    encode_hex(text.as_bytes())
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+
+    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec())))
+}
+
+#[cfg(windows)]
+fn path_from_bytes(bytes: &[u8]) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+
+    if !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let wide = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect::<Vec<_>>();
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&wide)))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_from_bytes(bytes: &[u8]) -> Option<PathBuf> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    Some(PathBuf::from(text))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        encoded.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+    }
+    encoded
+}
+
+fn decode_hex(encoded: &str) -> Option<Vec<u8>> {
+    if !encoded.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(encoded.len() / 2);
+    for pair in encoded.as_bytes().as_chunks::<2>().0 {
+        bytes.push((hex_value(pair[0])? << 4) | hex_value(pair[1])?);
+    }
+    Some(bytes)
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// The app's root component, registered by `#[native_module]` in `lib.rs`.
@@ -91,18 +407,63 @@ pub fn Root(props: RootProps) -> impl IntoElement {
     let plugin_path = props
         .plugin_path
         .get_untracked()
-        .map(|path| PathBuf::from(path.as_str()));
+        .map(|path| path_from_shared(&path));
     let config = props
         .config_json
         .get_untracked()
         .map(|json| parse_config_json(json.as_str()));
-    let mode = props.mode.get_untracked();
-    let store = match (config, mode) {
-        (Some(config), RouteMode::ProxyOnly) => AppStore::new_with_config(plugin_path, config),
-        (None, RouteMode::ProxyOnly) => AppStore::new(plugin_path),
-        (Some(config), mode) => AppStore::new_with_config_and_mode(plugin_path, config, mode),
-        (None, mode) => AppStore::new_with_mode(plugin_path, mode),
-    };
+    let mode_override = props.mode_override.get_untracked();
+    let mode = mode_override.unwrap_or_else(|| props.mode.get_untracked());
+    let netd_socket = props
+        .netd_socket
+        .get_untracked()
+        .map(|path| path_from_shared(&path));
+    let pkexec_program = props
+        .pkexec_program
+        .get_untracked()
+        .map(|path| path_from_shared(&path));
+    let helper_binary = props
+        .helper_binary
+        .get_untracked()
+        .map(|path| path_from_shared(&path));
+    let helper_user = props
+        .helper_user
+        .get_untracked()
+        .map(|user| user.as_str().to_owned());
+    let state_path = props
+        .state_path
+        .get_untracked()
+        .map(|path| path_from_shared(&path));
+    let discovery_root = props
+        .discovery_root
+        .get_untracked()
+        .map(|path| path_from_shared(&path));
+    let selected_plugin_id = props
+        .selected_plugin_id
+        .get_untracked()
+        .map(|id| id.as_str().to_owned());
+    let plugin_override = props
+        .plugin_override
+        .get_untracked()
+        .map(|path| path_from_shared(&path));
+    let store = AppStore::new(
+        WorkerOptions {
+            plugin_path,
+            config,
+            mode,
+            netd_socket,
+            state_path,
+            discovery_root,
+            selected_plugin_id,
+            plugin_override,
+            mode_override,
+        },
+        HelperOptions {
+            pkexec_program,
+            helper_binary,
+            helper_user,
+        },
+    );
     store.start_polling();
     platform::configure();
     platform::install_tray(store);
@@ -154,6 +515,73 @@ fn connection_view(store: AppStore) -> impl IntoElement {
         .text_color(move || theme().foreground)
         .child(text("Corsax").text_xl().font_weight(FontWeight::SEMIBOLD))
         .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    text("Plugin")
+                        .text_sm()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(ui::plugin_picker(
+                    move || {
+                        store
+                            .plugins()
+                            .into_iter()
+                            .map(|plugin| SelectItem::new(plugin.id.clone(), plugin.id))
+                            .collect::<Vec<_>>()
+                    },
+                    store.selected_plugin_id_signal(),
+                    move || store.plugin_label(),
+                    move || store.plugin_picker_disabled(),
+                    move |next: &Option<SharedString>| {
+                        if let Some(id) = next {
+                            store.select_plugin(id.as_str());
+                        }
+                    },
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(ui::secondary_button(
+                    "Install Plugin",
+                    move || store.install_plugin_disabled(),
+                    move || store.request_install_plugin(),
+                ))
+                .child(ui::secondary_button(
+                    "Import Config",
+                    move || store.import_config_disabled(),
+                    move || store.request_import_config(),
+                )),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    text("Mode")
+                        .text_sm()
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(ui::mode_switch(
+                    move || store.mode() == RouteMode::Tun,
+                    move || store.mode_switch_disabled(),
+                    move || store.mode_label(),
+                    move |next: &bool| {
+                        store.set_mode(if *next {
+                            RouteMode::Tun
+                        } else {
+                            RouteMode::ProxyOnly
+                        });
+                    },
+                )),
+        )
+        .child(
             text(move || format!("Status: {}", store.status().label()))
                 .text_color(move || match store.status() {
                     crate::connection::ConnectionStatus::Error => theme().destructive,
@@ -163,6 +591,75 @@ fn connection_view(store: AppStore) -> impl IntoElement {
                 .transition_colors()
                 .duration(ui::motion_duration(ui::MOTION_FAST_MS)),
         )
+        .child(when(
+            move || store.error_detail().is_some(),
+            move || {
+                view()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        text(move || {
+                            store
+                                .error_detail()
+                                .unwrap_or_else(|| SharedString::from(""))
+                        })
+                        .text_sm()
+                        .text_center()
+                        .text_color(move || theme().destructive),
+                    )
+                    .child(when(
+                        move || store.show_proxy_fallback(),
+                        move || {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .child(ui::secondary_button(
+                                    "Use Proxy",
+                                    move || !store.can_use_proxy(),
+                                    move || store.request_use_proxy(),
+                                ))
+                                .child(when(
+                                    move || store.helper_visible(),
+                                    move || {
+                                        ui::secondary_button(
+                                            "Install / Update Helper",
+                                            move || store.helper_disabled(),
+                                            move || store.request_install_helper(),
+                                        )
+                                    },
+                                ))
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || store.show_proactive_helper(),
+            move || {
+                ui::secondary_button(
+                    "Install / Update Helper",
+                    move || store.helper_disabled(),
+                    move || store.request_install_helper(),
+                )
+            },
+        ))
+        .child(when(
+            move || store.notice().is_some(),
+            move || {
+                text(move || store.notice().unwrap_or_default())
+                    .text_sm()
+                    .text_center()
+                    .text_color(move || {
+                        if store.notice_is_error() {
+                            theme().destructive
+                        } else {
+                            theme().muted_foreground
+                        }
+                    })
+                    .transition_colors()
+                    .duration(ui::motion_duration(ui::MOTION_FAST_MS))
+            },
+        ))
         .child(ui::connection_button(
             move || store.action_label(),
             move || store.action_disabled(),
@@ -171,4 +668,30 @@ fn connection_view(store: AppStore) -> impl IntoElement {
                 ConnectionAction::Disconnect => store.request_disconnect(),
             },
         ))
+}
+
+#[cfg(all(test, unix))]
+mod path_tests {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    use super::*;
+
+    #[test]
+    fn non_utf8_path_properties_round_trip_without_replacement() {
+        let path = PathBuf::from(OsString::from_vec(b"/tmp/corsax-plugin-\xff\x80".to_vec()));
+        let encoded = shared_path(&path);
+
+        assert!(!encoded.as_str().contains('\u{fffd}'));
+        assert_eq!(path_from_shared(&encoded), path);
+    }
+
+    #[test]
+    fn ordinary_utf8_paths_keep_their_existing_representation() {
+        let path = PathBuf::from("/tmp/corsax plugin");
+        let encoded = shared_path(&path);
+
+        assert_eq!(encoded.as_str(), "/tmp/corsax plugin");
+        assert_eq!(path_from_shared(&encoded), path);
+    }
 }

@@ -12,8 +12,9 @@ mod manifest;
 
 pub use corsax_plugin_sdk::{
     HelloResult, Manifest, PluginState, SDK_VERSION, StartParams, StartResult, StatusResult,
-    StopResult,
+    StopResult, is_safe_plugin_id, plugin_id_eq, plugin_id_key,
 };
 pub use error::HostError;
 #[cfg(unix)]
 pub use host::PluginHost;
+pub use manifest::{load_plugin_manifest, validate_plugin_folder};

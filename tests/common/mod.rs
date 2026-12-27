@@ -14,7 +14,7 @@ pub(crate) struct TestDir {
 }
 
 impl TestDir {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let index = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = env::temp_dir().join(format!("corsax-ui-test-{}-{index}", std::process::id()));
@@ -23,6 +23,10 @@ impl TestDir {
         }
         fs::create_dir_all(&path).expect("create UI test dir");
         Self { path }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 }
 

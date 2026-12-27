@@ -10,9 +10,10 @@ pub const USAGE: &str = "\
 Usage: corsax [--plugin <path>] [--config <path.json>] [--mode proxy_only|tun]
 
 Options:
-  --plugin <path>        Plugin folder to launch (required to connect)
-  --config <path.json>   JSON object file passed as the plugin start config
+  --plugin <path>        Plugin folder override (otherwise auto-discovered)
+  --config <path.json>   Override the plugin folder's JSON start config
   --mode <mode>          Routing mode: proxy_only (default) or tun
+                         (uses the saved mode when omitted)
   -h, --help             Print this help and exit
 
 Modes:
@@ -37,20 +38,54 @@ pub enum CliAction {
     Help,
 }
 
+/// A parsed command line that also records an explicit mode override.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliInvocation {
+    action: CliAction,
+    mode_override: Option<RouteMode>,
+}
+
+impl CliInvocation {
+    /// Returns the explicit `--mode` value, if one was supplied.
+    #[must_use]
+    pub const fn mode_override(&self) -> Option<RouteMode> {
+        self.mode_override
+    }
+
+    /// Consumes the invocation and returns its requested action.
+    #[must_use]
+    pub fn into_action(self) -> CliAction {
+        self.action
+    }
+}
+
 /// Parses desktop arguments after the executable name.
 ///
 /// # Errors
 /// Returns a usage-formatted message for a missing option value, an unknown
 /// option, an unexpected positional argument, or an unknown `--mode` value.
 pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction, String> {
+    parse_invocation(args).map(CliInvocation::into_action)
+}
+
+/// Parses desktop arguments and retains whether `--mode` was explicit.
+///
+/// # Errors
+/// Returns the same usage-formatted errors as [`parse_args`].
+pub fn parse_invocation(args: impl IntoIterator<Item = OsString>) -> Result<CliInvocation, String> {
     let mut plugin_path = None;
     let mut config_path = None;
-    let mut mode = RouteMode::default();
+    let mut mode_override = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy();
         match text.as_ref() {
-            "-h" | "--help" => return Ok(CliAction::Help),
+            "-h" | "--help" => {
+                return Ok(CliInvocation {
+                    action: CliAction::Help,
+                    mode_override: None,
+                });
+            }
             "--plugin" => {
                 let value = args
                     .next()
@@ -67,10 +102,12 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction,
                 let value = args
                     .next()
                     .ok_or_else(|| format!("--mode requires a value\n{USAGE}"))?;
-                mode = value
-                    .to_string_lossy()
-                    .parse::<RouteMode>()
-                    .map_err(|error| format!("{error}\n{USAGE}"))?;
+                mode_override = Some(
+                    value
+                        .to_string_lossy()
+                        .parse::<RouteMode>()
+                        .map_err(|error| format!("{error}\n{USAGE}"))?,
+                );
             }
             _ => {
                 if let Some(value) = text.strip_prefix("--plugin=") {
@@ -87,9 +124,11 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction,
                     if value.is_empty() {
                         return Err(format!("--mode requires a value\n{USAGE}"));
                     }
-                    mode = value
-                        .parse::<RouteMode>()
-                        .map_err(|error| format!("{error}\n{USAGE}"))?;
+                    mode_override = Some(
+                        value
+                            .parse::<RouteMode>()
+                            .map_err(|error| format!("{error}\n{USAGE}"))?,
+                    );
                 } else if text.starts_with('-') {
                     return Err(format!("unknown option `{text}`\n{USAGE}"));
                 } else {
@@ -98,10 +137,13 @@ pub fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<CliAction,
             }
         }
     }
-    Ok(CliAction::Run {
-        plugin_path,
-        config_path,
-        mode,
+    Ok(CliInvocation {
+        action: CliAction::Run {
+            plugin_path,
+            config_path,
+            mode: mode_override.unwrap_or_default(),
+        },
+        mode_override,
     })
 }
 
@@ -251,6 +293,32 @@ mod tests {
         assert_eq!(
             parse_args([OsString::from("--help")]).expect("help"),
             CliAction::Help
+        );
+    }
+
+    #[test]
+    fn invocation_distinguishes_an_explicit_mode_from_the_default() {
+        let explicit = parse_invocation([OsString::from("--mode"), OsString::from("tun")])
+            .expect("valid explicit mode");
+        assert_eq!(explicit.mode_override(), Some(RouteMode::Tun));
+        assert_eq!(
+            explicit.into_action(),
+            CliAction::Run {
+                plugin_path: None,
+                config_path: None,
+                mode: RouteMode::Tun,
+            }
+        );
+
+        let implicit = parse_invocation([]).expect("valid empty arguments");
+        assert_eq!(implicit.mode_override(), None);
+        assert_eq!(
+            implicit.into_action(),
+            CliAction::Run {
+                plugin_path: None,
+                config_path: None,
+                mode: RouteMode::ProxyOnly,
+            }
         );
     }
 
