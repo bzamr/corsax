@@ -6,7 +6,7 @@
 //! plugin or touch the network.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -518,72 +518,7 @@ fn unique_temp_path(root: &Path, prefix: &str) -> Result<PathBuf, String> {
 }
 
 fn write_config_atomically(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    let (temp, mut file) = create_temp_config_file(target)?;
-    let write_result = (|| -> Result<(), String> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|error| {
-                    format!(
-                        "failed to set permissions on temporary config file {}: {error}",
-                        temp.display()
-                    )
-                })?;
-        }
-        file.write_all(bytes).map_err(|error| {
-            format!(
-                "failed to write temporary config file {}: {error}",
-                temp.display()
-            )
-        })?;
-        file.sync_all().map_err(|error| {
-            format!(
-                "failed to sync temporary config file {}: {error}",
-                temp.display()
-            )
-        })
-    })();
-    drop(file);
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temp);
-        return Err(error);
-    }
-    if let Err(error) = fs::rename(&temp, target) {
-        let _ = fs::remove_file(&temp);
-        return Err(format!(
-            "failed to replace config file {}: {error}",
-            target.display()
-        ));
-    }
-    Ok(())
-}
-
-fn create_temp_config_file(target: &Path) -> Result<(PathBuf, fs::File), String> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    loop {
-        let index = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut name = target.as_os_str().to_os_string();
-        name.push(format!(".tmp.{}.{index}", std::process::id()));
-        let temp = PathBuf::from(name);
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&temp) {
-            Ok(file) => return Ok((temp, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(format!(
-                    "failed to create temporary config file {}: {error}",
-                    temp.display()
-                ));
-            }
-        }
-    }
+    crate::atomic_file::write_atomic(target, bytes, "config")
 }
 
 #[cfg(all(test, unix))]

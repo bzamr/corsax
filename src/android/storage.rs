@@ -1,12 +1,9 @@
-//! Android private storage layout.
+//! Legacy Android private storage layout helpers.
 //!
-//! Android mirrors the Linux managed layout inside the app's private files
-//! directory:
-//!
-//! - `<app_files>/plugins/<plugin_id>/config.json`
-//! - `<app_files>/state.json`
-//!
-//! where `<app_files>` is `Context.getFilesDir().getAbsolutePath()`.
+//! New code resolves paths through [`crate::paths::CorsaxPaths`] rooted at the
+//! app-private `filesDir`. These helpers keep the earlier layout (state.json
+//! and plugin-local config.json) available for backwards compatibility and
+//! host tests.
 
 #![cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 

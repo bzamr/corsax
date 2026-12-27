@@ -44,12 +44,35 @@ pub fn load_plugin_config_or_empty(path: &Path) -> Result<Map<String, Value>, St
 }
 
 /// Selects an explicit config or loads `<plugin folder>/config.json`.
+#[cfg(any(target_os = "android", test))]
 pub(crate) fn load_config_for_plugin(
     plugin_dir: &Path,
     explicit_config: Option<&Map<String, Value>>,
 ) -> Result<Map<String, Value>, String> {
+    load_config_for_plugin_paths(plugin_dir, None, explicit_config)
+}
+
+/// Selects an explicit config, an optional persistent `data/<plugin_id>/config.json`,
+/// and finally the legacy `<plugin folder>/config.json`.
+pub(crate) fn load_config_for_plugin_paths(
+    plugin_dir: &Path,
+    data_config: Option<&Path>,
+    explicit_config: Option<&Map<String, Value>>,
+) -> Result<Map<String, Value>, String> {
     if let Some(config) = explicit_config {
         return Ok(config.clone());
+    }
+    if let Some(path) = data_config {
+        match fs::read_to_string(path) {
+            Ok(contents) => return parse_plugin_config(&contents, path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!(
+                    "failed to read config file {}: {error}",
+                    path.display()
+                ));
+            }
+        }
     }
     load_plugin_config_or_empty(&plugin_dir.join(PLUGIN_CONFIG_FILE))
 }
@@ -229,5 +252,30 @@ mod tests {
         let config =
             load_config_for_plugin(&plugin_dir, Some(&explicit)).expect("explicit config wins");
         assert_eq!(Value::Object(config), json!({"source": "development"}));
+    }
+
+    #[test]
+    fn data_config_precedes_legacy_config_and_falls_back_when_missing() {
+        let temp = TestDir::new();
+        let plugin_dir = make_plugin_dir(&temp, "io.example.vpn");
+        temp.file("io.example.vpn/config.json", r#"{"source": "legacy"}"#);
+        let data_config = temp.file("data-config.json", r#"{"source": "data"}"#);
+
+        let config = load_config_for_plugin_paths(&plugin_dir, Some(&data_config), None)
+            .expect("load data config");
+        assert_eq!(Value::Object(config), json!({"source": "data"}));
+
+        let missing_data = temp.0.join("missing-data-config.json");
+        let config = load_config_for_plugin_paths(&plugin_dir, Some(&missing_data), None)
+            .expect("fall back to legacy config");
+        assert_eq!(Value::Object(config), json!({"source": "legacy"}));
+
+        let explicit = json!({"source": "explicit"})
+            .as_object()
+            .expect("config object")
+            .clone();
+        let config = load_config_for_plugin_paths(&plugin_dir, Some(&data_config), Some(&explicit))
+            .expect("explicit config wins");
+        assert_eq!(Value::Object(config), json!({"source": "explicit"}));
     }
 }

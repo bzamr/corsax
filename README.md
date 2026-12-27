@@ -27,13 +27,14 @@ traffic never crosses the control channel.
 | `android/java/src/` | Main-APK Java glue (`CorsaxAndroid`, `CorsaxVpnService`). When targeting Android, `build.rs` compiles it against the platform jar into `android/libs/corsax-android.jar` for NSH packaging. |
 | NSH native module | `src/lib.rs` registers the `Root` component via `#[native_module("corsax/native")]`; `nsh.json` declares the app id, icons, Android service/library hooks, and Rust crate. |
 
-On desktop, managed plugins currently live under `~/.corsax/plugins/<id>` and
-the selected plugin/mode is stored in `~/.corsax/state.json`. On Android, the
-equivalent state and plugin config currently live under the app's private files
-directory (`plugins/<plugin_id>/config.json` and `state.json`). ADR-0006 defines
-the target split: `settings.json`, a Host-owned OS keyring for secrets, disposable
-`plugins/<plugin_id>/`, persistent `data/<plugin_id>/` (`config.json` + `files/`),
-opt-in `logs/corsax.log`, and `cache/`.
+On desktop, managed data lives under `~/.corsax/`: host preferences in
+`settings.json`, disposable plugin bundles in `plugins/<id>/`, persistent
+per-plugin data (`config.json` and `files/`) in `data/<id>/`, opt-in logs in
+`logs/`, and caches in `cache/`. On Android the same layout lives under the
+app's private files directory (`filesDir`). Startup non-destructively migrates
+the earlier `state.json` and `plugins/<plugin_id>/config.json` layout, keeping
+the legacy files as backups. OS keyring secrets, `.cxp` packaging, and schema
+validation remain future work from ADR-0006.
 
 ## Platform support
 

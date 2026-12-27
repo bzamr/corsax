@@ -21,9 +21,10 @@ use corsax_core::{PluginState, StartParams};
 use serde_json::{Map, Value};
 
 #[cfg(unix)]
-use crate::config::load_config_for_plugin;
+use crate::config::load_config_for_plugin_paths;
 use crate::mode::RouteMode;
 use crate::netd::{ConnectionError, NetdConnectionError};
+use crate::settings::{load_settings, save_settings};
 use crate::state::{PersistedState, save_state};
 #[cfg(all(test, target_os = "linux"))]
 use crate::tunnel::ForwarderStart;
@@ -92,6 +93,8 @@ pub(crate) struct WorkerOptions {
     /// Optional socket path override used by isolated tests and embedders.
     pub(crate) netd_socket: Option<PathBuf>,
     pub(crate) state_path: Option<PathBuf>,
+    /// Optional `settings.json` path; preferred over the legacy `state_path`.
+    pub(crate) settings_path: Option<PathBuf>,
     /// Directory used by the root store to populate the plugin picker.
     pub(crate) discovery_root: Option<PathBuf>,
     /// Persisted or initially selected manifest id.
@@ -107,6 +110,7 @@ struct WorkerSettings {
     plugin_path: Option<PathBuf>,
     config: Option<Map<String, Value>>,
     state_path: Option<PathBuf>,
+    settings_path: Option<PathBuf>,
     mode: RouteMode,
     netd_socket: Option<PathBuf>,
     selected_plugin_id: Option<String>,
@@ -125,6 +129,7 @@ impl WorkerSettings {
             plugin_path: options.plugin_path,
             config: options.config,
             state_path: options.state_path,
+            settings_path: options.settings_path,
             mode,
             netd_socket: options.netd_socket,
             selected_plugin_id: options.selected_plugin_id,
@@ -165,6 +170,7 @@ impl WorkerHandle {
             mode,
             netd_socket: None,
             state_path: None,
+            settings_path: None,
             discovery_root: None,
             selected_plugin_id: None,
             plugin_override: None,
@@ -394,7 +400,12 @@ fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), 
         })?;
     let mut host = PluginHost::load(&path).map_err(|error| error.to_string())?;
     let plugin_id = host.manifest().id.clone();
-    let config = load_config_for_plugin(host.plugin_dir(), settings.config.as_ref())?;
+    let data_config = data_config_path(settings, &plugin_id);
+    let config = load_config_for_plugin_paths(
+        host.plugin_dir(),
+        data_config.as_deref(),
+        settings.config.as_ref(),
+    )?;
     let mode = settings.effective_mode();
     if let Err(error) = host.launch() {
         let detail = error.to_string();
@@ -436,16 +447,29 @@ fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), 
 }
 
 fn persist_last_used(settings: &WorkerSettings) {
+    let mode = settings.effective_mode();
+    if let Some(path) = settings.settings_path.as_deref() {
+        let mut stored = load_settings(path);
+        stored.set_last_used(settings.selected_plugin_id.clone(), mode);
+        if let Err(error) = save_settings(path, &stored) {
+            tracing::warn!(target: "corsax", "could not persist last-used settings: {error}");
+        }
+        return;
+    }
     let Some(path) = settings.state_path.as_deref() else {
         return;
     };
-    let state = PersistedState::new(
-        settings.selected_plugin_id.clone(),
-        settings.effective_mode(),
-    );
+    let state = PersistedState::new(settings.selected_plugin_id.clone(), mode);
     if let Err(error) = save_state(path, &state) {
         tracing::warn!(target: "corsax", "could not persist last-used state: {error}");
     }
+}
+
+#[cfg(unix)]
+fn data_config_path(settings: &WorkerSettings, plugin_id: &str) -> Option<PathBuf> {
+    let root = settings.settings_path.as_deref()?.parent()?;
+    let paths = crate::paths::CorsaxPaths::new(root);
+    Some(paths.plugin_config_file(plugin_id))
 }
 
 #[cfg(not(unix))]
@@ -488,7 +512,12 @@ fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), 
         }
     };
     let plugin_id = host.manifest().id.clone();
-    let config = match load_config_for_plugin(host.plugin_dir(), settings.config.as_ref()) {
+    let data_config = data_config_path(settings, &plugin_id);
+    let config = match load_config_for_plugin_paths(
+        host.plugin_dir(),
+        data_config.as_deref(),
+        settings.config.as_ref(),
+    ) {
         Ok(config) => config,
         Err(error) => {
             cleanup_failed_android_connect(host, mode == RouteMode::Tun);
@@ -773,6 +802,8 @@ fn monitor_connection(_active: &mut Option<ActiveConnection>, _events: &Sender<W
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use std::env;
+    use std::fs;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -840,6 +871,7 @@ mod tests {
             mode: RouteMode::ProxyOnly,
             netd_socket: None,
             state_path: None,
+            settings_path: None,
             discovery_root: None,
             selected_plugin_id: None,
             plugin_override: Some(PathBuf::from("/tmp/development-plugin")),
@@ -868,5 +900,53 @@ mod tests {
             settings.plugin_override,
             Some(PathBuf::from("/tmp/development-plugin"))
         );
+    }
+
+    #[test]
+    fn persist_last_used_writes_settings_json_and_preserves_preferences() {
+        let dir = env::temp_dir().join(format!(
+            "corsax-worker-settings-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create settings test dir");
+        let settings_path = dir.join("settings.json");
+        let state_path = dir.join("state.json");
+        let initial = crate::settings::Settings {
+            auto_connect: true,
+            ping_target: Some("1.1.1.1".to_owned()),
+            ..crate::settings::Settings::default()
+        };
+        crate::settings::save_settings(&settings_path, &initial).expect("write initial settings");
+
+        let mut settings = WorkerSettings::from_options(WorkerOptions {
+            plugin_path: None,
+            config: None,
+            mode: RouteMode::ProxyOnly,
+            netd_socket: None,
+            state_path: Some(state_path.clone()),
+            settings_path: Some(settings_path.clone()),
+            discovery_root: None,
+            selected_plugin_id: None,
+            plugin_override: None,
+            mode_override: None,
+        });
+        settings.selected_plugin_id = Some("io.example.vpn".to_owned());
+        settings.mode = RouteMode::Tun;
+        persist_last_used(&settings);
+
+        let loaded = crate::settings::load_settings(&settings_path);
+        assert!(
+            loaded.auto_connect,
+            "unrelated preferences must be preserved"
+        );
+        assert_eq!(loaded.ping_target.as_deref(), Some("1.1.1.1"));
+        assert_eq!(loaded.selected_plugin(), Some("io.example.vpn"));
+        assert_eq!(loaded.active_mode(), RouteMode::Tun);
+        assert!(
+            !state_path.exists(),
+            "legacy state.json must not be written when settings.json is configured"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
