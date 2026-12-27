@@ -11,8 +11,10 @@ mod host;
 mod manifest;
 
 pub use corsax_plugin_sdk::{
-    HelloResult, Manifest, PluginState, SDK_VERSION, StartParams, StartResult, StatusResult,
-    StopResult, is_safe_plugin_id, plugin_id_eq, plugin_id_key,
+    ERROR_INTERNAL_ERROR, ERROR_INVALID_PARAMS, ERROR_INVALID_REQUEST, ERROR_METHOD_NOT_FOUND,
+    ERROR_PARSE_ERROR, HelloResult, LogLevel, LogParams, METHOD_HELLO, METHOD_LOG, METHOD_START,
+    METHOD_STATUS, METHOD_STOP, Manifest, PluginState, SDK_VERSION, StartParams, StartResult,
+    StatusResult, StopResult, is_safe_plugin_id, plugin_id_eq, plugin_id_key,
 };
 pub use error::HostError;
 #[cfg(unix)]

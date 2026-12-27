@@ -17,5 +17,12 @@
     },
     "windows": "assets/icon.svg",
     "linux": "assets/icon.svg"
+  },
+  "android": {
+    "libraries": ["android/libs/corsax-android.jar"],
+    "queries": ["<intent><action android:name=\"dev.corsax.PLUGIN_SERVICE\" /></intent>"],
+    "application": [
+      "<service android:name=\"io.github.bzamr.corsax.android.CorsaxVpnService\" android:permission=\"android.permission.BIND_VPN_SERVICE\" android:exported=\"false\"><intent-filter><action android:name=\"android.net.VpnService\" /></intent-filter></service>"
+    ]
   }
 }

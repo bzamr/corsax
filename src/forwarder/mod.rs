@@ -1,22 +1,24 @@
 //! Unprivileged TUN → SOCKS5 forwarding data plane.
 //!
-//! The Linux implementation wraps a raw TUN descriptor received from
-//! `corsax-netd` with `tun-rs`, feeds IP packets through `ipstack-geph` on a
-//! dedicated tokio runtime thread, and relays accepted TCP and UDP flows to the
-//! active plugin's local SOCKS5 endpoint. Other platforms expose a stub that
-//! reports the feature as unsupported until their TUN fd seam is implemented.
+//! The Linux and Android implementation wraps a raw TUN descriptor with
+//! `tun-rs`, feeds IP packets through `ipstack-geph` on a dedicated tokio
+//! runtime thread, and relays accepted TCP and UDP flows to the active plugin's
+//! local SOCKS5 endpoint. On Linux the descriptor comes from `corsax-netd`; on
+//! Android it comes from the main APK's `VpnService`. Other platforms expose a
+//! stub that reports the feature as unsupported until their TUN fd seam is
+//! implemented.
 
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod socks5;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod tun;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
 #[expect(
     dead_code,
-    reason = "the non-Linux forwarder stub preserves the platform seam until implemented"
+    reason = "the non-Linux/Android forwarder stub preserves the platform seam until implemented"
 )]
 mod unsupported;
 
-#[cfg(target_os = "linux")]
-pub(crate) use linux::TunForwarder;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) use tun::TunForwarder;

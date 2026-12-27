@@ -9,8 +9,15 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-#[cfg(unix)]
+#[cfg(target_os = "android")]
+use std::time::Instant;
+
+#[cfg(target_os = "android")]
+use crate::android::{AndroidPluginHost, AndroidVpnSession};
+#[cfg(all(unix, not(target_os = "android")))]
 use corsax_core::{PluginHost, PluginState, StartParams};
+#[cfg(target_os = "android")]
+use corsax_core::{PluginState, StartParams};
 use serde_json::{Map, Value};
 
 #[cfg(unix)]
@@ -225,8 +232,10 @@ impl Drop for WorkerHandle {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 type Host = PluginHost;
+#[cfg(target_os = "android")]
+type Host = AndroidPluginHost;
 #[cfg(not(unix))]
 type Host = ();
 
@@ -238,9 +247,17 @@ struct ActiveConnection {
 }
 
 /// A live connection on Unix platforms without `corsax-netd`.
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 struct ActiveConnection {
     host: Host,
+}
+
+/// A live connection on Android owns the plugin APK host and optional VpnService session.
+#[cfg(target_os = "android")]
+struct ActiveConnection {
+    host: Host,
+    tunnel: Option<AndroidVpnSession>,
+    last_status_poll: Instant,
 }
 
 /// A live connection on platforms where the plugin host is unavailable.
@@ -366,7 +383,7 @@ fn send_status(
     });
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), ConnectionError> {
     let path = settings
         .plugin_override
@@ -443,6 +460,116 @@ fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), 
     ))
 }
 
+#[cfg(target_os = "android")]
+const ANDROID_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+#[cfg(target_os = "android")]
+fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), ConnectionError> {
+    let path = settings
+        .plugin_override
+        .clone()
+        .or_else(|| settings.plugin_path.clone())
+        .ok_or_else(|| {
+            ConnectionError::message(
+                "no plugin configured; install an Android plugin APK and reconnect",
+            )
+        })?;
+    let mode = settings.effective_mode();
+    if mode == RouteMode::Tun {
+        AndroidVpnSession::request_permission().map_err(ConnectionError::message)?;
+    }
+    let mut host = match AndroidPluginHost::open(&path) {
+        Ok(host) => host,
+        Err(error) => {
+            if mode == RouteMode::Tun {
+                stop_android_vpn_best_effort("after plugin open failure");
+            }
+            return Err(ConnectionError::message(error.to_string()));
+        }
+    };
+    let plugin_id = host.manifest().id.clone();
+    let config = match load_config_for_plugin(host.plugin_dir(), settings.config.as_ref()) {
+        Ok(config) => config,
+        Err(error) => {
+            cleanup_failed_android_connect(host, mode == RouteMode::Tun);
+            return Err(ConnectionError::message(error));
+        }
+    };
+    if let Err(error) = host.launch() {
+        let detail = error.to_string();
+        cleanup_failed_android_connect(host, mode == RouteMode::Tun);
+        return Err(ConnectionError::message(detail));
+    }
+    let start_params = StartParams { config };
+    let (connection, socks5_addr) = match mode {
+        RouteMode::ProxyOnly => match host.start(start_params) {
+            Ok(result) => (
+                ActiveConnection {
+                    host,
+                    tunnel: None,
+                    last_status_poll: Instant::now(),
+                },
+                result.socks5_addr,
+            ),
+            Err(error) => {
+                let detail = error.to_string();
+                cleanup_failed_android_connect(host, false);
+                return Err(ConnectionError::message(detail));
+            }
+        },
+        RouteMode::Tun => {
+            let active_plugin_package = host.package_name().to_owned();
+            match AndroidVpnSession::start(&mut host, start_params, &active_plugin_package) {
+                Ok((session, socks5_addr)) => (
+                    ActiveConnection {
+                        host,
+                        tunnel: Some(session),
+                        last_status_poll: Instant::now(),
+                    },
+                    socks5_addr,
+                ),
+                Err(detail) => {
+                    cleanup_failed_android_connect(host, true);
+                    return Err(ConnectionError::message(detail));
+                }
+            }
+        }
+    };
+    settings.selected_plugin_id = Some(plugin_id);
+    persist_last_used(settings);
+    Ok((connection, socks5_addr))
+}
+
+#[cfg(target_os = "android")]
+fn stop_android_vpn_best_effort(context: &str) {
+    if let Err(error) = crate::android::jni::stop_vpn() {
+        tracing::warn!(
+            target: "corsax",
+            "failed to stop Android VPN {context}: {error}"
+        );
+    }
+}
+
+#[cfg(target_os = "android")]
+fn cleanup_failed_android_connect(mut host: AndroidPluginHost, vpn_mode: bool) {
+    if let Err(error) = host.stop() {
+        tracing::warn!(
+            target: "corsax",
+            "Android plugin stop during connect cleanup failed: {error}"
+        );
+    }
+    if vpn_mode {
+        stop_android_vpn_best_effort("during connect cleanup");
+    }
+    if let Err(error) = host.unbind() {
+        tracing::warn!(
+            target: "corsax",
+            "Android plugin unbind during connect cleanup failed: {error}"
+        );
+    }
+    drop(host);
+}
+
 #[cfg(all(target_os = "linux", test))]
 fn connect_tun(
     host: &mut Host,
@@ -504,7 +631,7 @@ fn start_tun_connection(
     }
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
 fn start_tun_connection(
     host: Host,
     _start_params: StartParams,
@@ -520,7 +647,7 @@ fn start_tun_connection(
     Err(ConnectionError::message(detail))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn stop_host_value(mut host: Host) -> Result<(), String> {
     let result = host.stop().map(|_| ()).map_err(|error| error.to_string());
     drop(host);
@@ -529,7 +656,7 @@ fn stop_host_value(mut host: Host) -> Result<(), String> {
 
 /// Tears down a connection in order: data plane forwarder, netd stream (which
 /// triggers netd cleanup), then the plugin host.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn stop_connection(active: &mut Option<ActiveConnection>) -> Result<(), String> {
     let Some(connection) = active.take() else {
         return Ok(());
@@ -547,17 +674,82 @@ fn stop_connection(active: &mut Option<ActiveConnection>) -> Result<(), String> 
     result
 }
 
+#[cfg(target_os = "android")]
+fn stop_connection(active: &mut Option<ActiveConnection>) -> Result<(), String> {
+    let Some(connection) = active.take() else {
+        return Ok(());
+    };
+    let ActiveConnection {
+        mut host, tunnel, ..
+    } = connection;
+    let mut first_error = None;
+    // 1. Send `stop` to the plugin without unbinding yet.
+    if let Err(error) = host.stop() {
+        let message = error.to_string();
+        tracing::warn!(target: "corsax", "Android plugin stop failed: {message}");
+        first_error.get_or_insert(message);
+    }
+    // 2. Close the TUN forwarder/fd, then stop `CorsaxVpnService`.
+    if let Some(session) = tunnel {
+        session.shutdown();
+    }
+    // 3. Unbind the plugin APK service cleanly.
+    if let Err(error) = host.unbind() {
+        tracing::warn!(target: "corsax", "Android plugin unbind failed: {error}");
+        first_error.get_or_insert(error);
+    }
+    drop(host);
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 #[cfg(not(unix))]
 fn stop_connection(active: &mut Option<ActiveConnection>) -> Result<(), String> {
     active.take();
     Ok(())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "android")))]
 fn monitor_connection(active: &mut Option<ActiveConnection>, events: &Sender<WorkerEvent>) {
     let Some(current) = active.as_ref() else {
         return;
     };
+    if current.host.state() != PluginState::Error {
+        return;
+    }
+    let detail = current
+        .host
+        .last_error()
+        .unwrap_or_else(|| "plugin entered error state".to_owned());
+    if let Err(error) = stop_connection(active) {
+        tracing::warn!(target: "corsax", "plugin error cleanup failed: {error}");
+    }
+    tracing::error!(target: "corsax", "{detail}");
+    send_status(
+        events,
+        ConnectionStatus::Error,
+        Some(ConnectionError::message(detail)),
+    );
+}
+
+#[cfg(target_os = "android")]
+fn monitor_connection(active: &mut Option<ActiveConnection>, events: &Sender<WorkerEvent>) {
+    let Some(current) = active.as_mut() else {
+        return;
+    };
+    if current.host.state() != PluginState::Error
+        && current.last_status_poll.elapsed() >= ANDROID_STATUS_POLL_INTERVAL
+    {
+        current.last_status_poll = Instant::now();
+        if let Err(error) = current.host.poll_status() {
+            tracing::warn!(
+                target: "corsax",
+                "Android plugin status poll failed: {error}"
+            );
+        }
+    }
     if current.host.state() != PluginState::Error {
         return;
     }

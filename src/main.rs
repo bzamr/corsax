@@ -8,9 +8,6 @@ use nsh_platform_macos as platform;
 use nsh_platform_windows as platform;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-use std::path::{Path, PathBuf};
-
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
     tracing_subscriber::fmt::init();
     let invocation = match corsax::parse_invocation(std::env::args_os().skip(1)) {
@@ -33,10 +30,10 @@ fn main() -> impl std::process::Termination {
         }
     };
 
-    let DesktopPaths {
+    let corsax::DesktopPaths {
         discovery_root,
         state_path,
-    } = desktop_paths();
+    } = corsax::desktop_paths();
     let persisted = state_path
         .as_deref()
         .map(corsax::load_state)
@@ -72,89 +69,6 @@ fn main() -> impl std::process::Termination {
             ..Default::default()
         },
     )
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-struct DesktopPaths {
-    discovery_root: Option<PathBuf>,
-    state_path: Option<PathBuf>,
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-fn desktop_paths() -> DesktopPaths {
-    let home = home_dir();
-    paths_from(home.as_deref())
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-fn paths_from(home: Option<&Path>) -> DesktopPaths {
-    // HOME must be absolute so the managed layout cannot depend on the
-    // process working directory.
-    let home = home.filter(|path| path.is_absolute());
-    DesktopPaths {
-        discovery_root: home.as_ref().map(|home| home.join(".corsax/plugins")),
-        state_path: home.map(|home| home.join(".corsax/state.json")),
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-        .or_else(|| {
-            let drive = std::env::var_os("HOMEDRIVE")?;
-            let path = std::env::var_os("HOMEPATH")?;
-            let mut home = std::ffi::OsString::from(drive);
-            home.push(path);
-            Some(PathBuf::from(home))
-        })
-}
-
-#[cfg(all(
-    not(target_os = "windows"),
-    any(target_os = "linux", target_os = "macos")
-))]
-fn home_dir() -> Option<PathBuf> {
-    for variable in ["HOME", "USERPROFILE"] {
-        if let Some(path) = std::env::var_os(variable)
-            .map(PathBuf::from)
-            .filter(|path| !path.as_os_str().is_empty())
-        {
-            return Some(path);
-        }
-    }
-    None
-}
-
-#[cfg(all(test, target_os = "linux"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn absolute_home_uses_the_single_corsax_layout() {
-        let home = PathBuf::from("/home/test");
-        let paths = paths_from(Some(&home));
-        assert_eq!(
-            paths.discovery_root,
-            Some(home.join(".corsax/plugins")),
-            "discovered plugins live under the managed .corsax directory"
-        );
-        assert_eq!(
-            paths.state_path,
-            Some(home.join(".corsax/state.json")),
-            "state lives alongside the managed plugin directory"
-        );
-    }
-
-    #[test]
-    fn relative_or_missing_home_disables_managed_paths() {
-        for home in [None, Some(Path::new("relative-home")), Some(Path::new(""))] {
-            let paths = paths_from(home);
-            assert_eq!(paths.discovery_root, None);
-            assert_eq!(paths.state_path, None);
-        }
-    }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]

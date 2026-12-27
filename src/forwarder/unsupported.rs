@@ -1,11 +1,11 @@
-//! Non-Linux stub for the TUN → SOCKS5 forwarder.
+//! Unsupported-platform stub for the TUN → SOCKS5 forwarder.
 
 use std::net::SocketAddr;
 
-/// Owned TUN descriptor for platforms without the Linux raw-fd handoff yet.
+/// Owned TUN descriptor for platforms without a TUN raw-fd handoff yet.
 #[cfg(unix)]
 pub(crate) type TunDescriptor = std::os::fd::OwnedFd;
-/// Owned TUN descriptor for platforms without the Linux raw-fd handoff yet.
+/// Owned TUN descriptor for platforms without a TUN raw-fd handoff yet.
 #[cfg(windows)]
 pub(crate) type TunDescriptor = std::os::windows::io::OwnedHandle;
 
@@ -13,7 +13,7 @@ pub(crate) type TunDescriptor = std::os::windows::io::OwnedHandle;
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ForwarderError {
     /// The platform has no TUN → SOCKS5 data plane implementation.
-    #[error("TUN forwarding is only supported on Linux")]
+    #[error("TUN forwarding is only supported on Linux and Android")]
     UnsupportedPlatform,
 }
 

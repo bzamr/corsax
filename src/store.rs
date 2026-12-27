@@ -8,7 +8,7 @@ use corsax_core::{load_plugin_manifest, plugin_id_eq};
 use nsh_core::file_dialog::{FileFilter, OpenDialog};
 
 use crate::connection::{Command, ConnectionStatus, WorkerEvent, WorkerHandle, WorkerOptions};
-use crate::discovery::{DiscoveredPlugin, discover_plugins};
+use crate::discovery::{DiscoveredPlugin, discover_platform_plugins};
 use crate::mode::RouteMode;
 use crate::netd::NetdConnectionError;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -180,7 +180,7 @@ impl AppStore {
         let plugins = options
             .discovery_root
             .as_deref()
-            .map(discover_plugins)
+            .map(discover_platform_plugins)
             .unwrap_or_default();
         let selection = normalize_plugin_selection(&options, &plugins);
         let mode = options.mode_override.unwrap_or(options.mode);
@@ -445,7 +445,7 @@ impl AppStore {
                     .is_some_and(|manifest| root.join(&manifest.id).is_dir());
                 let result = crate::plugins::install_plugin(&source, &root);
                 let refreshed = if result.is_ok() {
-                    discover_plugins(&root)
+                    discover_platform_plugins(&root)
                 } else {
                     Vec::new()
                 };
