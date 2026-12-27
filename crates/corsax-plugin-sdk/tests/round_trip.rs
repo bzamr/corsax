@@ -2,7 +2,7 @@ use corsax_plugin_sdk::{
     ERROR_INTERNAL_ERROR, ERROR_INVALID_PARAMS, ERROR_INVALID_REQUEST, ERROR_METHOD_NOT_FOUND,
     ERROR_PARSE_ERROR, HelloResult, LogLevel, LogParams, METHOD_HELLO, METHOD_LOG, METHOD_START,
     METHOD_STATUS, METHOD_STOP, Manifest, PluginState, SDK_VERSION, StartParams, StartResult,
-    StatusResult, StopResult,
+    StatusResult, StopResult, is_safe_plugin_id, plugin_id_eq, plugin_id_key,
 };
 use serde_json::json;
 
@@ -46,6 +46,57 @@ fn manifest_ignores_unknown_fields() {
 
     assert_eq!(manifest.id, "io.example.vpn");
     assert_eq!(manifest.sdk_version, SDK_VERSION);
+}
+
+#[test]
+fn plugin_ids_follow_the_portable_filename_contract() {
+    for id in [
+        "io.example.vpn",
+        "plugin-with_dots.and-dashes",
+        "plugin with spaces",
+        "COM10",
+        "plugin.CON",
+    ] {
+        assert!(is_safe_plugin_id(id), "valid id was rejected: {id:?}");
+    }
+    for id in [
+        "",
+        ".",
+        "..",
+        " leading",
+        "trailing ",
+        "trailing.",
+        "bad/id",
+        "bad\\id",
+        "bad:id",
+        "bad?id",
+        "bad*id",
+        "bad|id",
+        "bad<id",
+        "bad>id",
+        "bad\"id",
+        "bad\nid",
+        "CON",
+        "con.txt",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CONIN$",
+        "conout$.log",
+        "CLOCK$",
+        "COM1",
+        "com9.log",
+        "COM¹",
+        "LPT1",
+        "lpt9.txt",
+        "lpt³.txt",
+    ] {
+        assert!(!is_safe_plugin_id(id), "unsafe id was accepted: {id:?}");
+    }
+
+    assert_eq!(plugin_id_key("Io.Example.VPN"), "io.example.vpn");
+    assert!(plugin_id_eq("Io.Example.VPN", "io.example.vpn"));
+    assert!(!plugin_id_eq("io.example.vpn", "io.example.other"));
 }
 
 #[test]

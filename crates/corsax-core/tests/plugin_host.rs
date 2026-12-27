@@ -725,6 +725,33 @@ fn load_rejects_invalid_or_missing_manifest() {
 }
 
 #[test]
+fn load_rejects_symlinked_manifest() {
+    let fixture = TestDir::new();
+    let outside = TestDir::new();
+    let outside_manifest = outside.path.join("manifest.json");
+    fs::write(
+        &outside_manifest,
+        serde_json::to_vec(&dummy_manifest()).expect("serialize manifest"),
+    )
+    .expect("write outside manifest");
+    std::os::unix::fs::symlink(&outside_manifest, fixture.path.join("manifest.json"))
+        .expect("create symlinked manifest");
+
+    let error = corsax_core::load_plugin_manifest(&fixture.path)
+        .expect_err("symlinked manifest must be rejected by discovery loader");
+    assert!(
+        matches!(error, HostError::InvalidManifest { .. }),
+        "unexpected error: {error:?}"
+    );
+    let error = PluginHost::load(&fixture.path)
+        .expect_err("symlinked manifest must be rejected by plugin host");
+    assert!(
+        matches!(error, HostError::InvalidManifest { .. }),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
 fn load_rejects_nonexistent_plugin_directory() {
     let fixture = TestDir::new();
     let missing = fixture.path.join("missing");
@@ -759,6 +786,73 @@ fn load_ignores_unknown_manifest_fields() {
     let host = PluginHost::load(&fixture.path).expect("manifest with unknown field loads");
     assert_eq!(host.manifest().id, PLUGIN_ID);
     assert_eq!(host.manifest().entrypoint, "bin/plugin");
+}
+
+#[test]
+fn validate_plugin_folder_checks_entrypoint_without_launching() {
+    let fixture = TestDir::new();
+    let mut manifest = dummy_manifest();
+    manifest["entrypoint"] = json!("bin/plugin");
+    fs::write(
+        fixture.path.join("manifest.json"),
+        serde_json::to_vec(&manifest).expect("serialize manifest"),
+    )
+    .expect("write manifest");
+
+    // The manifest-only loader used by discovery accepts a missing entrypoint.
+    assert!(corsax_core::load_plugin_manifest(&fixture.path).is_ok());
+    // The host-side folder validator rejects it.
+    let error = corsax_core::validate_plugin_folder(&fixture.path)
+        .expect_err("missing entrypoint must be rejected");
+    assert!(
+        matches!(error, HostError::InvalidEntrypoint { .. }),
+        "unexpected error: {error:?}"
+    );
+
+    manifest["entrypoint"] = json!("../outside");
+    fs::write(
+        fixture.path.join("manifest.json"),
+        serde_json::to_vec(&manifest).expect("serialize manifest"),
+    )
+    .expect("write manifest");
+    let error = corsax_core::validate_plugin_folder(&fixture.path)
+        .expect_err("escaping entrypoint must be rejected");
+    assert!(
+        matches!(error, HostError::InvalidEntrypoint { .. }),
+        "unexpected error: {error:?}"
+    );
+
+    let bin_dir = fixture.path.join("bin");
+    fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let entrypoint = bin_dir.join("plugin");
+    fs::write(&entrypoint, b"#!/bin/sh\n").expect("write entrypoint");
+    let mut permissions = fs::metadata(&entrypoint)
+        .expect("entrypoint metadata")
+        .permissions();
+    permissions.set_mode(0o644);
+    fs::set_permissions(&entrypoint, permissions).expect("remove executable bits");
+    manifest["entrypoint"] = json!("bin/plugin");
+    fs::write(
+        fixture.path.join("manifest.json"),
+        serde_json::to_vec(&manifest).expect("serialize manifest"),
+    )
+    .expect("write manifest");
+    let error = corsax_core::validate_plugin_folder(&fixture.path)
+        .expect_err("non-executable entrypoint must be rejected");
+    assert!(
+        matches!(error, HostError::InvalidEntrypoint { .. }),
+        "unexpected error: {error:?}"
+    );
+
+    let mut permissions = fs::metadata(&entrypoint)
+        .expect("entrypoint metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&entrypoint, permissions).expect("make entrypoint executable");
+    let validated =
+        corsax_core::validate_plugin_folder(&fixture.path).expect("valid plugin folder");
+    assert_eq!(validated.id, PLUGIN_ID);
+    assert_eq!(validated.entrypoint, "bin/plugin");
 }
 
 #[test]

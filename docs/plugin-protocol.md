@@ -29,13 +29,23 @@ A plugin is a folder containing `manifest.json` and a standalone executable:
 }
 ```
 
-- `id`: stable, unique plugin identifier (non-empty string); echoed by `hello`.
+- `id`: stable, unique plugin identifier; echoed by `hello` exactly as written.
+  It must be one non-empty filename component, not `.` or `..`, with no leading
+  or trailing whitespace or trailing `.`. Control characters and `<`, `>`, `:`,
+  `"`, `/`, `\`, `|`, `?`, and `*` are invalid. Windows device names (`CON`,
+  `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `CLOCK$`, `COM1`–`COM9`, and
+  `LPT1`–`LPT9`, including superscript variants), including case variants and
+  names with extensions, are also invalid. The Host compares ids
+  case-insensitively for discovery uniqueness and local selection, retaining one
+  deterministic candidate for case variants; the wire value is not normalized.
 - `name`: human-readable display name.
 - `version`: plugin version string.
 - `sdk_version`: integer wire-protocol version; this document defines version `1`.
 - `entrypoint`: path to the plugin executable, relative to the plugin folder.
 
-Unknown manifest fields must be ignored. The `entrypoint` is resolved relative to
+Unknown manifest fields must be ignored. `manifest.json` itself must be a regular,
+non-symlink file inside the plugin folder; the Host rejects symlinked entries and
+checks the resolved manifest location. The `entrypoint` is resolved relative to
 the plugin folder and must not escape it; on Unix the file must be executable.
 
 ## 2. Launch contract
