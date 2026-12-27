@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.13.0](https://github.com/bzamr/corsax/compare/dc922702defd45c584248925605dd2a3b4d545ea..v0.13.0) - 2026-12-27
+#### Features
+- (**schema**) add plugin schema engine and optional SDK types (#15) - ([dc92270](https://github.com/bzamr/corsax/commit/dc922702defd45c584248925605dd2a3b4d545ea)) - Amirreza
+
+- - -
+
 ## [v0.12.0](https://github.com/bzamr/corsax/compare/c5a3221d96ca85a8876448e4b1b27f5faf7fabc2..v0.12.0) - 2026-12-27
 #### Features
 - (**cxp**) add package install update and remove (#14) - ([c5a3221](https://github.com/bzamr/corsax/commit/c5a3221d96ca85a8876448e4b1b27f5faf7fabc2)) - Amirreza
