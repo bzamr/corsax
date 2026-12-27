@@ -335,7 +335,12 @@ fn end_to_end_lifecycle() {
 
     let mut config = Map::new();
     config.insert("region".to_owned(), Value::String("eu".to_owned()));
-    let started = host.start(StartParams { config }).expect("start plugin");
+    let started = host
+        .start(StartParams {
+            config,
+            ..StartParams::default()
+        })
+        .expect("start plugin");
     let socks_addr: std::net::SocketAddr = started
         .socks5_addr
         .parse()
@@ -497,8 +502,11 @@ fn force_killed_plugin_transitions_to_error_without_socket() {
     })));
     let mut host = PluginHost::load(fixture.path()).expect("load plugin");
     host.launch().expect("launch plugin");
-    host.start(StartParams { config: Map::new() })
-        .expect("start plugin");
+    host.start(StartParams {
+        config: Map::new(),
+        ..StartParams::default()
+    })
+    .expect("start plugin");
     assert_eq!(host.state(), PluginState::Running);
 
     let socket_path = PathBuf::from(read_trimmed(&fixture.path().join("socket.path")));

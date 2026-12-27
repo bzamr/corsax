@@ -417,7 +417,10 @@ fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), 
         }
         return Err(ConnectionError::message(detail));
     }
-    let start_params = StartParams { config };
+    let start_params = StartParams {
+        config,
+        ..StartParams::default()
+    };
     let (connection, socks5_addr) = match mode {
         RouteMode::ProxyOnly => {
             let result = match host.start(start_params) {
@@ -529,7 +532,10 @@ fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), 
         cleanup_failed_android_connect(host, mode == RouteMode::Tun);
         return Err(ConnectionError::message(detail));
     }
-    let start_params = StartParams { config };
+    let start_params = StartParams {
+        config,
+        ..StartParams::default()
+    };
     let (connection, socks5_addr) = match mode {
         RouteMode::ProxyOnly => match host.start(start_params) {
             Ok(result) => (

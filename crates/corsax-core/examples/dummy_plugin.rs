@@ -179,6 +179,7 @@ mod unix {
                         id: self.behavior.hello_id.clone(),
                         version: self.behavior.hello_version.clone(),
                         sdk_version: self.behavior.hello_sdk_version,
+                        ..HelloResult::default()
                     };
                     JsonRpc::success(id, &serde_json::to_value(result)?)
                 }
