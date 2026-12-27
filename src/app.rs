@@ -413,7 +413,16 @@ pub fn Root(props: RootProps) -> impl IntoElement {
         .get_untracked()
         .map(|json| parse_config_json(json.as_str()));
     let mode_override = props.mode_override.get_untracked();
-    let mode = mode_override.unwrap_or_else(|| props.mode.get_untracked());
+    #[cfg_attr(
+        not(any(
+            target_os = "android",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )),
+        allow(unused_mut)
+    )]
+    let mut mode = mode_override.unwrap_or_else(|| props.mode.get_untracked());
     let netd_socket = props
         .netd_socket
         .get_untracked()
@@ -430,15 +439,42 @@ pub fn Root(props: RootProps) -> impl IntoElement {
         .helper_user
         .get_untracked()
         .map(|user| user.as_str().to_owned());
-    let state_path = props
+    #[cfg_attr(
+        not(any(
+            target_os = "android",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )),
+        allow(unused_mut)
+    )]
+    let mut state_path = props
         .state_path
         .get_untracked()
         .map(|path| path_from_shared(&path));
-    let discovery_root = props
+    #[cfg_attr(
+        not(any(
+            target_os = "android",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )),
+        allow(unused_mut)
+    )]
+    let mut discovery_root = props
         .discovery_root
         .get_untracked()
         .map(|path| path_from_shared(&path));
-    let selected_plugin_id = props
+    #[cfg_attr(
+        not(any(
+            target_os = "android",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )),
+        allow(unused_mut)
+    )]
+    let mut selected_plugin_id = props
         .selected_plugin_id
         .get_untracked()
         .map(|id| id.as_str().to_owned());
@@ -446,6 +482,38 @@ pub fn Root(props: RootProps) -> impl IntoElement {
         .plugin_override
         .get_untracked()
         .map(|path| path_from_shared(&path));
+    #[cfg(any(
+        target_os = "android",
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    ))]
+    let no_startup_props = plugin_path.is_none()
+        && config.is_none()
+        && state_path.is_none()
+        && discovery_root.is_none()
+        && selected_plugin_id.is_none()
+        && plugin_override.is_none();
+    #[cfg(target_os = "android")]
+    if no_startup_props {
+        apply_android_startup_defaults(
+            &mut discovery_root,
+            &mut state_path,
+            &mut selected_plugin_id,
+            &mut mode,
+            mode_override,
+        );
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    if no_startup_props {
+        apply_desktop_startup_defaults(
+            &mut discovery_root,
+            &mut state_path,
+            &mut selected_plugin_id,
+            &mut mode,
+            mode_override,
+        );
+    }
     let store = AppStore::new(
         WorkerOptions {
             plugin_path,
@@ -495,6 +563,118 @@ pub fn Root(props: RootProps) -> impl IntoElement {
             }
             connection_view(store)
         })
+}
+
+/// Fills Android's private storage paths and persisted startup choices when no
+/// startup props were supplied. Failures fall back to the prop defaults.
+#[cfg(target_os = "android")]
+fn apply_android_startup_defaults(
+    discovery_root: &mut Option<PathBuf>,
+    state_path: &mut Option<PathBuf>,
+    selected_plugin_id: &mut Option<String>,
+    mode: &mut RouteMode,
+    mode_override: Option<RouteMode>,
+) {
+    let files_dir = match crate::android::jni::files_dir() {
+        Ok(files_dir) => files_dir,
+        Err(error) => {
+            tracing::warn!(
+                target: "corsax",
+                "Android app files directory is unavailable: {error}"
+            );
+            return;
+        }
+    };
+    let state_file = crate::android::storage::state_path(&files_dir);
+    let persisted = crate::state::load_state(&state_file);
+    if let Some(id) = persisted.selected_plugin_id() {
+        *selected_plugin_id = Some(id.to_owned());
+    }
+    if mode_override.is_none() {
+        *mode = persisted.mode();
+    }
+    *discovery_root = Some(crate::android::storage::plugins_root(&files_dir));
+    *state_path = Some(state_file);
+}
+
+/// Fills desktop discovery and state paths and persisted startup choices when
+/// no startup props were supplied. Missing or relative HOME leaves them unset.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn apply_desktop_startup_defaults(
+    discovery_root: &mut Option<PathBuf>,
+    state_path: &mut Option<PathBuf>,
+    selected_plugin_id: &mut Option<String>,
+    mode: &mut RouteMode,
+    mode_override: Option<RouteMode>,
+) {
+    let paths = desktop_paths();
+    if let Some(path) = paths.state_path.as_deref() {
+        let persisted = crate::state::load_state(path);
+        if let Some(id) = persisted.selected_plugin_id() {
+            *selected_plugin_id = Some(id.to_owned());
+        }
+        if mode_override.is_none() {
+            *mode = persisted.mode();
+        }
+    }
+    *discovery_root = paths.discovery_root;
+    *state_path = paths.state_path;
+}
+
+/// Filesystem locations used by the desktop app for plugins and state.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopPaths {
+    /// Directory containing installed plugin subfolders.
+    pub discovery_root: Option<PathBuf>,
+    /// File that stores the last-used plugin selection and routing mode.
+    pub state_path: Option<PathBuf>,
+}
+
+/// Resolves the desktop plugin and state paths from the environment.
+///
+/// The home directory must be absolute so the managed layout cannot depend on
+/// the process working directory.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[must_use]
+pub fn desktop_paths() -> DesktopPaths {
+    paths_from(home_dir().as_deref())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn paths_from(home: Option<&Path>) -> DesktopPaths {
+    let home = home.filter(|path| path.is_absolute());
+    DesktopPaths {
+        discovery_root: home.as_ref().map(|home| home.join(".corsax/plugins")),
+        state_path: home.map(|home| home.join(".corsax/state.json")),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| {
+            let drive = std::env::var_os("HOMEDRIVE")?;
+            let path = std::env::var_os("HOMEPATH")?;
+            let mut home = std::ffi::OsString::from(drive);
+            home.push(path);
+            Some(PathBuf::from(home))
+        })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn home_dir() -> Option<PathBuf> {
+    for variable in ["HOME", "USERPROFILE"] {
+        if let Some(path) = std::env::var_os(variable)
+            .map(PathBuf::from)
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            return Some(path);
+        }
+    }
+    None
 }
 
 /// Parses the config JSON built by [`root_with_config`]. The builder only
@@ -668,6 +848,36 @@ fn connection_view(store: AppStore) -> impl IntoElement {
                 ConnectionAction::Disconnect => store.request_disconnect(),
             },
         ))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod desktop_path_tests {
+    use super::*;
+
+    #[test]
+    fn absolute_home_uses_the_single_corsax_layout() {
+        let home = PathBuf::from("/home/test");
+        let paths = paths_from(Some(&home));
+        assert_eq!(
+            paths.discovery_root,
+            Some(home.join(".corsax/plugins")),
+            "discovered plugins live under the managed .corsax directory"
+        );
+        assert_eq!(
+            paths.state_path,
+            Some(home.join(".corsax/state.json")),
+            "state lives alongside the managed plugin directory"
+        );
+    }
+
+    #[test]
+    fn relative_or_missing_home_disables_managed_paths() {
+        for home in [None, Some(Path::new("relative-home")), Some(Path::new(""))] {
+            let paths = paths_from(home);
+            assert_eq!(paths.discovery_root, None);
+            assert_eq!(paths.state_path, None);
+        }
+    }
 }
 
 #[cfg(all(test, unix))]

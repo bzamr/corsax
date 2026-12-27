@@ -1,4 +1,4 @@
-//! Linux TUN → SOCKS5 forwarder.
+//! Unix TUN → SOCKS5 forwarder shared by Linux and Android.
 //!
 //! TUN packets are read and written by dedicated std threads so the NSH UI and
 //! tray never block. A separate current-thread tokio runtime owns `ipstack-geph`
@@ -65,10 +65,11 @@ pub(crate) enum ForwarderError {
     InvalidProxy(SocketAddr),
 }
 
-/// Owned TUN descriptor passed from `corsax-netd`.
+/// Owned TUN descriptor passed from `corsax-netd` on Linux or `VpnService` on
+/// Android.
 pub(crate) type TunDescriptor = OwnedFd;
 
-/// Linux synchronous TUN I/O shared by the reader and writer threads.
+/// Synchronous Unix TUN I/O shared by the reader and writer threads.
 trait TunIo: Send + Sync {
     fn raw_fd(&self) -> RawFd;
     fn recv(&self, buf: &mut [u8]) -> io::Result<usize>;
@@ -123,8 +124,9 @@ impl TunForwarder {
     ) -> Result<Self, ForwarderError> {
         validate_proxy_addr(socks5_addr)?;
         let raw_fd = tun_fd.into_raw_fd();
-        // SAFETY: `raw_fd` is an owned, open descriptor passed by `corsax-netd`
-        // via `SCM_RIGHTS` for a TUN device configured with `IFF_TUN | IFF_NO_PI`
+        // SAFETY: `raw_fd` is an owned, open TUN descriptor transferred by
+        // `corsax-netd` via `SCM_RIGHTS` on Linux or detached by the Android
+        // `VpnService`; on Linux it is configured with `IFF_TUN | IFF_NO_PI`
         // and without `IFF_VNET_HDR`. Ownership transfers on call, including on
         // failure, so `from_fd` closes the descriptor either way.
         let device = unsafe { SyncDevice::from_fd(raw_fd) }.map_err(ForwarderError::Device)?;

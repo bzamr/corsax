@@ -67,6 +67,23 @@ pub fn discover_plugins(discovery_root: &Path) -> Vec<DiscoveredPlugin> {
     plugins
 }
 
+/// Returns installed plugins using the platform's discovery mechanism.
+///
+/// Desktop platforms scan folders beneath `discovery_root` through
+/// [`discover_plugins`]. Android queries plugin APK services and returns
+/// synthetic folders under the same root.
+#[must_use]
+pub(crate) fn discover_platform_plugins(discovery_root: &Path) -> Vec<DiscoveredPlugin> {
+    #[cfg(target_os = "android")]
+    {
+        crate::android::discover_plugins(discovery_root)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        discover_plugins(discovery_root)
+    }
+}
+
 /// Selects a plugin path, giving an explicit development override precedence.
 ///
 /// Without an override, the persisted id is preferred when it is still
