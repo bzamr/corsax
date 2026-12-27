@@ -2,9 +2,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -97,65 +95,14 @@ pub fn save_state(path: &Path, state: &PersistedState) -> Result<(), String> {
     }
     let bytes = serde_json::to_vec_pretty(state)
         .map_err(|error| format!("failed to serialize state: {error}"))?;
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|error| {
-        format!(
-            "failed to create state directory {}: {error}",
-            parent.display()
-        )
-    })?;
-
-    let temp = temp_path(path);
-    let result = (|| -> Result<(), String> {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp).map_err(|error| {
-            format!(
-                "failed to create temporary state file {}: {error}",
-                temp.display()
-            )
-        })?;
-        file.write_all(&bytes).map_err(|error| {
-            format!(
-                "failed to write temporary state file {}: {error}",
-                temp.display()
-            )
-        })?;
-        file.sync_all().map_err(|error| {
-            format!(
-                "failed to sync temporary state file {}: {error}",
-                temp.display()
-            )
-        })?;
-        fs::rename(&temp, path)
-            .map_err(|error| format!("failed to replace state file {}: {error}", path.display()))?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
-}
-
-fn temp_path(path: &Path) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let index = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut name = path.as_os_str().to_os_string();
-    name.push(format!(".tmp.{}.{index}", std::process::id()));
-    PathBuf::from(name)
+    crate::atomic_file::write_atomic(path, &bytes, "state")
 }
 
 #[cfg(test)]
 mod tests {
     use std::env;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use serde_json::json;
 

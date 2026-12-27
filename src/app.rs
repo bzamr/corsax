@@ -43,6 +43,8 @@ pub struct StartupOptions {
     pub helper_user: Option<String>,
     /// Optional file used to persist the last-used selection and mode.
     pub state_path: Option<PathBuf>,
+    /// Optional `settings.json` path; takes precedence over `state_path`.
+    pub settings_path: Option<PathBuf>,
     /// Optional directory containing installed plugin subfolders.
     pub discovery_root: Option<PathBuf>,
     /// Persisted plugin id used to choose the initial selection.
@@ -72,6 +74,7 @@ impl fmt::Debug for StartupOptions {
             .field("helper_binary", &self.helper_binary)
             .field("helper_user", &self.helper_user)
             .field("state_path", &self.state_path)
+            .field("settings_path", &self.settings_path)
             .field("discovery_root", &self.discovery_root)
             .field("selected_plugin_id", &selected_plugin_id)
             .field("plugin_override", &self.plugin_override)
@@ -110,6 +113,9 @@ pub struct RootProps {
     /// Optional file used to persist the last-used selection and mode.
     #[prop(default)]
     pub state_path: Prop<Option<SharedString>>,
+    /// Optional `settings.json` path; takes precedence over `state_path`.
+    #[prop(default)]
+    pub settings_path: Prop<Option<SharedString>>,
     /// Optional directory containing installed plugin subfolders.
     #[prop(default)]
     pub discovery_root: Prop<Option<SharedString>>,
@@ -186,6 +192,7 @@ pub fn root_with_startup(mut options: StartupOptions) -> nsh_core::element::Root
         helper_binary: options.helper_binary,
         helper_user: options.helper_user,
         state_path: options.state_path,
+        settings_path: options.settings_path,
         discovery_root: options.discovery_root,
         selected_plugin_id: options.selected_plugin_id,
         plugin_override,
@@ -202,6 +209,7 @@ struct RootOptions {
     helper_binary: Option<PathBuf>,
     helper_user: Option<String>,
     state_path: Option<PathBuf>,
+    settings_path: Option<PathBuf>,
     discovery_root: Option<PathBuf>,
     selected_plugin_id: Option<String>,
     plugin_override: Option<PathBuf>,
@@ -219,6 +227,7 @@ impl RootOptions {
             helper_binary: None,
             helper_user: None,
             state_path: None,
+            settings_path: None,
             discovery_root: None,
             selected_plugin_id: None,
             plugin_override: None,
@@ -262,6 +271,11 @@ fn build_root(options: RootOptions) -> nsh_core::element::Root {
             .into(),
         state_path: options
             .state_path
+            .as_ref()
+            .map(|path| shared_path(path))
+            .into(),
+        settings_path: options
+            .settings_path
             .as_ref()
             .map(|path| shared_path(path))
             .into(),
@@ -466,6 +480,19 @@ pub fn Root(props: RootProps) -> impl IntoElement {
         )),
         allow(unused_mut)
     )]
+    let mut settings_path = props
+        .settings_path
+        .get_untracked()
+        .map(|path| path_from_shared(&path));
+    #[cfg_attr(
+        not(any(
+            target_os = "android",
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )),
+        allow(unused_mut)
+    )]
     let mut discovery_root = props
         .discovery_root
         .get_untracked()
@@ -496,6 +523,7 @@ pub fn Root(props: RootProps) -> impl IntoElement {
     let no_startup_props = plugin_path.is_none()
         && config.is_none()
         && state_path.is_none()
+        && settings_path.is_none()
         && discovery_root.is_none()
         && selected_plugin_id.is_none()
         && plugin_override.is_none();
@@ -504,6 +532,7 @@ pub fn Root(props: RootProps) -> impl IntoElement {
         apply_android_startup_defaults(
             &mut discovery_root,
             &mut state_path,
+            &mut settings_path,
             &mut selected_plugin_id,
             &mut mode,
             mode_override,
@@ -514,6 +543,7 @@ pub fn Root(props: RootProps) -> impl IntoElement {
         apply_desktop_startup_defaults(
             &mut discovery_root,
             &mut state_path,
+            &mut settings_path,
             &mut selected_plugin_id,
             &mut mode,
             mode_override,
@@ -526,6 +556,7 @@ pub fn Root(props: RootProps) -> impl IntoElement {
             mode,
             netd_socket,
             state_path,
+            settings_path,
             discovery_root,
             selected_plugin_id,
             plugin_override,
@@ -576,6 +607,7 @@ pub fn Root(props: RootProps) -> impl IntoElement {
 fn apply_android_startup_defaults(
     discovery_root: &mut Option<PathBuf>,
     state_path: &mut Option<PathBuf>,
+    settings_path: &mut Option<PathBuf>,
     selected_plugin_id: &mut Option<String>,
     mode: &mut RouteMode,
     mode_override: Option<RouteMode>,
@@ -590,16 +622,30 @@ fn apply_android_startup_defaults(
             return;
         }
     };
-    let state_file = crate::android::storage::state_path(&files_dir);
-    let persisted = crate::state::load_state(&state_file);
-    if let Some(id) = persisted.selected_plugin_id() {
+    let paths = crate::paths::CorsaxPaths::new(&files_dir);
+    if let Err(error) = paths.ensure_dirs() {
+        tracing::warn!(
+            target: "corsax",
+            "could not create Android storage directories under {}: {error}",
+            paths.root.display()
+        );
+    }
+    if let Err(error) = crate::settings::migrate_legacy_layout(&paths) {
+        tracing::warn!(
+            target: "corsax",
+            "could not migrate Android legacy storage: {error}"
+        );
+    }
+    let settings = crate::settings::load_settings(&paths.settings_file);
+    if let Some(id) = settings.selected_plugin() {
         *selected_plugin_id = Some(id.to_owned());
     }
     if mode_override.is_none() {
-        *mode = persisted.mode();
+        *mode = settings.active_mode();
     }
-    *discovery_root = Some(crate::android::storage::plugins_root(&files_dir));
-    *state_path = Some(state_file);
+    *discovery_root = Some(paths.plugins_dir.clone());
+    *settings_path = Some(paths.settings_file.clone());
+    *state_path = Some(paths.legacy_state_file());
 }
 
 /// Initializes desktop tracing and fills desktop discovery and state paths and
@@ -609,12 +655,15 @@ fn apply_android_startup_defaults(
 fn apply_desktop_startup_defaults(
     discovery_root: &mut Option<PathBuf>,
     state_path: &mut Option<PathBuf>,
+    settings_path: &mut Option<PathBuf>,
     selected_plugin_id: &mut Option<String>,
     mode: &mut RouteMode,
     mode_override: Option<RouteMode>,
 ) {
-    let DesktopStartup { paths, persisted } = desktop_startup();
-    if paths.state_path.is_some() {
+    let DesktopStartup {
+        paths, persisted, ..
+    } = desktop_startup();
+    if paths.settings_file.is_some() {
         if let Some(id) = persisted.selected_plugin_id() {
             *selected_plugin_id = Some(id.to_owned());
         }
@@ -624,19 +673,32 @@ fn apply_desktop_startup_defaults(
     }
     *discovery_root = paths.discovery_root;
     *state_path = paths.state_path;
+    *settings_path = paths.settings_file;
 }
 
-/// Filesystem locations used by the desktop app for plugins and state.
+/// Filesystem locations used by the desktop app for plugins, settings, and data.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DesktopPaths {
+    /// Data root directory (`~/.corsax/`).
+    pub root: Option<PathBuf>,
+    /// Disposable plugin runtime bundle directory (`<root>/plugins/`).
+    pub plugins_dir: Option<PathBuf>,
+    /// Persistent per-plugin data directory (`<root>/data/`).
+    pub data_dir: Option<PathBuf>,
+    /// Opt-in log directory (`<root>/logs/`).
+    pub logs_dir: Option<PathBuf>,
+    /// Disposable cache directory (`<root>/cache/`).
+    pub cache_dir: Option<PathBuf>,
+    /// Host preferences file (`<root>/settings.json`).
+    pub settings_file: Option<PathBuf>,
     /// Directory containing installed plugin subfolders.
     pub discovery_root: Option<PathBuf>,
-    /// File that stores the last-used plugin selection and routing mode.
+    /// Legacy state file that stores last-used selection and mode.
     pub state_path: Option<PathBuf>,
 }
 
-/// Resolves the desktop plugin and state paths from the environment.
+/// Resolves the desktop paths from the environment.
 ///
 /// The home directory must be absolute so the managed layout cannot depend on
 /// the process working directory.
@@ -650,13 +712,15 @@ pub fn desktop_paths() -> DesktopPaths {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DesktopStartup {
-    /// Filesystem locations for installed plugins and persisted state.
+    /// Filesystem locations for plugins, settings, and data.
     pub paths: DesktopPaths,
     /// Persisted last-used plugin selection and routing mode.
     pub persisted: PersistedState,
+    /// Host preferences loaded from `settings.json`.
+    pub settings: crate::settings::Settings,
 }
 
-/// Initializes desktop tracing and resolves paths and persisted startup state.
+/// Initializes desktop tracing and resolves paths, migration, and settings.
 ///
 /// Tracing initialization is skipped when a subscriber is already installed, so
 /// repeated calls are harmless. Both the direct desktop binary in `src/main.rs`
@@ -664,18 +728,39 @@ pub struct DesktopStartup {
 /// runner (`nsh package --target linux`) builds [`Root`] directly and does not
 /// execute `src/main.rs`, so CLI flags (`--plugin`, `--config`, `--mode`,
 /// `--help`) and `main`'s `AppOptions` (title, app id, size) are not applied
-/// there; paths, persisted state, and tracing initialization are shared.
+/// there; paths, migration, persisted state, and tracing initialization are
+/// shared.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 #[must_use]
 pub fn desktop_startup() -> DesktopStartup {
     init_desktop_tracing();
     let paths = desktop_paths();
-    let persisted = paths
-        .state_path
-        .as_deref()
-        .map(crate::state::load_state)
-        .unwrap_or_default();
-    DesktopStartup { paths, persisted }
+    let mut settings = crate::settings::Settings::default();
+    if let Some(root) = paths.root.as_deref() {
+        let resolver = crate::paths::CorsaxPaths::new(root);
+        if let Err(error) = resolver.ensure_dirs() {
+            tracing::warn!(
+                target: "corsax",
+                "could not create Corsax storage directories under {}: {error}",
+                resolver.root.display()
+            );
+        }
+        if let Err(error) = crate::settings::migrate_legacy_layout(&resolver) {
+            tracing::warn!(
+                target: "corsax",
+                "could not migrate legacy Corsax storage: {error}"
+            );
+        }
+        if let Some(settings_file) = paths.settings_file.as_deref() {
+            settings = crate::settings::load_settings(settings_file);
+        }
+    }
+    let persisted = PersistedState::from(&settings);
+    DesktopStartup {
+        paths,
+        persisted,
+        settings,
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -687,10 +772,18 @@ fn init_desktop_tracing() {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn paths_from(home: Option<&Path>) -> DesktopPaths {
-    let home = home.filter(|path| path.is_absolute());
+    let Some(home) = home.and_then(crate::paths::CorsaxPaths::from_home) else {
+        return DesktopPaths::default();
+    };
     DesktopPaths {
-        discovery_root: home.as_ref().map(|home| home.join(".corsax/plugins")),
-        state_path: home.map(|home| home.join(".corsax/state.json")),
+        root: Some(home.root.clone()),
+        plugins_dir: Some(home.plugins_dir.clone()),
+        data_dir: Some(home.data_dir.clone()),
+        logs_dir: Some(home.logs_dir.clone()),
+        cache_dir: Some(home.cache_dir.clone()),
+        settings_file: Some(home.settings_file.clone()),
+        discovery_root: Some(home.plugins_dir.clone()),
+        state_path: Some(home.legacy_state_file()),
     }
 }
 
@@ -901,16 +994,23 @@ mod desktop_path_tests {
     #[test]
     fn absolute_home_uses_the_single_corsax_layout() {
         let home = PathBuf::from("/home/test");
+        let root = home.join(".corsax");
         let paths = paths_from(Some(&home));
+        assert_eq!(paths.root, Some(root.clone()));
+        assert_eq!(paths.plugins_dir, Some(root.join("plugins")));
+        assert_eq!(paths.data_dir, Some(root.join("data")));
+        assert_eq!(paths.logs_dir, Some(root.join("logs")));
+        assert_eq!(paths.cache_dir, Some(root.join("cache")));
+        assert_eq!(paths.settings_file, Some(root.join("settings.json")));
         assert_eq!(
             paths.discovery_root,
-            Some(home.join(".corsax/plugins")),
+            Some(root.join("plugins")),
             "discovered plugins live under the managed .corsax directory"
         );
         assert_eq!(
             paths.state_path,
-            Some(home.join(".corsax/state.json")),
-            "state lives alongside the managed plugin directory"
+            Some(root.join("state.json")),
+            "legacy state stays alongside the managed directory for migration"
         );
     }
 
@@ -918,6 +1018,8 @@ mod desktop_path_tests {
     fn relative_or_missing_home_disables_managed_paths() {
         for home in [None, Some(Path::new("relative-home")), Some(Path::new(""))] {
             let paths = paths_from(home);
+            assert_eq!(paths.root, None);
+            assert_eq!(paths.settings_file, None);
             assert_eq!(paths.discovery_root, None);
             assert_eq!(paths.state_path, None);
         }

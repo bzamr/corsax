@@ -4,6 +4,8 @@ mod common;
 
 // Include the private worker modules in this test crate so their shutdown API
 // can be exercised without making application-internal types public.
+#[path = "../src/atomic_file.rs"]
+mod atomic_file;
 #[path = "../src/config.rs"]
 mod config;
 #[path = "../src/connection.rs"]
@@ -15,6 +17,10 @@ mod forwarder;
 mod mode;
 #[path = "../src/netd.rs"]
 mod netd;
+#[path = "../src/paths.rs"]
+mod paths;
+#[path = "../src/settings.rs"]
+mod settings;
 #[path = "../src/state.rs"]
 mod state;
 #[cfg(target_os = "linux")]
@@ -42,6 +48,7 @@ fn spawn_worker(
         mode: RouteMode::ProxyOnly,
         netd_socket: None,
         state_path: None,
+        settings_path: None,
         discovery_root: None,
         selected_plugin_id: None,
         plugin_override: None,
@@ -271,6 +278,7 @@ fn connect_loads_automatic_config_and_persists_last_used_state() {
         mode: RouteMode::ProxyOnly,
         netd_socket: None,
         state_path: Some(state_path.clone()),
+        settings_path: None,
         discovery_root: None,
         selected_plugin_id: None,
         plugin_override: None,
@@ -315,6 +323,7 @@ fn select_plugin_loads_new_plugin_config_on_next_connect() {
         mode: RouteMode::ProxyOnly,
         netd_socket: None,
         state_path: Some(state_path.clone()),
+        settings_path: None,
         discovery_root: None,
         selected_plugin_id: Some(first_id),
         plugin_override: None,
@@ -360,6 +369,7 @@ fn select_plugin_with_missing_config_sends_empty_object() {
         mode: RouteMode::ProxyOnly,
         netd_socket: None,
         state_path: Some(state_path.clone()),
+        settings_path: None,
         discovery_root: None,
         selected_plugin_id: Some(first_id),
         plugin_override: None,

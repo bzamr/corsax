@@ -32,10 +32,14 @@ fn main() -> impl std::process::Termination {
     // The NSH package runner builds `Root` directly and does not execute this
     // `main`, so CLI flags and `AppOptions` apply only to the direct binary;
     // paths, persisted state, and tracing come from the shared helper.
-    let corsax::DesktopStartup { paths, persisted } = corsax::desktop_startup();
+    let corsax::DesktopStartup {
+        paths, persisted, ..
+    } = corsax::desktop_startup();
     let corsax::DesktopPaths {
         discovery_root,
         state_path,
+        settings_file,
+        ..
     } = paths;
     let config = match config_path {
         Some(path) => match corsax::load_plugin_config(&path) {
@@ -53,6 +57,7 @@ fn main() -> impl std::process::Termination {
     startup.config = config;
     startup.mode = persisted.mode();
     startup.state_path = state_path;
+    startup.settings_path = settings_file;
     startup.discovery_root = discovery_root;
     startup.selected_plugin_id = persisted.selected_plugin_id().map(str::to_owned);
     startup.plugin_override = plugin_override;

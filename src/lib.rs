@@ -3,6 +3,7 @@
 #[cfg(any(target_os = "android", test))]
 mod android;
 mod app;
+mod atomic_file;
 mod cli;
 mod config;
 mod connection;
@@ -12,10 +13,12 @@ mod forwarder;
 mod helper;
 mod mode;
 mod netd;
+mod paths;
 mod platform;
 #[cfg(any(target_os = "android", test))]
 mod plugin_rpc;
 pub mod plugins;
+mod settings;
 mod state;
 mod store;
 #[cfg(target_os = "linux")]
@@ -32,7 +35,11 @@ pub use cli::{CliAction, CliInvocation, USAGE, parse_args, parse_invocation};
 pub use config::{load_plugin_config, load_plugin_config_or_empty};
 pub use discovery::{DiscoveredPlugin, discover_plugins, select_plugin_path};
 pub use mode::RouteMode;
+pub use paths::CorsaxPaths;
 pub use plugins::{InstalledPlugin, import_plugin_config, install_plugin};
+pub use settings::{
+    CloseBehavior, MigrationReport, Settings, load_settings, migrate_legacy_layout, save_settings,
+};
 pub use state::{PersistedState, load_state, save_state};
 
 use nsh_core::prelude::*;
