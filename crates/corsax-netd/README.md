@@ -3,10 +3,12 @@
 Hardened Linux privileged helper for Corsax TUN mode, implementing the Linux
 half of [ADR-0004](../../docs/adr/0004-least-privilege-cross-platform-tun-mode.md).
 
-> **App integration:** The Corsax desktop app talks to this daemon only in its
-> explicit `--mode tun` launch mode. The default `--mode proxy_only` uses the
-> plugin's local SOCKS5 endpoint and never contacts `corsax-netd` or creates a
-> TUN device. In tun mode the app connects to
+> **App integration:** The Corsax desktop app talks to this daemon only in TUN
+> mode, selected in the window or with explicit `--mode tun`. Proxy mode uses
+> the plugin's local SOCKS5 endpoint and never contacts `corsax-netd` or creates
+> a TUN device. If netd is unavailable, the window shows a non-fatal error and
+> offers **Use Proxy** unless an explicit `--mode` CLI lock prevents the change.
+> In tun mode the app connects to
 > `/run/corsax-netd/netd.sock`, requests a `CreateTun` session with a `CgroupV2`
 > selector carrying the plugin PID, keeps the UDS stream open for the tunnel
 > lifetime, and relies on the daemon to tear everything down when the app
@@ -42,7 +44,7 @@ enabled; every MVP session records and uses `TeardownPolicy::CleanAll`.
 - `src/protocol.rs` — strict fixed-layout versioned IPC messages and typed
   validation (table id, fwmark, bypass selector, priorities, interface name,
   IPv4 prefix).
-- `src/peercred.rs` — `SO_PEERCRED` lookup and uid-or-gid allowlist policy.
+- `src/peercred.rs` — `SO_PEERCRED` lookup and uid/gid/group-membership policy.
 - `src/fdpass.rs` — strict single-fd `SCM_RIGHTS` send/receive.
 - `src/state.rs` — state record schema, atomic write, corrupt-state handling.
 - `src/netlink.rs` — direct blocking `NETLINK_ROUTE` link/address/rule/route
@@ -54,15 +56,17 @@ enabled; every MVP session records and uses `TeardownPolicy::CleanAll`.
   link-fd lifetime, rollback, teardown, and stale-directory recovery.
 - `src/linux.rs` — `SystemOps` implementation using `tun-rs`
   (`default-features = false`), `netlink.rs`, and the cgroup/BPF runtime.
-- `src/main.rs` — daemon CLI, socket setup, signalfd + poll loop, session
+- `src/main.rs` — daemon CLI, group/socket setup, signalfd + poll loop, session
   lifecycle.
+- `systemd/corsax-netd.service` — minimal system service for daily use.
+- `INSTALL.md` — concise systemd installation and verification guide.
 - `examples/netd_client.rs` — test client harness used by the netns script.
 - `tests/standalone_netns.sh` — isolated `unshare -rn` verification script.
 
 ## CLI flags
 
 ```text
-corsax-netd [--socket PATH] [--state PATH] [--client-uid UID] [--client-gid GID]
+corsax-netd [--socket PATH] [--state PATH] [--client-uid UID] [--client-gid GID|GROUP]
 ```
 
 | Flag | Default | Meaning |
@@ -70,14 +74,23 @@ corsax-netd [--socket PATH] [--state PATH] [--client-uid UID] [--client-gid GID]
 | `--socket PATH` | `/run/corsax-netd/netd.sock` | UDS path to create. Socket mode is `0660`; missing parent directories are created. |
 | `--state PATH` | `/run/corsax-netd/state.json` | Atomic session state file used for crash recovery. |
 | `--client-uid UID` | unset | Authorize peers whose effective uid equals `UID`; also sets the socket's owner uid so that peer can connect to the `0660` socket. |
-| `--client-gid GID` | unset | Authorize peers whose effective gid equals `GID`; also sets the socket's group ownership so that group can connect to the `0660` socket. Unmapped ids in a user namespace are tolerated with a warning. |
+| `--client-gid GID/GROUP` | unset | Authorize peers whose effective gid or account group memberships include `GID`/`GROUP`; also sets the socket's group ownership for the `0660` socket. Names are resolved with the system group database. Numeric ids in a user namespace retain the warning-and-continue behavior. |
 | `--help`, `-h` | — | Print usage and exit successfully. |
 
 If neither `--client-uid` nor `--client-gid` is supplied, the daemon defaults
-to **root-only** (`uid 0`). Peers are authorized when their uid **or** gid is
-in the configured allowlist. The example client flags are documented in
+to **root-only** (`uid 0`). Peers are authorized when their uid, effective gid,
+or account group memberships match the configured allowlist. Group membership
+lookup is size-bounded and fails closed. The example client flags are documented in
 `examples/netd_client.rs --help`; `--selector cgroup_v2` requires
 `--plugin-pid`.
+
+## systemd installation
+
+See [INSTALL.md](INSTALL.md) for the concise one-time group/user and systemctl
+instructions. The supplied [system unit](systemd/corsax-netd.service) runs as
+root with `--client-gid corsax`, creating `/run/corsax-netd/netd.sock` as
+`root:corsax` with mode `0660`. A named-group lookup or ownership failure stops
+startup instead of silently leaving a root-owned socket.
 
 ### Socket ownership and access model (MVP)
 
@@ -89,7 +102,8 @@ path in root-owned setup can do that.
 - `--client-uid UID` authorizes that uid via `SO_PEERCRED` and chowns the
   socket owner to `UID` so the desktop user can traverse and connect to the
   `0660` socket.
-- `--client-gid GID` authorizes that gid and sets the socket group ownership.
+- `--client-gid GID|GROUP` authorizes that gid or the named group's members
+  (including supplementary groups) and sets the socket group ownership.
 - With both flags, both sides are applied; with neither, the socket stays
   `root:root` and only root is authorized.
 
@@ -102,12 +116,13 @@ stricter separation, prefer `root:<dedicated-group>` with `--client-gid` (for
 example a `corsax` group) and mode `0660`; the daemon already supports this
 without chowning the owner.
 
-If the requested `chown` fails (for example an unmapped id in a user
-namespace), the daemon logs a warning and continues so the standalone netns
-tests remain tolerant. On a normal host, watch for a `chown ... failed` warning:
-the socket may remain root-owned and an unprivileged client will get `EACCES`.
-The parent directory is created by the daemon; keep it root-owned and `0755`
-(never world-writable).
+For a named group, a failed `chown` is a startup error: the daemon never
+publishes a root-owned socket after failing to apply the requested group. For
+numeric ids, an unmapped id in a user namespace still logs a warning and
+continues for the standalone netns tests. On a normal host, watch for a
+`chown ... failed` warning with numeric ids: the socket may remain root-owned
+and an unprivileged client will get `EACCES`. The parent directory is created
+by the daemon; keep it root-owned and `0755` (never world-writable).
 
 ## Wire protocol summary
 
@@ -149,11 +164,13 @@ allowed at a time; another authorized client receives `Busy`.
 
 - **`SO_PEERCRED` authorization and socket ownership:** every accepted
   connection reads kernel peer credentials via `getsockopt(SO_PEERCRED)` and
-  checks the configured uid/gid allowlist. Empty allowlists deny all; the
-  daemon defaults to uid 0. The socket is mode `0660` and is chowned to the
-  configured `--client-uid`/`--client-gid` so authorized peers can traverse and
-  connect to `/run/corsax-netd/netd.sock`; if neither flag is set the socket
-  stays root-owned and only root can connect.
+  checks the configured uid/gid allowlist. If that fails, the daemon resolves
+  the peer account's supplementary groups with a size-bounded, fail-closed NSS
+  lookup before deciding. Empty allowlists deny all; the daemon defaults to
+  uid 0. The socket is mode `0660` and is chowned to the configured
+  `--client-uid`/`--client-gid` so authorized peers can traverse and connect to
+  `/run/corsax-netd/netd.sock`; if neither flag is set the socket stays
+  root-owned and only root can connect.
 - **Strict `SCM_RIGHTS` validation:** receive checks `MSG_CTRUNC`/`MSG_TRUNC`,
   exact `msg_controllen`, exactly one `SOL_SOCKET`/`SCM_RIGHTS` control message,
   exact `cmsg_len == CMSG_LEN(sizeof(RawFd))`, exactly one fd, and the marker
@@ -282,18 +299,18 @@ This workflow is for a real privileged manual verification session; the
 non-privileged test suite and the standalone netns script do not enable TUN
 mode on the host.
 
-1. Build the daemon and app, then start `corsax-netd` as root with peer
-   authorization for the desktop user, for example:
+1. For normal daily use, follow [INSTALL.md](INSTALL.md) to install the system
+   unit and authorize the desktop user's `corsax` group membership. For a
+   manual verification session, start the daemon as root with the same literal
+   group name:
 
    ```bash
-   sudo corsax-netd --client-uid "$(id -u)"
+   sudo corsax-netd --client-gid corsax
    ```
 
-   Use `--client-gid` if you prefer group-based authorization (recommended for
-   multi-user setups with a dedicated `corsax` group); it also sets the socket's
-   group ownership. With neither flag the daemon accepts root only. If netd logs
-   a `chown ... failed` warning on the host, the explicit ownership was not
-   applied and the client may see `EACCES`.
+   With neither credential flag the daemon accepts root only. Named-group
+   lookup or ownership failures stop startup; numeric-id namespace warnings
+   are documented above.
 
 2. Launch the app with a plugin in tun mode:
 

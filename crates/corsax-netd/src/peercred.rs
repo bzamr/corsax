@@ -69,6 +69,29 @@ impl AllowedPeers {
     pub fn authorize(&self, cred: &PeerCred) -> Result<(), PeerCredError> {
         check_peer_cred(self, cred)
     }
+
+    /// Authorizes a peer using its uid, effective gid, or supplementary groups.
+    ///
+    /// # Errors
+    /// Returns [`PeerCredError::Denied`] when none of the supplied identities
+    /// or group memberships are in the allowlist.
+    pub fn authorize_with_groups(
+        &self,
+        cred: &PeerCred,
+        groups: &[u32],
+    ) -> Result<(), PeerCredError> {
+        if self.uids.contains(&cred.uid)
+            || self.gids.contains(&cred.gid)
+            || groups.iter().any(|gid| self.gids.contains(gid))
+        {
+            Ok(())
+        } else {
+            Err(PeerCredError::Denied {
+                uid: cred.uid,
+                gid: cred.gid,
+            })
+        }
+    }
 }
 
 /// Pure authorization policy: a peer is accepted if its uid or gid is listed.
@@ -162,6 +185,20 @@ mod tests {
         assert!(check_peer_cred(&allowed, &cred(1001, 500)).is_ok());
         assert!(allowed.authorize(&cred(1000, 0)).is_ok());
         assert!(allowed.authorize(&cred(2000, 600)).is_err());
+    }
+
+    #[test]
+    fn supplementary_group_membership_is_authorized() {
+        let mut allowed = AllowedPeers::new();
+        allowed.allow_gid(500);
+        let peer = cred(1001, 9999);
+
+        assert!(allowed.authorize_with_groups(&peer, &[500]).is_ok());
+        assert!(allowed.authorize_with_groups(&peer, &[600]).is_err());
+        assert!(allowed.authorize_with_groups(&peer, &[]).is_err());
+
+        allowed.allow_uid(1001);
+        assert!(allowed.authorize_with_groups(&peer, &[]).is_ok());
     }
 
     #[cfg(target_os = "linux")]

@@ -1,0 +1,14 @@
+[Unit]
+Description=Corsax TUN helper daemon
+After=network.target
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/corsax-netd --socket /run/corsax-netd/netd.sock --client-gid corsax
+RuntimeDirectory=corsax-netd
+RuntimeDirectoryMode=0755
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
