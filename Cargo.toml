@@ -38,6 +38,7 @@ tun-rs = { version = "2.8", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 corsax-netd = { path = "crates/corsax-netd" }
+keyring = "4.2"
 nsh-platform-linux = { version = "0.10.1", default-features = false, features = ["svg", "net"] }
 
 [target.'cfg(target_os = "android")'.dependencies]

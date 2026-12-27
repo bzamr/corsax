@@ -15,9 +15,11 @@ mod mode;
 mod netd;
 mod paths;
 mod platform;
+pub mod plugin_files;
 #[cfg(any(target_os = "android", test))]
 mod plugin_rpc;
 pub mod plugins;
+pub mod secret_store;
 mod settings;
 mod state;
 mod store;
@@ -36,7 +38,11 @@ pub use config::{load_plugin_config, load_plugin_config_or_empty};
 pub use discovery::{DiscoveredPlugin, discover_plugins, select_plugin_path};
 pub use mode::RouteMode;
 pub use paths::CorsaxPaths;
+pub use plugin_files::{delete_plugin_file, import_plugin_file, resolve_plugin_file};
 pub use plugins::{InstalledPlugin, import_plugin_config, install_plugin};
+#[cfg(target_os = "linux")]
+pub use secret_store::KeyringSecretStore;
+pub use secret_store::{MemorySecretStore, SecretStore};
 pub use settings::{
     CloseBehavior, MigrationReport, Settings, load_settings, migrate_legacy_layout, save_settings,
 };
