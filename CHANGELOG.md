@@ -2,6 +2,16 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.10.0](https://github.com/bzamr/corsax/compare/09b90a16007e07919d8fc4f0f8591ef71947ef7d..v0.10.0) - 2026-12-27
+#### Features
+- (**storage**) add managed .corsax layout and legacy migration (#12) - ([16b288e](https://github.com/bzamr/corsax/commit/16b288e6197efe132f1b45c821580c42c027c312)) - Amirreza
+#### Documentation
+- document plugin storage, schema, and packaging (#11) - ([df24a60](https://github.com/bzamr/corsax/commit/df24a60f7dc13402b7f9489185d0e595ba1c2c9e)) - Amirreza
+#### Refactoring
+- refactor dependencies and improve documentation for desktop features (#10) - ([09b90a1](https://github.com/bzamr/corsax/commit/09b90a16007e07919d8fc4f0f8591ef71947ef7d)) - Amirreza
+
+- - -
+
 ## [v0.9.0](https://github.com/bzamr/corsax/compare/8227ff05c25359a3371fa72f39fe94c73688637e..v0.9.0) - 2026-12-27
 #### Features
 - (**android**) add Android VpnService and plugin APK support (#9) - ([8227ff0](https://github.com/bzamr/corsax/commit/8227ff05c25359a3371fa72f39fe94c73688637e)) - Amirreza
