@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.11.0](https://github.com/bzamr/corsax/compare/0f645f480bc74a9804143d5524b26d3653b0b906..v0.11.0) - 2026-12-27
+#### Features
+- (**storage**) add host secret store and plugin file helpers (#13) - ([0f645f4](https://github.com/bzamr/corsax/commit/0f645f480bc74a9804143d5524b26d3653b0b906)) - Amirreza
+
+- - -
+
 ## [v0.10.0](https://github.com/bzamr/corsax/compare/09b90a16007e07919d8fc4f0f8591ef71947ef7d..v0.10.0) - 2026-12-27
 #### Features
 - (**storage**) add managed .corsax layout and legacy migration (#12) - ([16b288e](https://github.com/bzamr/corsax/commit/16b288e6197efe132f1b45c821580c42c027c312)) - Amirreza
