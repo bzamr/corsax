@@ -7,8 +7,6 @@
 //! independent from the JNI transport so it can be unit-tested on the host with
 //! a mock transport.
 
-#![cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-
 use std::time::{Duration, Instant};
 
 use corsax_core::{
