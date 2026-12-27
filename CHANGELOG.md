@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.8.0](https://github.com/bzamr/corsax/compare/e981adb19a9b9bdcf5fb1b94d8f970ebc6f5ec54..v0.8.0) - 2026-12-27
+#### Features
+- enhance plugin validation, authorization, and UI setup features (#8) - ([e981adb](https://github.com/bzamr/corsax/commit/e981adb19a9b9bdcf5fb1b94d8f970ebc6f5ec54)) - Amirreza
+
+- - -
+
 ## [v0.7.0](https://github.com/bzamr/corsax/compare/9b3a993eea26e65e1458698fb2c02c06e460d76c..v0.7.0) - 2026-12-26
 #### Features
 - implement RouteMode enum and TUN device management features (#7) - ([9b3a993](https://github.com/bzamr/corsax/commit/9b3a993eea26e65e1458698fb2c02c06e460d76c)) - Amirreza
