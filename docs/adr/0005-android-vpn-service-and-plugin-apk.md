@@ -69,8 +69,8 @@ plugin service. Pending waiters are released on errors, revoke, and service dest
 
 ### Out of scope
 
-- DNS overrides or resolver changes (deferred to ADR-0006; ADR-0004's Day 8 DNS reference is not part
-  of this ADR).
+- DNS overrides or resolver changes (deferred to a future ADR; ADR-0006 now covers plugin storage,
+  schema, and packaging instead; ADR-0004's Day 8 DNS reference is not part of this ADR).
 - APK signature pinning or plugin signing verification.
 - Day 6 foreground-service notification polish.
 - Plugin code, dex, or binaries inside the main APK.
