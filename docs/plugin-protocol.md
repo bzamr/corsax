@@ -336,6 +336,6 @@ Host should send `stop` and allow a short grace period before terminating the ch
 ## 8. Reference SDK
 
 The `corsax-plugin-sdk` Rust crate (MIT OR Apache-2.0) provides Serde types for
-`manifest.json` and the core v1 payloads, plus method-name and error-code constants. It has
-no dependency on the Corsax Host or an async runtime. Plugins in other languages
-only need to follow this document.
+`manifest.json`, the core v1 payloads, and the optional schema and action payloads,
+plus method-name and error-code constants. It has no dependency on the Corsax Host
+or an async runtime. Plugins in other languages only need to follow this document.

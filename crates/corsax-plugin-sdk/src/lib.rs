@@ -28,8 +28,8 @@ mod messages;
 
 pub use manifest::{Manifest, is_safe_plugin_id, plugin_id_eq, plugin_id_key};
 pub use messages::{
-    HelloResult, LogLevel, LogParams, PluginState, StartParams, StartResult, StatusResult,
-    StopResult,
+    ActionDescriptor, GetSchemasResult, HelloResult, InvokeActionParams, InvokeActionResult,
+    LogLevel, LogParams, PluginState, StartParams, StartResult, StatusResult, StopResult,
 };
 pub use serde_json::{Map, Value};
 
@@ -46,6 +46,10 @@ pub const METHOD_STOP: &str = "stop";
 pub const METHOD_STATUS: &str = "status";
 /// JSON-RPC method name for the `log` notification.
 pub const METHOD_LOG: &str = "log";
+/// JSON-RPC method name for the optional `get_schemas` request.
+pub const METHOD_GET_SCHEMAS: &str = "get_schemas";
+/// JSON-RPC method name for the optional `invoke_action` request.
+pub const METHOD_INVOKE_ACTION: &str = "invoke_action";
 
 /// JSON-RPC 2.0 parse error code.
 pub const ERROR_PARSE_ERROR: i32 = -32700;

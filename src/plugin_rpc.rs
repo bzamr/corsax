@@ -432,7 +432,13 @@ mod tests {
         let mut config = serde_json::Map::new();
         config.insert("region".to_owned(), Value::from("eu"));
         let start = client
-            .start(StartParams { config }, TEST_TIMEOUT)
+            .start(
+                StartParams {
+                    config,
+                    ..StartParams::default()
+                },
+                TEST_TIMEOUT,
+            )
             .expect("start");
         assert_eq!(start.socks5_addr, "127.0.0.1:1080");
 

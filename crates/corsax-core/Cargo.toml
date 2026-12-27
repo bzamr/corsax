@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 corsax-plugin-sdk = { path = "../corsax-plugin-sdk" }
+jsonschema = { version = "0.67", default-features = false }
 jsonrpc-lite = "0.7"
 serde_json = "1"
 thiserror = "2"
