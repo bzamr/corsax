@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.9.0](https://github.com/bzamr/corsax/compare/8227ff05c25359a3371fa72f39fe94c73688637e..v0.9.0) - 2026-12-27
+#### Features
+- (**android**) add Android VpnService and plugin APK support (#9) - ([8227ff0](https://github.com/bzamr/corsax/commit/8227ff05c25359a3371fa72f39fe94c73688637e)) - Amirreza
+
+- - -
+
 ## [v0.8.0](https://github.com/bzamr/corsax/compare/e981adb19a9b9bdcf5fb1b94d8f970ebc6f5ec54..v0.8.0) - 2026-12-27
 #### Features
 - enhance plugin validation, authorization, and UI setup features (#8) - ([e981adb](https://github.com/bzamr/corsax/commit/e981adb19a9b9bdcf5fb1b94d8f970ebc6f5ec54)) - Amirreza
