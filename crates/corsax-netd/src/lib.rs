@@ -19,7 +19,9 @@ pub mod protocol;
 pub mod state;
 pub mod system;
 
-pub use fdpass::{FdPassError, recv_fd, send_fd};
+pub use fdpass::FdPassError;
+#[cfg(target_os = "linux")]
+pub use fdpass::{recv_fd, send_fd};
 #[cfg(target_os = "linux")]
 pub use linux::LinuxSystem;
 #[cfg(target_os = "linux")]

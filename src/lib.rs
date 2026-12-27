@@ -13,6 +13,7 @@ mod helper;
 mod mode;
 mod netd;
 mod platform;
+#[cfg(any(target_os = "android", test))]
 mod plugin_rpc;
 pub mod plugins;
 mod state;
@@ -22,10 +23,10 @@ mod tunnel;
 mod ui;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-pub use app::DesktopPaths;
+pub use app::{DesktopPaths, DesktopStartup, desktop_paths, desktop_startup};
 pub use app::{
-    Root, RootProps, StartupOptions, desktop_paths, root_with_config, root_with_config_and_mode,
-    root_with_mode, root_with_plugin, root_with_startup,
+    Root, RootProps, StartupOptions, root_with_config, root_with_config_and_mode, root_with_mode,
+    root_with_plugin, root_with_startup,
 };
 pub use cli::{CliAction, CliInvocation, USAGE, parse_args, parse_invocation};
 pub use config::{load_plugin_config, load_plugin_config_or_empty};

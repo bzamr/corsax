@@ -33,9 +33,18 @@ On Android, use `addDisallowedApplication(ownPackage)` for MVP simplicity. Syste
 
 For crash recovery, a Host UDS disconnect (EOF, crash, or `kill -9`) causes `corsax-netd` to immediately remove the TUN device, rules, and custom routing table. On startup, `corsax-netd` reads `/run/corsax-netd/` state to clean up leftovers from a previous crash. Keep a clean-state flag seam so a future strict kill switch can intentionally preserve block rules.
 
-DNS remains separate: Day 5 does not touch `/etc/resolv.conf` or `systemd-resolved`; Always-On DNS stays scoped to ADR-0005 (Day 8).
+DNS is out of scope for the MVP: neither the Linux TUN path nor the Android
+`VpnService` integration changes `/etc/resolv.conf` or resolver settings.
+ADR-0005 explicitly defers the DNS reference from this ADR, and no ADR-0006
+exists yet; DNS work would require a new ADR.
 
-For MVP testing, run `corsax-netd` manually or via a minimal systemd unit with a group-writable UDS socket; defer D-Bus/polkit packaging.
+For daily use, `corsax-netd` runs via the supplied minimal systemd unit with a
+group-writable UDS socket. The desktop app also implements a one-click
+`pkexec`/polkit helper installer that stages `install-helper.sh`, the systemd
+unit, and the `corsax-netd` binary and runs the script through `pkexec` (see
+[`crates/corsax-netd/INSTALL.md`](../../crates/corsax-netd/INSTALL.md) and
+`src/helper.rs`). Separate D-Bus/polkit packaging for system integration remains
+deferred.
 
 ## Alternatives Considered
 

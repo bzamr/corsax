@@ -9,7 +9,6 @@ use nsh_platform_windows as platform;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
-    tracing_subscriber::fmt::init();
     let invocation = match corsax::parse_invocation(std::env::args_os().skip(1)) {
         Ok(invocation) => invocation,
         Err(error) => {
@@ -30,14 +29,14 @@ fn main() -> impl std::process::Termination {
         }
     };
 
+    // The NSH package runner builds `Root` directly and does not execute this
+    // `main`, so CLI flags and `AppOptions` apply only to the direct binary;
+    // paths, persisted state, and tracing come from the shared helper.
+    let corsax::DesktopStartup { paths, persisted } = corsax::desktop_startup();
     let corsax::DesktopPaths {
         discovery_root,
         state_path,
-    } = corsax::desktop_paths();
-    let persisted = state_path
-        .as_deref()
-        .map(corsax::load_state)
-        .unwrap_or_default();
+    } = paths;
     let config = match config_path {
         Some(path) => match corsax::load_plugin_config(&path) {
             Ok(config) => Some(config),
