@@ -13,6 +13,7 @@ use corsax_netd::{
 };
 
 use crate::forwarder::TunForwarder;
+use crate::netd::ConnectionError;
 
 use super::DataPlane;
 
@@ -75,7 +76,7 @@ impl TunnelSession {
         host: &mut PluginHost,
         start_params: StartParams,
         socket_path: &Path,
-    ) -> Result<(Self, String), String> {
+    ) -> Result<(Self, String), ConnectionError> {
         Self::connect_with(host, start_params, socket_path, start_forwarder)
     }
 
@@ -84,7 +85,7 @@ impl TunnelSession {
         start_params: StartParams,
         socket_path: &Path,
         start_forwarder: impl FnOnce(OwnedFd, SocketAddr) -> Result<Box<dyn DataPlane>, String>,
-    ) -> Result<(Self, String), String> {
+    ) -> Result<(Self, String), ConnectionError> {
         establish(host, start_params, socket_path, start_forwarder)
     }
 
@@ -105,7 +106,7 @@ fn establish(
     start_params: StartParams,
     socket_path: &Path,
     start_forwarder: impl FnOnce(OwnedFd, SocketAddr) -> Result<Box<dyn DataPlane>, String>,
-) -> Result<(TunnelSession, String), String> {
+) -> Result<(TunnelSession, String), ConnectionError> {
     let plugin_pid = host
         .pid()
         .ok_or_else(|| "plugin host has no process id; launch it before TUN setup".to_owned())?;
@@ -152,14 +153,10 @@ fn build_create_tun_request(plugin_pid: u32) -> Result<Request, String> {
     })
 }
 
-fn open_tun(socket_path: &Path, plugin_pid: u32) -> Result<(UnixStream, OwnedFd), String> {
-    let request = build_create_tun_request(plugin_pid)?;
-    let mut stream = UnixStream::connect(socket_path).map_err(|error| {
-        format!(
-            "failed to connect to corsax-netd at {}: {error} (is corsax-netd running?)",
-            socket_path.display()
-        )
-    })?;
+fn open_tun(socket_path: &Path, plugin_pid: u32) -> Result<(UnixStream, OwnedFd), ConnectionError> {
+    let request = build_create_tun_request(plugin_pid).map_err(ConnectionError::message)?;
+    let mut stream = UnixStream::connect(socket_path)
+        .map_err(|error| ConnectionError::netd_connect(socket_path, error))?;
     request
         .write_to(&mut stream)
         .map_err(|error| format!("failed to send TUN request to corsax-netd: {error}"))?;
@@ -168,10 +165,10 @@ fn open_tun(socket_path: &Path, plugin_pid: u32) -> Result<(UnixStream, OwnedFd)
     match response {
         Response::Ok => {}
         Response::Error(code) => {
-            return Err(format!(
+            return Err(ConnectionError::message(format!(
                 "corsax-netd refused TUN creation: {} ({code:?})",
                 describe_response_error(code)
-            ));
+            )));
         }
     }
     let raw_fd = recv_fd(&stream)
@@ -335,9 +332,11 @@ mod tests {
         });
 
         let error = open_tun(&path, 1234).expect_err("busy response must fail");
-        assert!(error.contains("corsax-netd"), "{error}");
+        assert!(error.detail.contains("corsax-netd"), "{error}");
         assert!(
-            error.contains("another tunnel session is already active"),
+            error
+                .detail
+                .contains("another tunnel session is already active"),
             "{error}"
         );
         server.join().expect("server thread");
@@ -348,8 +347,38 @@ mod tests {
     fn open_tun_missing_socket_reports_clear_error() {
         let path = temp_socket("missing");
         let error = open_tun(&path, 1234).expect_err("missing socket must fail");
-        assert!(error.contains("corsax-netd"), "{error}");
-        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(
+            error.detail.contains("corsax-netd is not running"),
+            "{error}"
+        );
+        assert!(
+            error.detail.contains(&path.display().to_string()),
+            "{error}"
+        );
+        let structured = error.netd_connection.expect("structured missing error");
+        assert_eq!(structured.kind, std::io::ErrorKind::NotFound);
+        assert!(structured.is_unavailable());
+    }
+
+    #[test]
+    fn open_tun_refused_socket_reports_clear_error() {
+        let path = temp_socket("refused");
+        let listener = UnixListener::bind(&path).expect("bind temporary socket");
+        drop(listener);
+
+        let error = open_tun(&path, 1234).expect_err("refused socket must fail");
+        assert!(
+            error.detail.contains("corsax-netd is not running"),
+            "{error}"
+        );
+        assert!(
+            error.detail.contains(&path.display().to_string()),
+            "{error}"
+        );
+        let structured = error.netd_connection.expect("structured refused error");
+        assert_eq!(structured.kind, std::io::ErrorKind::ConnectionRefused);
+        assert!(structured.is_unavailable());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[derive(Debug)]

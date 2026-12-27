@@ -2,18 +2,23 @@
 
 mod common;
 
+use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use nsh_core::desktop::{DesktopCommand, MenuAction, MenuItem, Tray};
+use nsh_core::file_dialog::FileRequest;
 use nsh_core::{Command as CoreCommand, EventKind, EventPayload, PayloadValue, ROOT_ID};
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
 use serde_json::json;
 
-use common::{PluginFixture, read_trimmed};
+use common::{PluginFixture, TestDir, read_trimmed};
 
 fn start(fixture: &PluginFixture) -> Result<Headless, String> {
     start_with_root(corsax::root_with_plugin(Some(fixture.path().to_path_buf())))
@@ -36,6 +41,54 @@ fn start_with_root(root: nsh_core::element::Root) -> Result<Headless, String> {
     config.environment.os = nsh_core::platform::Os::Linux;
     config.environment.idiom = nsh_core::platform::Idiom::Desktop;
     Headless::start(config).map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn start_tun_with_socket(
+    fixture: &PluginFixture,
+    socket_path: PathBuf,
+    mode_override: Option<corsax::RouteMode>,
+) -> Result<Headless, String> {
+    let mut options = corsax::StartupOptions::default();
+    options.plugin_path = Some(fixture.path().to_path_buf());
+    options.plugin_override = Some(fixture.path().to_path_buf());
+    options.mode = corsax::RouteMode::Tun;
+    options.mode_override = mode_override;
+    options.netd_socket = Some(socket_path);
+    start_with_root(corsax::root_with_startup(options))
+}
+
+fn write_manifest(root: &Path, folder: &str, id: &str) {
+    let plugin_dir = root.join(folder);
+    fs::create_dir_all(&plugin_dir).expect("create discovered plugin folder");
+    let manifest = json!({
+        "id": id,
+        "name": "Test Plugin",
+        "version": "1.0.0",
+        "sdk_version": corsax_core::SDK_VERSION,
+        "entrypoint": "bin/plugin",
+    });
+    fs::write(
+        plugin_dir.join("manifest.json"),
+        serde_json::to_vec(&manifest).expect("serialize test manifest"),
+    )
+    .expect("write test manifest");
+}
+
+fn wait_for_state(path: &Path, expected: &corsax::PersistedState) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let actual = corsax::load_state(path);
+        if actual == *expected {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "state did not become {expected:?}; last value was {actual:?}"
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn latest_tray(screen: &Screen) -> Option<Tray> {
@@ -81,6 +134,20 @@ fn choose_tray_item(app: &mut Headless, label: &str) -> Result<(), String> {
         ROOT_ID,
         EventKind::Menu,
         EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(action.id)))]),
+    );
+    app.catch_up();
+    Ok(())
+}
+
+fn click_tray_icon(app: &mut Headless) -> Result<(), String> {
+    let tray = latest_tray(app.screen()).ok_or("tray has not been set")?;
+    if tray.click == 0 {
+        return Err("tray icon has no click handler".to_owned());
+    }
+    app.engine().control().dispatch_event(
+        ROOT_ID,
+        EventKind::Menu,
+        EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(tray.click)))]),
     );
     app.catch_up();
     Ok(())
@@ -155,6 +222,28 @@ fn window_connect_and_disconnect() -> Result<(), String> {
 }
 
 #[test]
+fn non_utf8_plugin_path_preserves_identity() -> Result<(), String> {
+    let source = PluginFixture::dummy(json!({}));
+    let parent = TestDir::new();
+    let plugin_path = parent
+        .path()
+        .join(OsString::from_vec(b"plugin-\xff\x80".to_vec()));
+    fs::create_dir_all(plugin_path.join("bin")).expect("create non-UTF-8 plugin bin dir");
+    for relative in ["manifest.json", "dummy-behavior.json", "bin/dummy_plugin"] {
+        let _ = fs::copy(source.path().join(relative), plugin_path.join(relative))
+            .expect("copy plugin fixture");
+    }
+    let mut app = start_with_root(corsax::root_with_plugin(Some(plugin_path)))?;
+    app.wait_for("Status: Disconnected")?;
+
+    app.press("role:button[Connect]")?;
+    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    app.press("role:button[Disconnect]")?;
+    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    Ok(())
+}
+
+#[test]
 fn tray_reflects_status_and_exposes_menu_actions() -> Result<(), String> {
     let fixture = PluginFixture::dummy(json!({}));
     let mut app = start(&fixture)?;
@@ -187,6 +276,35 @@ fn tray_reflects_status_and_exposes_menu_actions() -> Result<(), String> {
     choose_tray_item(&mut app, "Disconnect")?;
     app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
     wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[test]
+fn tray_icon_click_shows_window_without_connecting() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({}));
+    let mut app = start(&fixture)?;
+    app.wait_for("Status: Disconnected")?;
+    app.press_window_close("main")?;
+    let state = app
+        .window_state("main")?
+        .ok_or("the window closed instead of hiding")?;
+    assert!(
+        !state.visible,
+        "the window should be hidden before the tray click"
+    );
+
+    click_tray_icon(&mut app)?;
+    app.next_change(Duration::from_millis(200))?;
+    let state = app
+        .window_state("main")?
+        .ok_or("the tray click removed the window")?;
+    assert!(state.visible, "the tray icon must show the window");
+    app.wait_for("Status: Disconnected")?;
+
+    choose_tray_item(&mut app, "Connect")?;
+    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    choose_tray_item(&mut app, "Disconnect")?;
+    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -436,5 +554,893 @@ fn window_connect_without_config_passes_empty_object() -> Result<(), String> {
 
     app.press("role:button[Disconnect]")?;
     app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    Ok(())
+}
+
+#[test]
+fn startup_options_reach_connect_worker() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({
+        "start_config_file": "start-config.json",
+    }));
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixture.path().join("manifest.json")).expect("read test manifest"),
+    )
+    .expect("parse test manifest");
+    let plugin_id = manifest["id"].as_str().expect("manifest id").to_owned();
+    fs::write(
+        fixture.path().join("config.json"),
+        r#"{"source": "startup-options"}"#,
+    )
+    .expect("write plugin config");
+    let state_path = fixture.path().join("state.json");
+    let mut options = corsax::StartupOptions::default();
+    options.plugin_path = Some(fixture.path().to_path_buf());
+    options.mode = corsax::RouteMode::ProxyOnly;
+    options.state_path = Some(state_path.clone());
+
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("Status: Disconnected")?;
+    app.press("role:button[Connect]")?;
+    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+
+    let received =
+        fs::read(fixture.path().join("start-config.json")).expect("read captured start config");
+    let received: serde_json::Value =
+        serde_json::from_slice(&received).expect("captured config is JSON");
+    assert_eq!(received, json!({"source": "startup-options"}));
+    let persisted = corsax::load_state(&state_path);
+    assert_eq!(persisted.selected_plugin_id(), Some(plugin_id.as_str()));
+    assert_eq!(persisted.mode(), corsax::RouteMode::ProxyOnly);
+
+    app.press("role:button[Disconnect]")?;
+    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    Ok(())
+}
+
+#[test]
+fn plugin_picker_and_mode_switch_persist_choices() -> Result<(), String> {
+    let temp = TestDir::new();
+    let discovery = temp.path().join("plugins");
+    write_manifest(&discovery, "first", "io.example.first");
+    write_manifest(&discovery, "second", "io.example.second");
+    let state_path = temp.path().join("state.json");
+    let mut options = corsax::StartupOptions::default();
+    options.discovery_root = Some(discovery);
+    options.state_path = Some(state_path.clone());
+
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("Status: Disconnected")?;
+    app.wait_for("io.example.first")?;
+
+    app.press("role:combobox[Plugin]")?;
+    app.wait_for("role:listbox")?;
+    app.press("io.example.second")?;
+    app.wait_for("io.example.second")?;
+    wait_for_state(
+        &state_path,
+        &corsax::PersistedState::new(
+            Some("io.example.second".to_owned()),
+            corsax::RouteMode::ProxyOnly,
+        ),
+    )?;
+
+    app.press("role:switch[TUN mode]")?;
+    app.wait_for("TUN")?;
+    wait_for_state(
+        &state_path,
+        &corsax::PersistedState::new(Some("io.example.second".to_owned()), corsax::RouteMode::Tun),
+    )?;
+
+    app.press("role:switch[TUN mode]")?;
+    app.wait_for("Proxy")?;
+    wait_for_state(
+        &state_path,
+        &corsax::PersistedState::new(
+            Some("io.example.second".to_owned()),
+            corsax::RouteMode::ProxyOnly,
+        ),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn zero_discovered_plugins_is_safe() -> Result<(), String> {
+    let temp = TestDir::new();
+    let mut options = corsax::StartupOptions::default();
+    options.discovery_root = Some(temp.path().join("missing"));
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("No plugins found")?;
+    assert!(!app.screen().enabled("role:combobox[Plugin]")?);
+
+    app.press("role:button[Connect]")?;
+    app.wait_for_within("Status: Error", Duration::from_secs(5))?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_netd_error_is_visible_and_use_proxy_connects() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({}));
+    let temp = TestDir::new();
+    let socket_path = temp.path().join("missing-netd.sock");
+    let socket_text = socket_path.display().to_string();
+    let mut app = start_tun_with_socket(&fixture, socket_path, None)?;
+    app.wait_for("Status: Disconnected")?;
+
+    app.press("role:button[Connect]")?;
+    app.wait_for_within("Status: Error", Duration::from_secs(15))?;
+    app.wait_for("Use Proxy")?;
+    let texts = app.screen().texts();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("corsax-netd is not running")),
+        "netd error detail is not visible: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text.contains(&socket_text)),
+        "netd socket path is not visible: {texts:?}"
+    );
+    assert!(app.screen().enabled("role:button[Use Proxy]")?);
+
+    app.press("role:button[Use Proxy]")?;
+    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    app.wait_for("Proxy")?;
+    app.press("role:button[Disconnect]")?;
+    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn netd_error_respects_explicit_tun_mode_lock() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({}));
+    let temp = TestDir::new();
+    let socket_path = temp.path().join("missing-netd.sock");
+    let mut app = start_tun_with_socket(&fixture, socket_path, Some(corsax::RouteMode::Tun))?;
+    app.wait_for("Status: Disconnected")?;
+
+    choose_tray_item(&mut app, "Connect")?;
+    app.wait_for_within("Status: Error", Duration::from_secs(15))?;
+    app.wait_for("Use Proxy")?;
+    app.wait_for("Install / Update Helper")?;
+    let texts = app.screen().texts();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("corsax-netd is not running")),
+        "netd error detail is not visible: {texts:?}"
+    );
+    assert!(!app.screen().enabled("role:button[Use Proxy]")?);
+    assert!(
+        app.screen()
+            .enabled("role:button[Install / Update Helper]")?,
+        "installing the helper must stay available under a CLI mode lock"
+    );
+    assert!(
+        texts.iter().any(|text| text.contains("TUN (CLI)")),
+        "CLI mode lock is not visible: {texts:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn cli_overrides_are_visible_and_locked() -> Result<(), String> {
+    let temp = TestDir::new();
+    let override_path = temp.path().join("override-plugin");
+    let mut options = corsax::StartupOptions::default();
+    options.plugin_path = Some(override_path.clone());
+    options.plugin_override = Some(override_path);
+    options.mode = corsax::RouteMode::Tun;
+    options.mode_override = Some(corsax::RouteMode::Tun);
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("Status: Disconnected")?;
+
+    assert!(!app.screen().enabled("role:combobox[Plugin]")?);
+    assert!(!app.screen().enabled("role:switch[TUN mode]")?);
+    let texts = app.screen().texts();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("override-plugin (CLI)")),
+        "plugin override label is missing: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text.contains("TUN (CLI)")),
+        "mode override label is missing: {texts:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn explicit_path_without_discovery_match_keeps_identity() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({ "start_config_file": "start-config.json" }));
+    let temp = TestDir::new();
+    let discovery = temp.path().join("discovery");
+    write_manifest(&discovery, "discovered", "io.example.discovered");
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixture.path().join("manifest.json")).expect("read explicit manifest"),
+    )
+    .expect("parse explicit manifest");
+    let explicit_id = manifest["id"].as_str().expect("manifest id").to_owned();
+    let state_path = temp.path().join("state.json");
+    let mut options = corsax::StartupOptions::default();
+    options.discovery_root = Some(discovery);
+    options.plugin_path = Some(fixture.path().to_path_buf());
+    options.selected_plugin_id = Some("io.example.unrelated".to_owned());
+    options.state_path = Some(state_path.clone());
+
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("Status: Disconnected")?;
+    let texts = app.screen().texts();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains(&fixture.path().display().to_string())),
+        "explicit path label is missing: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("No plugins found")),
+        "an explicit path must not be shown as an empty discovery result: {texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("io.example.discovered")),
+        "an unrelated discovered plugin must not replace the explicit identity: {texts:?}"
+    );
+
+    app.press("role:button[Connect]")?;
+    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    let persisted = corsax::load_state(&state_path);
+    assert_eq!(persisted.selected_plugin_id(), Some(explicit_id.as_str()));
+    app.press("role:button[Disconnect]")?;
+    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    Ok(())
+}
+
+#[test]
+fn explicit_path_with_empty_discovery_is_not_an_empty_state() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({}));
+    let temp = TestDir::new();
+    let mut options = corsax::StartupOptions::default();
+    options.discovery_root = Some(temp.path().join("missing-discovery"));
+    options.plugin_path = Some(fixture.path().to_path_buf());
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("Status: Disconnected")?;
+    let texts = app.screen().texts();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains(&fixture.path().display().to_string())),
+        "explicit path label is missing: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("No plugins found")),
+        "an explicit path must not be shown as an empty discovery result: {texts:?}"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn explicit_mode_override_drives_store_and_worker() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({}));
+    let temp = TestDir::new();
+    let socket_path = temp.path().join("missing-netd.sock");
+    let mut app = start_tun_with_socket(&fixture, socket_path, Some(corsax::RouteMode::ProxyOnly))?;
+    app.wait_for("Status: Disconnected")?;
+    app.wait_for("Proxy (CLI)")?;
+    assert!(!app.screen().enabled("role:switch[TUN mode]")?);
+
+    app.press("role:button[Connect]")?;
+    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    app.press("role:button[Disconnect]")?;
+    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    Ok(())
+}
+
+#[test]
+fn startup_debug_marks_unsafe_selected_id() {
+    let mut options = corsax::StartupOptions::default();
+    options.selected_plugin_id = Some("bad:id".to_owned());
+    let debug = format!("{options:?}");
+    assert!(!debug.contains("bad:id"), "unsafe id leaked: {debug}");
+    assert!(
+        debug.contains("<invalid>"),
+        "invalid id was not marked: {debug}"
+    );
+}
+
+fn plugin_id(fixture: &PluginFixture) -> String {
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(fixture.path().join("manifest.json")).expect("read fixture manifest"),
+    )
+    .expect("parse fixture manifest");
+    manifest["id"].as_str().expect("manifest id").to_owned()
+}
+
+fn wait_for_text(app: &mut Headless, expected: &str, timeout: Duration) -> Result<(), String> {
+    app.wait_until(
+        &format!("screen text containing {expected:?}"),
+        timeout,
+        |screen| screen.texts().iter().any(|text| text.contains(expected)),
+    )
+}
+
+fn wait_for_button_enabled(
+    app: &mut Headless,
+    selector: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    app.wait_until(&format!("{selector} enabled"), timeout, |screen| {
+        screen.enabled(selector).unwrap_or(false)
+    })
+}
+
+fn write_test_executable(path: &Path, contents: &str) {
+    // Copy in a child process so concurrent test threads cannot inherit an
+    // open write fd and trigger ETXTBSY when the executable is launched.
+    let source = path.with_extension("tmp-src");
+    fs::write(&source, contents).expect("write test executable source");
+    let status = Command::new("cp")
+        .arg(&source)
+        .arg(path)
+        .status()
+        .expect("run cp for test executable");
+    assert!(status.success(), "copying test executable failed: {status}");
+    let _ = fs::remove_file(&source);
+    let mut permissions = fs::metadata(path)
+        .expect("test executable metadata")
+        .permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(path, permissions).expect("chmod test executable");
+}
+
+#[cfg(target_os = "linux")]
+fn read_recorded_lines(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn install_plugin_picker_installs_and_selects_plugin() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({}));
+    let id = plugin_id(&fixture);
+    let temp = TestDir::new();
+    let plugins_root = temp.path().join("plugins");
+    let state_path = temp.path().join("state.json");
+    let mut options = corsax::StartupOptions::default();
+    options.discovery_root = Some(plugins_root.clone());
+    options.state_path = Some(state_path.clone());
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("No plugins found")?;
+    assert!(app.screen().enabled("role:button[Install Plugin]")?);
+    assert!(!app.screen().enabled("role:button[Import Config]")?);
+
+    app.on_pick_paths(vec![fixture.path().to_path_buf()])?;
+    app.press("role:button[Install Plugin]")?;
+    wait_for_text(
+        &mut app,
+        &format!("Installed plugin {id}"),
+        Duration::from_secs(5),
+    )?;
+
+    let destination = plugins_root.join(&id);
+    assert!(
+        destination.join("manifest.json").is_file(),
+        "installed manifest is missing"
+    );
+    let entrypoint = destination.join("bin/dummy_plugin");
+    assert!(entrypoint.is_file(), "installed entrypoint is missing");
+    assert!(
+        fs::metadata(&entrypoint)
+            .expect("entrypoint metadata")
+            .permissions()
+            .mode()
+            & 0o111
+            != 0,
+        "installed entrypoint must stay executable"
+    );
+
+    assert!(app.screen().enabled("role:combobox[Plugin]")?);
+    let texts = app.screen().texts();
+    assert!(
+        texts.iter().any(|text| text.contains(&id)),
+        "installed plugin is not selected in the picker: {texts:?}"
+    );
+    wait_for_state(
+        &state_path,
+        &corsax::PersistedState::new(Some(id.clone()), corsax::RouteMode::ProxyOnly),
+    )?;
+
+    let requests = app.screen().file_requests();
+    assert!(
+        requests.iter().any(|request| matches!(
+            request,
+            FileRequest::OpenDialog(dialog)
+                if dialog.picks_folders()
+                    && !dialog.picks_files()
+                    && dialog.title.as_deref() == Some("Install plugin folder")
+                    && dialog.button_label.as_deref() == Some("Install")
+        )),
+        "unexpected file dialog requests: {requests:?}"
+    );
+
+    app.press("role:button[Connect]")?;
+    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    app.press("role:button[Disconnect]")?;
+    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    Ok(())
+}
+
+#[test]
+fn updating_plugin_preserves_existing_config_and_copies_new_files() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({}));
+    let id = plugin_id(&fixture);
+    let temp = TestDir::new();
+    let plugins_root = temp.path().join("plugins");
+    let mut options = corsax::StartupOptions::default();
+    options.discovery_root = Some(plugins_root.clone());
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("No plugins found")?;
+    app.on_pick_paths(vec![fixture.path().to_path_buf()])?;
+    app.press("role:button[Install Plugin]")?;
+    wait_for_text(
+        &mut app,
+        &format!("Installed plugin {id}"),
+        Duration::from_secs(5),
+    )?;
+
+    let destination = plugins_root.join(&id);
+    let config_bytes = b"{\"keep\":\"yes\"}";
+    fs::write(destination.join("config.json"), config_bytes).expect("write existing config");
+
+    fs::write(fixture.path().join("extra.txt"), b"updated").expect("write new source file");
+    let manifest_path = fixture.path().join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).expect("read source manifest"))
+            .expect("parse source manifest");
+    manifest["version"] = json!("0.2.0");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec(&manifest).expect("serialize updated manifest"),
+    )
+    .expect("write updated manifest");
+
+    wait_for_button_enabled(
+        &mut app,
+        "role:button[Install Plugin]",
+        Duration::from_secs(5),
+    )?;
+    app.on_pick_paths(vec![fixture.path().to_path_buf()])?;
+    app.press("role:button[Install Plugin]")?;
+    wait_for_text(
+        &mut app,
+        &format!("Updated plugin {id}"),
+        Duration::from_secs(5),
+    )?;
+
+    assert_eq!(
+        fs::read(destination.join("config.json")).expect("read preserved config"),
+        config_bytes,
+        "updating a plugin must keep its existing config bytes"
+    );
+    assert_eq!(
+        fs::read(destination.join("extra.txt")).expect("read updated file"),
+        b"updated"
+    );
+    let installed_manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(destination.join("manifest.json")).expect("read installed manifest"),
+    )
+    .expect("parse installed manifest");
+    assert_eq!(installed_manifest["version"], json!("0.2.0"));
+    Ok(())
+}
+
+#[test]
+fn import_config_picker_writes_config_and_next_connect_uses_it() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({ "start_config_file": "start-config.json" }));
+    let id = plugin_id(&fixture);
+    let temp = TestDir::new();
+    let plugins_root = temp.path().join("plugins");
+    let installed = corsax::install_plugin(fixture.path(), &plugins_root).expect("install fixture");
+    assert_eq!(installed.id, id);
+
+    let mut options = corsax::StartupOptions::default();
+    options.discovery_root = Some(plugins_root.clone());
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("Status: Disconnected")?;
+    app.wait_for(&id)?;
+    assert!(app.screen().enabled("role:button[Import Config]")?);
+
+    let json_path = temp.path().join("import-config.json");
+    let config_bytes = b"{\"secret\":\"hunter2\"}";
+    fs::write(&json_path, config_bytes).expect("write import config");
+    app.on_pick_paths(vec![json_path])?;
+    app.press("role:button[Import Config]")?;
+    wait_for_text(
+        &mut app,
+        &format!("Config imported for {id}"),
+        Duration::from_secs(5),
+    )?;
+
+    let destination = plugins_root.join(&id);
+    let target = destination.join("config.json");
+    assert_eq!(
+        fs::read(&target).expect("read imported config"),
+        config_bytes,
+        "import must preserve the exact config bytes"
+    );
+    assert_eq!(
+        fs::metadata(&target)
+            .expect("imported config metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "imported config must be user-only"
+    );
+    for text in app.screen().texts() {
+        assert!(
+            !text.contains("hunter2"),
+            "config contents leaked into the UI: {text}"
+        );
+    }
+
+    let requests = app.screen().file_requests();
+    assert!(
+        requests.iter().any(|request| matches!(
+            request,
+            FileRequest::OpenDialog(dialog)
+                if dialog.picks_files()
+                    && !dialog.picks_folders()
+                    && dialog.title.as_deref() == Some("Import plugin config")
+                    && dialog.button_label.as_deref() == Some("Import")
+                    && dialog.filters.iter().any(|filter| {
+                        filter.name == "JSON" && filter.extensions == ["json"]
+                    })
+        )),
+        "unexpected file dialog requests: {requests:?}"
+    );
+
+    app.press("role:button[Connect]")?;
+    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    let received: serde_json::Value = serde_json::from_slice(
+        &fs::read(destination.join("start-config.json")).expect("read captured start config"),
+    )
+    .expect("parse captured start config");
+    assert_eq!(received, json!({ "secret": "hunter2" }));
+    app.press("role:button[Disconnect]")?;
+    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    Ok(())
+}
+
+#[test]
+fn import_config_rejects_invalid_json_without_leaking_contents() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({}));
+    let id = plugin_id(&fixture);
+    let temp = TestDir::new();
+    let plugins_root = temp.path().join("plugins");
+    let _ = corsax::install_plugin(fixture.path(), &plugins_root).expect("install fixture");
+    let destination = plugins_root.join(&id);
+    let target = destination.join("config.json");
+    fs::write(&target, b"{\"keep\":\"yes\"}").expect("write existing config");
+
+    let mut options = corsax::StartupOptions::default();
+    options.discovery_root = Some(plugins_root.clone());
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("Status: Disconnected")?;
+
+    let bad_json = temp.path().join("bad.json");
+    fs::write(&bad_json, b"{\"secret\":\"hunter2\"").expect("write invalid config");
+    app.on_pick_paths(vec![bad_json])?;
+    app.press("role:button[Import Config]")?;
+    wait_for_text(&mut app, "Config import failed", Duration::from_secs(5))?;
+    let texts = app.screen().texts();
+    assert!(
+        texts.iter().any(|text| text.contains("invalid JSON")),
+        "invalid JSON error detail is missing: {texts:?}"
+    );
+    assert!(
+        texts.iter().all(|text| !text.contains("hunter2")),
+        "config contents leaked into an error notice: {texts:?}"
+    );
+    assert_eq!(
+        fs::read(&target).expect("read unchanged config"),
+        b"{\"keep\":\"yes\"}",
+        "a failed import must leave the existing config untouched"
+    );
+    wait_for_button_enabled(
+        &mut app,
+        "role:button[Import Config]",
+        Duration::from_secs(5),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn management_buttons_respect_root_selection_and_cli_override() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({}));
+    let temp = TestDir::new();
+    {
+        let mut options = corsax::StartupOptions::default();
+        options.plugin_path = Some(fixture.path().to_path_buf());
+        options.plugin_override = Some(fixture.path().to_path_buf());
+        let mut app = start_with_root(corsax::root_with_startup(options))?;
+        app.wait_for("Status: Disconnected")?;
+        assert!(
+            !app.screen().enabled("role:button[Install Plugin]")?,
+            "Install Plugin needs a managed plugins root"
+        );
+        assert!(
+            !app.screen().enabled("role:button[Import Config]")?,
+            "Import Config needs a managed plugins root"
+        );
+    }
+    {
+        let plugins_root = temp.path().join("plugins");
+        let mut options = corsax::StartupOptions::default();
+        options.discovery_root = Some(plugins_root);
+        options.plugin_path = Some(fixture.path().to_path_buf());
+        options.plugin_override = Some(fixture.path().to_path_buf());
+        let mut app = start_with_root(corsax::root_with_startup(options))?;
+        app.wait_for("Status: Disconnected")?;
+        assert!(app.screen().enabled("role:button[Install Plugin]")?);
+        assert!(
+            !app.screen().enabled("role:button[Import Config]")?,
+            "Import Config must be locked by the CLI plugin override"
+        );
+    }
+    {
+        let empty_root = temp.path().join("empty-plugins");
+        let mut options = corsax::StartupOptions::default();
+        options.discovery_root = Some(empty_root);
+        let mut app = start_with_root(corsax::root_with_startup(options))?;
+        app.wait_for("No plugins found")?;
+        assert!(app.screen().enabled("role:button[Install Plugin]")?);
+        assert!(
+            !app.screen().enabled("role:button[Import Config]")?,
+            "Import Config needs a selected installed plugin"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn helper_startup_options(
+    fixture: &PluginFixture,
+    socket_path: PathBuf,
+    mode: corsax::RouteMode,
+    mode_override: Option<corsax::RouteMode>,
+    pkexec_program: Option<PathBuf>,
+    helper_binary: Option<PathBuf>,
+) -> corsax::StartupOptions {
+    let mut options = corsax::StartupOptions::default();
+    options.plugin_path = Some(fixture.path().to_path_buf());
+    options.plugin_override = Some(fixture.path().to_path_buf());
+    options.mode = mode;
+    options.mode_override = mode_override;
+    options.netd_socket = Some(socket_path);
+    options.pkexec_program = pkexec_program;
+    options.helper_binary = helper_binary;
+    options.helper_user = Some("corsax-test-user".to_owned());
+    options
+}
+
+#[cfg(target_os = "linux")]
+fn write_fake_pkexec(dir: &Path, name: &str, behavior: &str) -> PathBuf {
+    let path = dir.join(name);
+    let body = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         record_dir=\"${{0%/*}}\"\n\
+         printf '%s\\n' \"$0\" > \"$record_dir/program.txt\"\n\
+         printf '%s\\n' \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" > \"$record_dir/args.txt\"\n\
+         {behavior}\n\
+         printf 'completed\\n' > \"$record_dir/completed.txt\"\n"
+    );
+    write_test_executable(&path, &body);
+    path
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn helper_install_button_installs_helper_and_resets_stale_netd_error() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({}));
+    let temp = TestDir::new();
+    let socket_path = temp.path().join("missing-netd.sock");
+    let fake_pkexec = write_fake_pkexec(
+        temp.path(),
+        "fake-pkexec",
+        "echo 'CORSAX_RELOGIN_REQUIRED=1'",
+    );
+    let dummy_netd = temp.path().join("dummy-corsax-netd");
+    write_test_executable(&dummy_netd, "#!/bin/sh\nexit 0\n");
+    let options = helper_startup_options(
+        &fixture,
+        socket_path,
+        corsax::RouteMode::Tun,
+        None,
+        Some(fake_pkexec.clone()),
+        Some(dummy_netd),
+    );
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("Status: Disconnected")?;
+
+    app.wait_for("Install / Update Helper")?;
+    assert!(
+        app.screen()
+            .enabled("role:button[Install / Update Helper]")?
+    );
+    let texts = app.screen().texts();
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("corsax-netd is not running")),
+        "netd error should not be shown before connecting: {texts:?}"
+    );
+
+    app.press("role:button[Connect]")?;
+    app.wait_for_within("Status: Error", Duration::from_secs(15))?;
+    app.wait_for("Use Proxy")?;
+    assert!(app.screen().enabled("role:button[Use Proxy]")?);
+    assert!(
+        app.screen()
+            .enabled("role:button[Install / Update Helper]")?
+    );
+
+    app.press("role:button[Install / Update Helper]")?;
+    wait_for_text(
+        &mut app,
+        "Log out and back in once",
+        Duration::from_secs(10),
+    )?;
+    app.wait_for("Status: Disconnected")?;
+    let texts = app.screen().texts();
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("corsax-netd is not running")),
+        "stale netd error lingered after helper install: {texts:?}"
+    );
+    assert!(
+        app.screen()
+            .enabled("role:button[Install / Update Helper]")?
+    );
+
+    let args = read_recorded_lines(&temp.path().join("args.txt"));
+    assert_eq!(args.len(), 5, "unexpected pkexec argv: {args:?}");
+    assert_eq!(args[0], "/bin/sh");
+    assert_eq!(
+        args[2], "corsax-test-user",
+        "helper user override was not passed"
+    );
+    let script_path = PathBuf::from(&args[1]);
+    let binary_path = PathBuf::from(&args[3]);
+    let unit_path = PathBuf::from(&args[4]);
+    assert_eq!(
+        script_path.file_name().and_then(|name| name.to_str()),
+        Some("install-helper.sh")
+    );
+    assert_eq!(
+        binary_path.file_name().and_then(|name| name.to_str()),
+        Some("corsax-netd")
+    );
+    assert_eq!(
+        unit_path.file_name().and_then(|name| name.to_str()),
+        Some("corsax-netd.service")
+    );
+    let staging = script_path.parent().expect("script has staging parent");
+    assert_eq!(binary_path.parent(), Some(staging));
+    assert_eq!(unit_path.parent(), Some(staging));
+    assert!(
+        staging
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(&format!("corsax-helper-{}-", std::process::id()))),
+        "unexpected staging directory: {}",
+        staging.display()
+    );
+    assert!(
+        !staging.exists(),
+        "staging directory must be cleaned up: {}",
+        staging.display()
+    );
+    assert_eq!(
+        read_trimmed(&temp.path().join("program.txt")),
+        fake_pkexec.display().to_string(),
+        "the fake pkexec override must be used instead of the system pkexec"
+    );
+    assert_eq!(
+        read_trimmed(&temp.path().join("completed.txt")),
+        "completed",
+        "the fake pkexec script must run to completion"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn helper_install_failure_shows_error_notice_and_clears_busy() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({}));
+    let temp = TestDir::new();
+    let socket_path = temp.path().join("missing-netd.sock");
+    let fake_pkexec = write_fake_pkexec(temp.path(), "fake-pkexec-cancel", "exit 126");
+    let dummy_netd = temp.path().join("dummy-corsax-netd");
+    write_test_executable(&dummy_netd, "#!/bin/sh\nexit 0\n");
+    let options = helper_startup_options(
+        &fixture,
+        socket_path,
+        corsax::RouteMode::Tun,
+        None,
+        Some(fake_pkexec),
+        Some(dummy_netd),
+    );
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("Status: Disconnected")?;
+    app.wait_for("Install / Update Helper")?;
+
+    app.press("role:button[Install / Update Helper]")?;
+    wait_for_text(&mut app, "cancelled", Duration::from_secs(10))?;
+    let texts = app.screen().texts();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("denied") || text.contains("cancelled")),
+        "cancellation error notice is missing: {texts:?}"
+    );
+    app.wait_for("Status: Disconnected")?;
+    wait_for_button_enabled(
+        &mut app,
+        "role:button[Install / Update Helper]",
+        Duration::from_secs(5),
+    )?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn helper_button_hidden_outside_tun_or_when_socket_exists() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({}));
+    let temp = TestDir::new();
+    {
+        let missing = temp.path().join("missing.sock");
+        let options = helper_startup_options(
+            &fixture,
+            missing,
+            corsax::RouteMode::ProxyOnly,
+            None,
+            None,
+            None,
+        );
+        let mut app = start_with_root(corsax::root_with_startup(options))?;
+        app.wait_for("Status: Disconnected")?;
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|text| text.contains("Install / Update Helper")),
+            "helper action must be hidden in Proxy mode"
+        );
+    }
+    {
+        let existing = temp.path().join("existing.sock");
+        fs::write(&existing, b"").expect("create placeholder netd socket path");
+        let options =
+            helper_startup_options(&fixture, existing, corsax::RouteMode::Tun, None, None, None);
+        let mut app = start_with_root(corsax::root_with_startup(options))?;
+        app.wait_for("Status: Disconnected")?;
+        assert!(
+            !app.screen()
+                .texts()
+                .iter()
+                .any(|text| text.contains("Install / Update Helper")),
+            "helper action must be hidden when the netd socket path exists"
+        );
+    }
     Ok(())
 }

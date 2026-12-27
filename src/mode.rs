@@ -4,20 +4,23 @@ use std::fmt;
 use std::str::FromStr;
 
 use nsh_core::prelude::PropEnum;
+use serde::{Deserialize, Serialize};
 
 /// How Corsax routes system traffic while connected.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PropEnum, Serialize, Deserialize)]
 pub enum RouteMode {
     /// Use only the active plugin's local SOCKS5 endpoint; never touch netd or
     /// create a TUN device.
     #[default]
     #[prop(rename = "proxy_only", alias = "proxy-only")]
+    #[serde(rename = "proxy_only", alias = "proxy-only")]
     ProxyOnly,
     /// Route system traffic through `corsax-netd` and the TUN forwarder.
     ///
     /// Linux only; requires `corsax-netd` to be running on its default Unix
     /// socket (`/run/corsax-netd/netd.sock`) with peer authorization for the
     /// desktop user.
+    #[serde(rename = "tun")]
     Tun,
 }
 
