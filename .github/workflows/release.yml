@@ -128,8 +128,11 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/appimagetool" https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
           chmod +x "$RUNNER_TEMP/appimagetool"
           echo "NSH_APPIMAGETOOL=$RUNNER_TEMP/appimagetool" >> "$GITHUB_ENV"
+      - name: Build helper daemon
+        run: cargo build --release --locked -p corsax-netd
       - name: Build packages
         run: |
+          export CORSAX_NETD_BINARY="$PWD/target/release/corsax-netd"
           for format in deb rpm appimage; do
             nsh package --target linux --format "$format"
           done
