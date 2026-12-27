@@ -27,10 +27,13 @@ traffic never crosses the control channel.
 | `android/java/src/` | Main-APK Java glue (`CorsaxAndroid`, `CorsaxVpnService`). When targeting Android, `build.rs` compiles it against the platform jar into `android/libs/corsax-android.jar` for NSH packaging. |
 | NSH native module | `src/lib.rs` registers the `Root` component via `#[native_module("corsax/native")]`; `nsh.json` declares the app id, icons, Android service/library hooks, and Rust crate. |
 
-On desktop, managed plugins live under `~/.corsax/plugins/<id>` and the selected
-plugin/mode is stored in `~/.corsax/state.json`. On Android, the equivalent
-state and plugin config live under the app's private files directory
-(`plugins/<plugin_id>/config.json` and `state.json`).
+On desktop, managed plugins currently live under `~/.corsax/plugins/<id>` and
+the selected plugin/mode is stored in `~/.corsax/state.json`. On Android, the
+equivalent state and plugin config currently live under the app's private files
+directory (`plugins/<plugin_id>/config.json` and `state.json`). ADR-0006 defines
+the target split: `settings.json`, a Host-owned OS keyring for secrets, disposable
+`plugins/<plugin_id>/`, persistent `data/<plugin_id>/` (`config.json` + `files/`),
+opt-in `logs/corsax.log`, and `cache/`.
 
 ## Platform support
 
@@ -115,6 +118,7 @@ Proxy mode never contacts `corsax-netd`.
   - [`0003-out-of-process-plugin-host.md`](docs/adr/0003-out-of-process-plugin-host.md)
   - [`0004-least-privilege-cross-platform-tun-mode.md`](docs/adr/0004-least-privilege-cross-platform-tun-mode.md)
   - [`0005-android-vpn-service-and-plugin-apk.md`](docs/adr/0005-android-vpn-service-and-plugin-apk.md)
+  - [`0006-plugin-storage-schema-packaging.md`](docs/adr/0006-plugin-storage-schema-packaging.md)
 - [`docs/plugin-protocol.md`](docs/plugin-protocol.md) - plugin manifest, launch contract, JSON-RPC messages, and lifecycle.
 - [`crates/corsax-netd/README.md`](crates/corsax-netd/README.md) - helper protocol, security properties, routing layout, and standalone netns verification.
 - [`crates/corsax-netd/INSTALL.md`](crates/corsax-netd/INSTALL.md) - systemd installation and one-click helper setup.
@@ -134,8 +138,8 @@ Proxy mode never contacts `corsax-netd`.
   helper; the Windows plugin host is unavailable. Only Linux desktop and Android
   are supported targets.
 - **DNS is out of scope:** Corsax does not modify `/etc/resolv.conf`,
-  `systemd-resolved`, or Android resolver settings. ADR-0005 defers DNS work and
-  no ADR-0006 exists yet.
+  `systemd-resolved`, or Android resolver settings. DNS remains deferred to a
+  future ADR (ADR-0006 now covers plugin storage, schema, and packaging).
 - **Out-of-scope routing features:** System Proxy, Split Tunneling, and Kill
   Switch are not implemented. The strict kill-switch seam
   (`TeardownPolicy::PreserveBlockRules`) exists but is disabled; MVP sessions use
@@ -147,6 +151,7 @@ Proxy mode never contacts `corsax-netd`.
   `Fwmark` path inside `unshare -rn`; the `CgroupV2` path is covered by unit and
   layout tests only.
 - **Plugin packaging and verification:** Linux plugins are plain folders with
-  `manifest.json`; the future `.cxp` bundle format, Ed25519 manifest signature
-  verification, and Android APK signature pinning/plugin signing verification
-  are deferred. iOS is not implemented.
+  `manifest.json`. ADR-0006 defines the `.cxp` packaging contract, while `.cxp`
+  implementation and Ed25519 manifest signature verification, plus Android APK
+  signature pinning/plugin signing verification, remain deferred for follow-up
+  work. iOS is not implemented.

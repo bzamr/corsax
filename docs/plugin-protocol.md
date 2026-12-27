@@ -7,15 +7,29 @@ VPN backend plugin. It is language-agnostic: a plugin may be written in Go, C++,
 Rust, or any language that can connect to a Unix domain socket and speak JSON-RPC
 2.0. See [ADR-0003](adr/0003-out-of-process-plugin-host.md) for the design rationale.
 
+Protocol version remains `1`. The schema, action, and storage-related additions
+below are optional and backwards-compatible: existing v1 plugins that omit or
+ignore them continue to work. See
+[ADR-0006](adr/0006-plugin-storage-schema-packaging.md) for the storage, schema,
+and packaging rationale.
+
 ## 1. Plugin folder layout
 
-A plugin is a folder containing `manifest.json` and a standalone executable:
+A plugin is a folder containing `manifest.json` and a standalone executable, plus
+optional schema and icon files:
 
 ```text
 <plugin-dir>/
   manifest.json
+  config_schema.json  # optional JSON Schema Draft 2020-12 (ADR-0006)
+  ui_schema.json      # optional JSON Forms UI Schema (ADR-0006)
+  icon.png            # optional plugin icon
   bin/plugin          # any relative path named by entrypoint
 ```
+
+Optional files may be omitted; folders without them remain valid v1 plugins.
+Android plugin APKs expose the same manifest and optional schemas over Android
+`Messenger` IPC (see ADR-0005 and ADR-0006).
 
 `manifest.json`:
 
@@ -90,9 +104,9 @@ plugin (string or number) and must be echoed unchanged.
 
 ## 5. Lifecycle
 
-Typical sequence: the Host connects, calls `hello`, starts the plugin with `start`,
-polls `status` if needed, and finally calls `stop`. A plugin starts in state
-`stopped`.
+Typical sequence: the Host connects, calls `hello`, optionally calls `get_schemas`,
+starts the plugin with `start`, polls `status` if needed, may call `invoke_action`,
+and finally calls `stop`. A plugin starts in state `stopped`.
 
 - `start` is valid from `stopped` or `error` and moves through `starting` to
   `running` on success or `error` on failure.
@@ -112,11 +126,70 @@ Host -> plugin request. Params: `{}`.
 Result:
 
 ```json
-{"id": "io.example.vpn-plugin", "version": "0.1.0", "sdk_version": 1}
+{
+  "id": "io.example.vpn-plugin",
+  "version": "0.1.0",
+  "sdk_version": 1,
+  "protocol_name": "Example Backend",
+  "has_config_schema": true,
+  "has_ui_schema": true,
+  "actions": [{"id": "refresh", "label": "Refresh session"}]
+}
 ```
 
-The result values must match `manifest.json`. The Host rejects a plugin whose `id`
-or `sdk_version` disagrees, and may reject a mismatched `version`.
+The required `id`, `version`, and `sdk_version` values must match `manifest.json`.
+The Host rejects a plugin whose `id` or `sdk_version` disagrees, and may reject a
+mismatched `version`.
+
+Optional v1 fields (all may be omitted; the Host accepts results with none of them):
+
+- `protocol_name`: human-readable name of the backend protocol implemented by the
+  plugin, for display and diagnostics only. The Host does not use it for dispatch.
+- `has_config_schema`: boolean advertising that `get_schemas` returns a non-null
+  `config_schema`; omitted is treated as false.
+- `has_ui_schema`: boolean advertising that `get_schemas` returns a non-null
+  `ui_schema`; omitted is treated as false.
+- `actions`: array of action descriptor objects supported by the plugin. Each
+  descriptor has a required string `id` (used as `action_id` in `invoke_action`) and
+  an optional human-readable `label`; unknown fields are ignored. Omitted means the
+  plugin has no actions.
+
+### `get_schemas`
+
+Host -> plugin request. Optional; a plugin that does not implement it returns
+JSON-RPC error `-32601` (Method not found), which the Host treats as no schemas.
+Params: `{}`.
+
+Result:
+
+```json
+{
+  "config_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "properties": {
+      "region": {"type": "string"}
+    }
+  },
+  "ui_schema": {
+    "type": "VerticalLayout",
+    "elements": [
+      {"type": "Control", "scope": "#/properties/region"}
+    ]
+  }
+}
+```
+
+- `config_schema`: a JSON Schema Draft 2020-12 document object, or `null` when
+  absent. The Host recognizes the `x-corsax-secret` and `x-corsax-file` annotations
+  described in ADR-0006.
+- `ui_schema`: a JSON Forms UI Schema document object, or `null` when absent. If it
+  is `null`, or contains unknown elements, the Host falls back to a default form
+  generated from `config_schema`.
+
+Each field is the schema object or `null`; an omitted field is treated as `null`.
+Unknown fields are ignored. The schema files listed in section 1 and the
+`get_schemas` result should agree.
 
 ### `start`
 
@@ -126,10 +199,21 @@ Host -> plugin request. Example request envelope:
 {"jsonrpc": "2.0", "id": 2, "method": "start", "params": {"config": {"region": "eu"}}}
 ```
 
-`config` is a required JSON object (`{}` when there is no configuration) chosen by
-the Host/user; its contents are opaque and plugin-specific. Plugins must tolerate
-unknown keys. The plugin establishes the tunnel and starts the SOCKS5 listener
-before replying.
+Params fields:
+
+- `config` (optional JSON object): non-secret configuration chosen by the Host/user;
+  its contents are opaque and plugin-specific and default to `{}` when omitted. The
+  Host continues to send `{}` when there is no configuration, so existing v1 plugins
+  that require a `config` object keep working. Plugins must tolerate unknown keys.
+- `secrets` (optional JSON object): secret field values keyed by field name, supplied
+  in memory only and defaulting to `{}` when omitted. Secrets never touch disk or
+  logs and are never written to `config.json` or `settings.json`.
+- `files_dir` (optional string): path to the plugin's `data/<plugin_id>/files/`
+  directory for copied imported files such as configs and certs. Plugins must handle
+  its absence.
+
+Existing v1 `start` requests containing only `config` remain valid. The plugin
+establishes the tunnel and starts the SOCKS5 listener before replying.
 
 Result:
 
@@ -168,6 +252,57 @@ Result:
 optional; when omitted or `null` there is no extra detail. A message is recommended
 for `error`.
 
+### `invoke_action`
+
+Host -> plugin request. Optional; a plugin that does not implement it returns
+JSON-RPC error `-32601` (Method not found), and the Host hides or disables its
+`actions`. The plugin returns a JSON-RPC error if `action_id` is unknown or the
+action cannot run in its current state.
+
+Params:
+
+```json
+{
+  "action_id": "refresh",
+  "config": {"region": "eu"},
+  "secrets": {"token": "in-memory-secret"},
+  "input": "123456"
+}
+```
+
+- `action_id` (required string): identifier from an action descriptor returned by
+  `hello`.
+- `config` (required JSON object): current non-secret configuration; `{}` when empty.
+- `secrets` (required JSON object): current secret values keyed by field name; `{}`
+  when empty. Supplied in memory only and never persisted or logged.
+- `input` (optional JSON value): action-specific user input, such as a response to a
+  previous `next_prompt`. Omitted when the action needs no input.
+
+Result:
+
+```json
+{
+  "ok": true,
+  "message": "session refreshed",
+  "updated_values": {"region": "us"},
+  "next_prompt": "Enter the verification code"
+}
+```
+
+- `ok` (required boolean): whether the action succeeded. `false` is a normal action
+  failure; `message` should explain it. RPC-level errors may also be returned.
+- `message` (optional string): human-readable result detail, recommended when `ok`
+  is false.
+- `updated_values` (optional JSON object): field updates to merge into stored state.
+  The Host validates values against `config_schema.json`, stores fields marked
+  `x-corsax-secret` only in the OS keyring, and writes non-secret values to
+  `config.json`.
+- `next_prompt` (optional string): follow-up prompt shown to the user. When present,
+  the Host collects `input` and calls `invoke_action` again with the same `action_id`;
+  when omitted, the action is complete.
+
+All fields except `ok` are optional.
+
 ### `log`
 
 Plugin -> Host notification. No `id`; never answered. Example notification envelope:
@@ -201,6 +336,6 @@ Host should send `stop` and allow a short grace period before terminating the ch
 ## 8. Reference SDK
 
 The `corsax-plugin-sdk` Rust crate (MIT OR Apache-2.0) provides Serde types for
-`manifest.json` and these payloads, plus method-name and error-code constants. It has
+`manifest.json` and the core v1 payloads, plus method-name and error-code constants. It has
 no dependency on the Corsax Host or an async runtime. Plugins in other languages
 only need to follow this document.

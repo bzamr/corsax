@@ -35,8 +35,8 @@ For crash recovery, a Host UDS disconnect (EOF, crash, or `kill -9`) causes `cor
 
 DNS is out of scope for the MVP: neither the Linux TUN path nor the Android
 `VpnService` integration changes `/etc/resolv.conf` or resolver settings.
-ADR-0005 explicitly defers the DNS reference from this ADR, and no ADR-0006
-exists yet; DNS work would require a new ADR.
+ADR-0005 explicitly defers the DNS reference from this ADR; DNS remains deferred
+to a future ADR (ADR-0006 now covers plugin storage, schema, and packaging, not DNS).
 
 For daily use, `corsax-netd` runs via the supplied minimal systemd unit with a
 group-writable UDS socket. The desktop app also implements a one-click
