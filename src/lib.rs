@@ -7,6 +7,7 @@ mod atomic_file;
 mod cli;
 mod config;
 mod connection;
+pub mod cxp;
 mod discovery;
 mod forwarder;
 #[cfg(target_os = "linux")]
@@ -35,6 +36,10 @@ pub use app::{
 };
 pub use cli::{CliAction, CliInvocation, USAGE, parse_args, parse_invocation};
 pub use config::{load_plugin_config, load_plugin_config_or_empty};
+pub use cxp::{
+    CxpManifest, HostTarget, install as install_cxp, install_for_target as install_cxp_for_target,
+    remove as remove_plugin, update as update_cxp, update_for_target as update_cxp_for_target,
+};
 pub use discovery::{DiscoveredPlugin, discover_plugins, select_plugin_path};
 pub use mode::RouteMode;
 pub use paths::CorsaxPaths;
