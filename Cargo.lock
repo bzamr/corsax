@@ -439,7 +439,6 @@ dependencies = [
  "bytes",
  "corsax-core",
  "corsax-netd",
- "corsax-plugin-sdk",
  "ipstack-geph",
  "libc",
  "ndk-context",
