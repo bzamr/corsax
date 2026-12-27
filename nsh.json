@@ -1,8 +1,8 @@
 {
   "name": "Corsax",
   "id": "io.github.bzamr.corsax",
-  "version": "0.11.0",
-  "build": 10,
+  "version": "0.12.0",
+  "build": 11,
   "rust": ".",
   "root": "Root",
   "capabilities": {
