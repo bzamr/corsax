@@ -14,6 +14,8 @@ use serde_json::{Map, Value};
 use crate::connection::WorkerOptions;
 use crate::mode::RouteMode;
 use crate::platform;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+use crate::state::PersistedState;
 use crate::store::{AppStore, ConnectionAction, HelperOptions};
 use crate::ui;
 
@@ -402,6 +404,9 @@ fn hex_value(byte: u8) -> Option<u8> {
 }
 
 /// The app's root component, registered by `#[native_module]` in `lib.rs`.
+///
+/// Without startup props on desktop, this also initializes tracing and resolves
+/// managed paths and persisted state through `desktop_startup`.
 #[component]
 pub fn Root(props: RootProps) -> impl IntoElement {
     let plugin_path = props
@@ -597,8 +602,9 @@ fn apply_android_startup_defaults(
     *state_path = Some(state_file);
 }
 
-/// Fills desktop discovery and state paths and persisted startup choices when
-/// no startup props were supplied. Missing or relative HOME leaves them unset.
+/// Initializes desktop tracing and fills desktop discovery and state paths and
+/// persisted startup choices when no startup props were supplied. Missing or
+/// relative HOME leaves them unset.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn apply_desktop_startup_defaults(
     discovery_root: &mut Option<PathBuf>,
@@ -607,9 +613,8 @@ fn apply_desktop_startup_defaults(
     mode: &mut RouteMode,
     mode_override: Option<RouteMode>,
 ) {
-    let paths = desktop_paths();
-    if let Some(path) = paths.state_path.as_deref() {
-        let persisted = crate::state::load_state(path);
+    let DesktopStartup { paths, persisted } = desktop_startup();
+    if paths.state_path.is_some() {
         if let Some(id) = persisted.selected_plugin_id() {
             *selected_plugin_id = Some(id.to_owned());
         }
@@ -639,6 +644,45 @@ pub struct DesktopPaths {
 #[must_use]
 pub fn desktop_paths() -> DesktopPaths {
     paths_from(home_dir().as_deref())
+}
+
+/// Desktop startup environment resolved from paths and persisted state.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DesktopStartup {
+    /// Filesystem locations for installed plugins and persisted state.
+    pub paths: DesktopPaths,
+    /// Persisted last-used plugin selection and routing mode.
+    pub persisted: PersistedState,
+}
+
+/// Initializes desktop tracing and resolves paths and persisted startup state.
+///
+/// Tracing initialization is skipped when a subscriber is already installed, so
+/// repeated calls are harmless. Both the direct desktop binary in `src/main.rs`
+/// and [`Root`]'s default-props path use this helper. The generated NSH package
+/// runner (`nsh package --target linux`) builds [`Root`] directly and does not
+/// execute `src/main.rs`, so CLI flags (`--plugin`, `--config`, `--mode`,
+/// `--help`) and `main`'s `AppOptions` (title, app id, size) are not applied
+/// there; paths, persisted state, and tracing initialization are shared.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+#[must_use]
+pub fn desktop_startup() -> DesktopStartup {
+    init_desktop_tracing();
+    let paths = desktop_paths();
+    let persisted = paths
+        .state_path
+        .as_deref()
+        .map(crate::state::load_state)
+        .unwrap_or_default();
+    DesktopStartup { paths, persisted }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn init_desktop_tracing() {
+    // Leave an already-installed subscriber untouched; repeated Root
+    // construction in headless tests must not panic.
+    let _ = tracing_subscriber::fmt::try_init();
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]

@@ -23,7 +23,7 @@ mod tunnel;
 mod ui;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-pub use app::{DesktopPaths, desktop_paths};
+pub use app::{DesktopPaths, DesktopStartup, desktop_paths, desktop_startup};
 pub use app::{
     Root, RootProps, StartupOptions, root_with_config, root_with_config_and_mode, root_with_mode,
     root_with_plugin, root_with_startup,
