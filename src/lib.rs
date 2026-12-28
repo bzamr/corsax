@@ -24,6 +24,7 @@ pub mod secret_store;
 mod settings;
 mod state;
 mod store;
+pub mod telemetry;
 #[cfg(target_os = "linux")]
 mod tunnel;
 mod ui;

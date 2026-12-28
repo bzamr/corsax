@@ -685,6 +685,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tun-rs",
+ "ureq",
  "zip",
 ]
 

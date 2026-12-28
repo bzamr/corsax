@@ -24,6 +24,8 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tun_rs::SyncDevice;
 
+use crate::telemetry::TrafficCounters;
+
 use super::socks5::{self, Address, Command, ReplyCode, Socks5Error};
 
 /// Interface MTU advertised to `ipstack-geph` for generated IP packets.
@@ -96,6 +98,7 @@ pub(crate) struct TunForwarder {
     stop: Arc<AtomicBool>,
     shutdown_tx: Sender<()>,
     device: Option<Arc<dyn TunIo>>,
+    counters: TrafficCounters,
     runtime_thread: Option<JoinHandle<()>>,
     reader_thread: Option<JoinHandle<()>>,
     writer_thread: Option<JoinHandle<()>>,
@@ -148,6 +151,9 @@ impl TunForwarder {
         let (packets_out_tx, packets_out_rx) =
             async_channel::bounded::<Bytes>(PACKET_CHANNEL_CAPACITY);
         let (shutdown_tx, shutdown_rx) = async_channel::bounded::<()>(1);
+        let counters = TrafficCounters::new();
+        let reader_counters = counters.clone();
+        let writer_counters = counters.clone();
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -159,6 +165,7 @@ impl TunForwarder {
             stop: Arc::clone(&stop),
             shutdown_tx,
             device: Some(Arc::clone(&device)),
+            counters,
             runtime_thread: None,
             reader_thread: None,
             writer_thread: None,
@@ -193,7 +200,7 @@ impl TunForwarder {
         let reader_stop = Arc::clone(&stop);
         let reader_thread = thread::Builder::new()
             .name("corsax-tun-reader".to_owned())
-            .spawn(move || run_reader(reader_device, reader_stop, packets_in_tx))
+            .spawn(move || run_reader(reader_device, reader_stop, packets_in_tx, reader_counters))
             .map_err(|source| ForwarderError::Spawn {
                 name: "reader",
                 source,
@@ -203,7 +210,7 @@ impl TunForwarder {
         let writer_stop = Arc::clone(&stop);
         let writer_thread = thread::Builder::new()
             .name("corsax-tun-writer".to_owned())
-            .spawn(move || run_writer(device, writer_stop, packets_out_rx))
+            .spawn(move || run_writer(device, writer_stop, packets_out_rx, writer_counters))
             .map_err(|source| ForwarderError::Spawn {
                 name: "writer",
                 source,
@@ -211,6 +218,11 @@ impl TunForwarder {
         forwarder.writer_thread = Some(writer_thread);
 
         Ok(forwarder)
+    }
+
+    /// Returns a shared handle to this forwarder's byte counters.
+    pub(crate) fn traffic_counters(&self) -> TrafficCounters {
+        self.counters.clone()
     }
 
     /// Stops the data plane and joins every worker thread.
@@ -252,7 +264,12 @@ fn join_thread(name: &str, handle: Option<JoinHandle<()>>) {
     }
 }
 
-fn run_reader(device: Arc<dyn TunIo>, stop: Arc<AtomicBool>, packets_in: Sender<Bytes>) {
+fn run_reader(
+    device: Arc<dyn TunIo>,
+    stop: Arc<AtomicBool>,
+    packets_in: Sender<Bytes>,
+    counters: TrafficCounters,
+) {
     let mut buf = vec![0_u8; TUN_READ_BUFFER_LEN];
     while !stop.load(Ordering::Acquire) {
         match poll_fd(device.raw_fd(), libc::POLLIN, POLL_TIMEOUT_MS) {
@@ -271,7 +288,7 @@ fn run_reader(device: Arc<dyn TunIo>, stop: Arc<AtomicBool>, packets_in: Sender<
             Ok(len) => {
                 let packet = Bytes::copy_from_slice(&buf[..len]);
                 match packets_in.try_send(packet) {
-                    Ok(()) => {}
+                    Ok(()) => counters.add_tx(len),
                     Err(TrySendError::Full(_)) => {
                         tracing::debug!(target: "corsax", "dropping TUN packet: IP stack queue full");
                     }
@@ -291,7 +308,12 @@ fn run_reader(device: Arc<dyn TunIo>, stop: Arc<AtomicBool>, packets_in: Sender<
     }
 }
 
-fn run_writer(device: Arc<dyn TunIo>, stop: Arc<AtomicBool>, packets_out: Receiver<Bytes>) {
+fn run_writer(
+    device: Arc<dyn TunIo>,
+    stop: Arc<AtomicBool>,
+    packets_out: Receiver<Bytes>,
+    counters: TrafficCounters,
+) {
     while let Ok(packet) = packets_out.recv_blocking() {
         if stop.load(Ordering::Acquire) {
             break;
@@ -301,6 +323,8 @@ fn run_writer(device: Arc<dyn TunIo>, stop: Arc<AtomicBool>, packets_out: Receiv
                 break;
             }
             tracing::debug!(target: "corsax", "TUN write failed: {err}");
+        } else {
+            counters.add_rx(packet.len());
         }
     }
 }
@@ -611,6 +635,19 @@ mod tests {
                 writes: Mutex::new(Vec::new()),
             }
         }
+
+        fn write_bytes(&self, bytes: &[u8]) {
+            // SAFETY: `bytes` is valid for reads of `bytes.len()` bytes and the
+            // owned pipe write end is open.
+            let written = unsafe {
+                libc::write(
+                    self._write_fd.as_raw_fd(),
+                    bytes.as_ptr().cast::<libc::c_void>(),
+                    bytes.len(),
+                )
+            };
+            assert_eq!(written, isize::try_from(bytes.len()).expect("fits isize"));
+        }
     }
 
     impl TunIo for FakeDevice {
@@ -681,6 +718,55 @@ mod tests {
             "shutdown took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn data_plane_counters_track_reader_and_writer_bytes() {
+        let fake = Arc::new(FakeDevice::new());
+        let device: Arc<dyn TunIo> = fake.clone();
+        let counters = TrafficCounters::new();
+
+        // Reader: bytes read from the TUN device are outbound (tx) traffic.
+        fake.write_bytes(b"inbound");
+        let reader_stop = Arc::new(AtomicBool::new(false));
+        let (packets_in_tx, _packets_in_rx) = async_channel::bounded(1);
+        let reader_device = device.clone();
+        let reader_stop_thread = Arc::clone(&reader_stop);
+        let reader_counters = counters.clone();
+        let reader = thread::spawn(move || {
+            run_reader(
+                reader_device,
+                reader_stop_thread,
+                packets_in_tx,
+                reader_counters,
+            );
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while counters.snapshot().tx_bytes != 7 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(counters.snapshot().tx_bytes, 7);
+        reader_stop.store(true, Ordering::Release);
+        reader.join().expect("reader thread exits");
+
+        // Writer: bytes written back to the TUN device are inbound (rx) traffic.
+        let writer_stop = Arc::new(AtomicBool::new(false));
+        let (packets_out_tx, packets_out_rx) = async_channel::bounded(1);
+        let writer_device = device.clone();
+        let writer_counters = counters.clone();
+        let writer = thread::spawn(move || {
+            run_writer(writer_device, writer_stop, packets_out_rx, writer_counters);
+        });
+        packets_out_tx
+            .send_blocking(Bytes::from_static(b"outbound"))
+            .expect("queue outbound packet");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while counters.snapshot().rx_bytes != 8 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(counters.snapshot().rx_bytes, 8);
+        packets_out_tx.close();
+        writer.join().expect("writer thread exits");
     }
 
     #[test]

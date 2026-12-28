@@ -34,6 +34,10 @@ impl DataPlane for TunForwarder {
     fn shutdown(self: Box<Self>) {
         (*self).shutdown();
     }
+
+    fn traffic_counters(&self) -> crate::telemetry::TrafficCounters {
+        TunForwarder::traffic_counters(self)
+    }
 }
 
 /// Test-only alias for an injectable forwarder starter.
@@ -87,6 +91,11 @@ impl TunnelSession {
         start_forwarder: impl FnOnce(OwnedFd, SocketAddr) -> Result<Box<dyn DataPlane>, String>,
     ) -> Result<(Self, String), ConnectionError> {
         establish(host, start_params, socket_path, start_forwarder)
+    }
+
+    /// Returns the shared byte counters for the active data plane.
+    pub(crate) fn traffic_counters(&self) -> crate::telemetry::TrafficCounters {
+        self.data_plane.traffic_counters()
     }
 
     /// Stops the data plane, then closes the netd stream so netd tears down

@@ -7,10 +7,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
-
-#[cfg(target_os = "android")]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
 use crate::android::{AndroidPluginHost, AndroidVpnSession};
@@ -26,6 +23,7 @@ use crate::mode::RouteMode;
 use crate::netd::{ConnectionError, NetdConnectionError};
 use crate::settings::{load_settings, save_settings};
 use crate::state::{PersistedState, save_state};
+use crate::telemetry::{SessionTracker, TelemetryHandle, TrafficCounters};
 #[cfg(all(test, target_os = "linux"))]
 use crate::tunnel::ForwarderStart;
 #[cfg(all(unix, target_os = "linux"))]
@@ -82,6 +80,8 @@ pub(crate) enum WorkerEvent {
 pub(crate) struct WorkerHandle {
     commands: Sender<Command>,
     events: Receiver<WorkerEvent>,
+    #[allow(dead_code)]
+    telemetry: TelemetryHandle,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -116,6 +116,7 @@ struct WorkerSettings {
     selected_plugin_id: Option<String>,
     plugin_override: Option<PathBuf>,
     mode_override: Option<RouteMode>,
+    telemetry: WorkerTelemetry,
     #[cfg(all(test, target_os = "linux"))]
     test_net: Option<TestNetwork>,
 }
@@ -135,6 +136,7 @@ impl WorkerSettings {
             selected_plugin_id: options.selected_plugin_id,
             plugin_override: options.plugin_override,
             mode_override: options.mode_override,
+            telemetry: WorkerTelemetry::new(TelemetryHandle::new()),
             #[cfg(all(test, target_os = "linux"))]
             test_net: None,
         }
@@ -142,6 +144,58 @@ impl WorkerSettings {
 
     fn effective_mode(&self) -> RouteMode {
         self.mode_override.unwrap_or(self.mode)
+    }
+}
+
+/// Connection metadata returned by a successful plugin connect.
+struct ConnectionDetails {
+    socks5_addr: String,
+    protocol_name: Option<String>,
+    plugin_name: Option<String>,
+    counters: TrafficCounters,
+}
+
+/// Worker-side bridge that samples data-plane counters into shared telemetry.
+struct WorkerTelemetry {
+    shared: TelemetryHandle,
+    tracker: SessionTracker,
+    attached: bool,
+}
+
+impl WorkerTelemetry {
+    fn new(shared: TelemetryHandle) -> Self {
+        Self {
+            shared,
+            tracker: SessionTracker::new(),
+            attached: false,
+        }
+    }
+
+    fn on_connected(&mut self, details: &ConnectionDetails, now: Instant) {
+        self.shared.set_connected(
+            details.protocol_name.clone(),
+            details.plugin_name.clone(),
+            details.socks5_addr.parse().ok(),
+        );
+        self.tracker.attach(details.counters.clone(), now);
+        self.attached = true;
+    }
+
+    fn on_disconnected(&mut self) {
+        if !self.attached {
+            return;
+        }
+        self.tracker.detach();
+        self.shared.set_disconnected();
+        self.attached = false;
+    }
+
+    fn sample_if_due(&mut self, now: Instant) {
+        if self.attached
+            && let Some(stats) = self.tracker.sample_if_due(now)
+        {
+            self.shared.publish_stats(stats);
+        }
     }
 }
 
@@ -183,7 +237,9 @@ impl WorkerHandle {
         Self::spawn_settings(settings)
     }
 
-    fn spawn_settings(settings: WorkerSettings) -> Self {
+    fn spawn_settings(mut settings: WorkerSettings) -> Self {
+        let telemetry = TelemetryHandle::new();
+        settings.telemetry = WorkerTelemetry::new(telemetry.clone());
         let (command_sender, command_receiver) = mpsc::channel();
         let (event_sender, event_receiver) = mpsc::channel();
         let worker_events = event_sender.clone();
@@ -204,8 +260,14 @@ impl WorkerHandle {
         Self {
             commands: command_sender,
             events: event_receiver,
+            telemetry,
             thread,
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn telemetry(&self) -> TelemetryHandle {
+        self.telemetry.clone()
     }
 
     pub(crate) fn send(&self, command: Command) -> Result<(), String> {
@@ -285,11 +347,17 @@ fn run_worker(
         }
         if !quit {
             monitor_connection(&mut active, &events);
+            if active.is_none() {
+                settings.telemetry.on_disconnected();
+            } else {
+                settings.telemetry.sample_if_due(Instant::now());
+            }
         }
     }
     if let Err(error) = stop_connection(&mut active) {
         tracing::warn!(target: "corsax", "connection cleanup during quit failed: {error}");
     }
+    settings.telemetry.on_disconnected();
     if quit {
         let _ = events.send(WorkerEvent::QuitComplete);
     }
@@ -315,12 +383,13 @@ fn handle_command(
                 return false;
             }
             match connect(settings) {
-                Ok((connection, socks5_addr)) => {
+                Ok((connection, details)) => {
                     *active = Some(connection);
+                    settings.telemetry.on_connected(&details, Instant::now());
                     send_status(events, ConnectionStatus::Connected, None);
                     tracing::info!(
                         target: "corsax",
-                        socks5_addr = %socks5_addr,
+                        socks5_addr = %details.socks5_addr,
                         mode = %settings.effective_mode(),
                         "plugin connected"
                     );
@@ -390,7 +459,9 @@ fn send_status(
 }
 
 #[cfg(all(unix, not(target_os = "android")))]
-fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), ConnectionError> {
+fn connect(
+    settings: &mut WorkerSettings,
+) -> Result<(ActiveConnection, ConnectionDetails), ConnectionError> {
     let path = settings
         .plugin_override
         .clone()
@@ -407,16 +478,21 @@ fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), 
         settings.config.as_ref(),
     )?;
     let mode = settings.effective_mode();
-    if let Err(error) = host.launch() {
-        let detail = error.to_string();
-        if let Err(cleanup_error) = stop_host_value(host) {
-            tracing::warn!(
-                target: "corsax",
-                "plugin cleanup after launch failure failed: {cleanup_error}"
-            );
+    let hello = match host.launch() {
+        Ok(hello) => hello,
+        Err(error) => {
+            let detail = error.to_string();
+            if let Err(cleanup_error) = stop_host_value(host) {
+                tracing::warn!(
+                    target: "corsax",
+                    "plugin cleanup after launch failure failed: {cleanup_error}"
+                );
+            }
+            return Err(ConnectionError::message(detail));
         }
-        return Err(ConnectionError::message(detail));
-    }
+    };
+    let protocol_name = hello.protocol_name;
+    let plugin_name = Some(host.manifest().name.clone());
     let start_params = StartParams {
         config,
         ..StartParams::default()
@@ -446,7 +522,22 @@ fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), 
     };
     settings.selected_plugin_id = Some(plugin_id);
     persist_last_used(settings);
-    Ok((connection, socks5_addr))
+    #[cfg(target_os = "linux")]
+    let counters = connection
+        .tunnel
+        .as_ref()
+        .map_or_else(TrafficCounters::new, TunnelSession::traffic_counters);
+    #[cfg(not(target_os = "linux"))]
+    let counters = TrafficCounters::new();
+    Ok((
+        connection,
+        ConnectionDetails {
+            socks5_addr,
+            protocol_name,
+            plugin_name,
+            counters,
+        },
+    ))
 }
 
 fn persist_last_used(settings: &WorkerSettings) {
@@ -476,7 +567,9 @@ fn data_config_path(settings: &WorkerSettings, plugin_id: &str) -> Option<PathBu
 }
 
 #[cfg(not(unix))]
-fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), ConnectionError> {
+fn connect(
+    settings: &mut WorkerSettings,
+) -> Result<(ActiveConnection, ConnectionDetails), ConnectionError> {
     if settings.effective_mode() == RouteMode::Tun {
         return Err(ConnectionError::message(
             "TUN mode is only supported on Linux with corsax-netd",
@@ -491,7 +584,9 @@ fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), 
 const ANDROID_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[cfg(target_os = "android")]
-fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), ConnectionError> {
+fn connect(
+    settings: &mut WorkerSettings,
+) -> Result<(ActiveConnection, ConnectionDetails), ConnectionError> {
     let path = settings
         .plugin_override
         .clone()
@@ -527,11 +622,16 @@ fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), 
             return Err(ConnectionError::message(error));
         }
     };
-    if let Err(error) = host.launch() {
-        let detail = error.to_string();
-        cleanup_failed_android_connect(host, mode == RouteMode::Tun);
-        return Err(ConnectionError::message(detail));
-    }
+    let hello = match host.launch() {
+        Ok(hello) => hello,
+        Err(error) => {
+            let detail = error.to_string();
+            cleanup_failed_android_connect(host, mode == RouteMode::Tun);
+            return Err(ConnectionError::message(detail));
+        }
+    };
+    let protocol_name = hello.protocol_name;
+    let plugin_name = Some(host.manifest().name.clone());
     let start_params = StartParams {
         config,
         ..StartParams::default()
@@ -572,7 +672,19 @@ fn connect(settings: &mut WorkerSettings) -> Result<(ActiveConnection, String), 
     };
     settings.selected_plugin_id = Some(plugin_id);
     persist_last_used(settings);
-    Ok((connection, socks5_addr))
+    let counters = connection
+        .tunnel
+        .as_ref()
+        .map_or_else(TrafficCounters::new, AndroidVpnSession::traffic_counters);
+    Ok((
+        connection,
+        ConnectionDetails {
+            socks5_addr,
+            protocol_name,
+            plugin_name,
+            counters,
+        },
+    ))
 }
 
 #[cfg(target_os = "android")]
@@ -837,6 +949,46 @@ mod tests {
         }
         assert!(quit_complete, "worker did not report quit completion");
         worker.join();
+    }
+
+    #[test]
+    fn worker_telemetry_publishes_stats_and_resets_on_disconnect() {
+        let shared = TelemetryHandle::new();
+        let mut telemetry = WorkerTelemetry::new(shared.clone());
+        let counters = TrafficCounters::new();
+        let details = ConnectionDetails {
+            socks5_addr: "127.0.0.1:1080".to_owned(),
+            protocol_name: Some("WireGuard".to_owned()),
+            plugin_name: Some("Example Plugin".to_owned()),
+            counters: counters.clone(),
+        };
+        let started = Instant::now();
+        telemetry.on_connected(&details, started);
+        counters.add_rx(2048);
+        counters.add_tx(1024);
+        telemetry.sample_if_due(started + Duration::from_secs(1));
+
+        let connected = shared.snapshot();
+        assert!(connected.connected);
+        assert_eq!(connected.stats.rx_bytes, 2048);
+        assert_eq!(connected.stats.tx_bytes, 1024);
+        assert_eq!(connected.stats.rx_bps, 2048);
+        assert_eq!(connected.stats.tx_bps, 1024);
+        assert_eq!(connected.protocol_label, "WireGuard");
+        assert_eq!(
+            connected.socks5_addr,
+            Some("127.0.0.1:1080".parse().expect("valid SOCKS5 address"))
+        );
+
+        telemetry.on_disconnected();
+        let disconnected = shared.snapshot();
+        assert!(!disconnected.connected);
+        assert_eq!(
+            disconnected.stats,
+            crate::telemetry::SessionStats::default()
+        );
+        assert_eq!(disconnected.socks5_addr, None);
+        assert_eq!(disconnected.protocol_label, "WireGuard");
     }
 
     #[test]
