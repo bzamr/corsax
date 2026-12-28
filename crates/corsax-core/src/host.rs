@@ -1,6 +1,7 @@
 //! Host implementation for the out-of-process plugin protocol.
 
 use std::env;
+use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
@@ -61,6 +62,12 @@ fn emit_log(level: tracing::Level, message: std::fmt::Arguments<'_>) {
     }
 }
 
+/// Observer invoked for plugin `log` notifications and forwarded output.
+///
+/// The callback receives `(plugin_id, level, message)` on the plugin reader or
+/// output-forwarder thread. It must not block and must never persist secrets.
+pub type PluginLogHook = Arc<dyn Fn(&str, LogLevel, &str) + Send + Sync>;
+
 /// Host-side owner of one plugin process and its JSON-RPC control connection.
 ///
 /// A host is created with [`PluginHost::load`], launched with
@@ -68,13 +75,25 @@ fn emit_log(level: tracing::Level, message: std::fmt::Arguments<'_>) {
 /// [`PluginHost::status`], and [`PluginHost::stop`]. Dropping a launched host
 /// stops the plugin with the same three-second grace period as
 /// [`PluginHost::stop`].
-#[derive(Debug)]
 pub struct PluginHost {
     plugin_dir: PathBuf,
     manifest: Manifest,
     entrypoint: PathBuf,
     shared: Arc<Shared>,
     runtime: Option<Runtime>,
+    log_hook: Option<PluginLogHook>,
+}
+
+impl fmt::Debug for PluginHost {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PluginHost")
+            .field("plugin_dir", &self.plugin_dir)
+            .field("manifest", &self.manifest)
+            .field("entrypoint", &self.entrypoint)
+            .field("log_hook", &self.log_hook.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PluginHost {
@@ -96,7 +115,16 @@ impl PluginHost {
             entrypoint: loaded.entrypoint,
             shared: Arc::new(Shared::new()),
             runtime: None,
+            log_hook: None,
         })
+    }
+
+    /// Sets the optional observer for plugin log events and forwarded output.
+    ///
+    /// Must be called before [`PluginHost::launch`] for notifications to reach
+    /// the observer. Without a hook, logs continue through `tracing` only.
+    pub fn set_log_hook(&mut self, hook: impl Fn(&str, LogLevel, &str) + Send + Sync + 'static) {
+        self.log_hook = Some(Arc::new(hook));
     }
 
     /// Returns the validated plugin manifest.
@@ -461,6 +489,7 @@ impl PluginHost {
             shared: Arc::clone(&self.shared),
             plugin_id: self.manifest.id.clone(),
             next_id: 1,
+            log_hook: self.log_hook.clone(),
         };
 
         runtime.spawn_output_forwarders(stdout, stderr)?;
@@ -696,7 +725,6 @@ impl Drop for SocketFile {
     }
 }
 
-#[derive(Debug)]
 struct Runtime {
     writer: Option<UnixStream>,
     receiver: Option<Receiver<RpcEvent>>,
@@ -708,6 +736,7 @@ struct Runtime {
     shared: Arc<Shared>,
     plugin_id: String,
     next_id: i64,
+    log_hook: Option<PluginLogHook>,
 }
 
 #[derive(Debug)]
@@ -802,6 +831,7 @@ impl Runtime {
                 self.plugin_id.clone(),
                 "stdout",
                 tracing::Level::INFO,
+                self.log_hook.clone(),
             )?;
             self.output_threads.push(handle);
         }
@@ -811,6 +841,7 @@ impl Runtime {
                 self.plugin_id.clone(),
                 "stderr",
                 tracing::Level::WARN,
+                self.log_hook.clone(),
             )?;
             self.output_threads.push(handle);
         }
@@ -840,10 +871,11 @@ impl Runtime {
         sender: Sender<RpcEvent>,
     ) -> Result<(), HostError> {
         let plugin_id = self.plugin_id.clone();
+        let log_hook = self.log_hook.clone();
         let thread_name = format!("corsax-rpc-{}", self.plugin_id);
         let handle = thread::Builder::new()
             .name(thread_name)
-            .spawn(move || read_rpc_messages(stream, sender, &plugin_id))
+            .spawn(move || read_rpc_messages(stream, sender, &plugin_id, log_hook))
             .map_err(|source| HostError::Io {
                 context: "spawning plugin reader thread",
                 source,
@@ -956,10 +988,11 @@ fn spawn_output_thread<R: io::Read + Send + 'static>(
     plugin_id: String,
     stream_name: &'static str,
     level: tracing::Level,
+    log_hook: Option<PluginLogHook>,
 ) -> Result<JoinHandle<()>, HostError> {
     let thread_name = format!("corsax-{stream_name}-{plugin_id}");
     start_rpc_thread(thread_name, move || {
-        forward_output(reader, &plugin_id, stream_name, level)
+        forward_output(reader, &plugin_id, stream_name, level, log_hook)
     })
     .map_err(|source| HostError::Io {
         context: "spawning plugin output thread",
@@ -972,9 +1005,15 @@ fn forward_output<R: io::Read>(
     plugin_id: &str,
     stream_name: &str,
     level: tracing::Level,
+    log_hook: Option<PluginLogHook>,
 ) {
     let mut reader = BufReader::new(reader);
     let mut buffer = Vec::new();
+    let log_level = if level == tracing::Level::WARN {
+        LogLevel::Warn
+    } else {
+        LogLevel::Info
+    };
     loop {
         match read_line_limited(&mut reader, &mut buffer, MAX_OUTPUT_LINE_BYTES) {
             Ok(LineOutcome::Eof) => break,
@@ -988,6 +1027,9 @@ fn forward_output<R: io::Read>(
                     level,
                     format_args!("plugin {plugin_id} {stream_name}: {line}"),
                 );
+                if let Some(hook) = log_hook.as_ref() {
+                    hook(plugin_id, log_level, &format!("{stream_name}: {line}"));
+                }
             }
             Ok(LineOutcome::TooLong) => {
                 tracing::warn!(
@@ -1006,7 +1048,12 @@ fn forward_output<R: io::Read>(
     }
 }
 
-fn read_rpc_messages(stream: UnixStream, sender: Sender<RpcEvent>, plugin_id: &str) {
+fn read_rpc_messages(
+    stream: UnixStream,
+    sender: Sender<RpcEvent>,
+    plugin_id: &str,
+    log_hook: Option<PluginLogHook>,
+) {
     let mut reader = BufReader::new(stream);
     let mut line = Vec::new();
     loop {
@@ -1027,7 +1074,7 @@ fn read_rpc_messages(stream: UnixStream, sender: Sender<RpcEvent>, plugin_id: &s
                         continue;
                     }
                 };
-                handle_incoming_line(line, plugin_id, &sender);
+                handle_incoming_line(line, plugin_id, &sender, log_hook.as_ref());
             }
             Ok(LineOutcome::TooLong) => {
                 tracing::warn!(
@@ -1110,7 +1157,12 @@ fn trim_line_end(buffer: &mut Vec<u8>) {
     }
 }
 
-fn handle_incoming_line(line: &str, plugin_id: &str, sender: &Sender<RpcEvent>) {
+fn handle_incoming_line(
+    line: &str,
+    plugin_id: &str,
+    sender: &Sender<RpcEvent>,
+    log_hook: Option<&PluginLogHook>,
+) {
     let message = match JsonRpc::parse(line) {
         Ok(message) => message,
         Err(error) => {
@@ -1137,7 +1189,7 @@ fn handle_incoming_line(line: &str, plugin_id: &str, sender: &Sender<RpcEvent>) 
                     None => Value::Null,
                 };
                 match serde_json::from_value::<LogParams>(params_value) {
-                    Ok(params) => log_plugin_message(plugin_id, &params),
+                    Ok(params) => log_plugin_message(plugin_id, &params, log_hook),
                     Err(error) => tracing::warn!(
                         target: LOG_TARGET,
                         "plugin {plugin_id} sent invalid log notification: {error}"
@@ -1164,7 +1216,7 @@ fn handle_incoming_line(line: &str, plugin_id: &str, sender: &Sender<RpcEvent>) 
     }
 }
 
-fn log_plugin_message(plugin_id: &str, params: &LogParams) {
+fn log_plugin_message(plugin_id: &str, params: &LogParams, log_hook: Option<&PluginLogHook>) {
     let level = match params.level {
         LogLevel::Debug => tracing::Level::DEBUG,
         LogLevel::Info => tracing::Level::INFO,
@@ -1176,6 +1228,9 @@ fn log_plugin_message(plugin_id: &str, params: &LogParams) {
         level,
         format_args!("plugin {plugin_id}: {}", params.message),
     );
+    if let Some(hook) = log_hook {
+        hook(plugin_id, params.level, &params.message);
+    }
 }
 
 fn accept_connection(

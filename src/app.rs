@@ -561,6 +561,7 @@ pub fn Root(props: RootProps) -> impl IntoElement {
             selected_plugin_id,
             plugin_override,
             mode_override,
+            logs: crate::logging::LogService::disabled(),
         },
         HelperOptions {
             pkexec_program,
@@ -593,8 +594,15 @@ pub fn Root(props: RootProps) -> impl IntoElement {
                 let window = current_window();
                 store.set_window_ref(window.clone());
                 let close_window = window.clone();
+                let close_store = store;
                 window.on_close_press(move |_| {
-                    close_window.hide();
+                    if close_store.close_should_quit() {
+                        if close_store.request_quit() {
+                            platform::quit();
+                        }
+                    } else {
+                        close_window.hide();
+                    }
                 });
             }
             connection_view(store)

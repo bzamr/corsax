@@ -12,8 +12,13 @@ use nsh_core::file_dialog::{FileFilter, OpenDialog};
 
 use crate::connection::{Command, ConnectionStatus, WorkerEvent, WorkerHandle, WorkerOptions};
 use crate::discovery::{DiscoveredPlugin, discover_platform_plugins};
+use crate::lifecycle::{
+    AutoConnectDecision, NotificationGate, close_should_quit, plan_auto_connect, starts_minimized,
+};
+use crate::logging::{LogLevel, LogService};
 use crate::mode::RouteMode;
 use crate::netd::NetdConnectionError;
+use crate::paths::CorsaxPaths;
 use crate::settings::{Settings, load_settings};
 use crate::telemetry::{
     DEFAULT_IP_ENDPOINT, DEFAULT_PING_TARGET, DEFAULT_PROBE_TIMEOUT, ExitIpError, ExitIpState,
@@ -21,6 +26,7 @@ use crate::telemetry::{
 };
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use nsh_core::element::desktop::WindowRef;
+use nsh_core::notifications::Notification;
 use nsh_core::prelude::*;
 
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -93,6 +99,8 @@ struct PingCompletion {
 struct TelemetryRuntime {
     settings_path: Option<PathBuf>,
     settings: Settings,
+    logs: LogService,
+    auto_connect_gate: NotificationGate,
     exit_ip_generation: u64,
     exit_ip_tx: Sender<ExitIpCompletion>,
     exit_ip_rx: Receiver<ExitIpCompletion>,
@@ -104,15 +112,18 @@ struct TelemetryRuntime {
 }
 
 impl TelemetryRuntime {
-    fn new(settings_path: Option<PathBuf>) -> Self {
+    fn new(settings_path: Option<PathBuf>, logs: LogService) -> Self {
         let settings = settings_path
             .as_deref()
             .map_or_else(Settings::default, load_settings);
+        logs.set_disk_logging(settings.disk_logging);
         let (exit_ip_tx, exit_ip_rx) = mpsc::channel();
         let (ping_tx, ping_rx) = mpsc::channel();
         Self {
             settings_path,
             settings,
+            logs,
+            auto_connect_gate: NotificationGate::new(),
             exit_ip_generation: 0,
             exit_ip_tx,
             exit_ip_rx,
@@ -127,7 +138,25 @@ impl TelemetryRuntime {
     fn reload_settings(&mut self) {
         if let Some(path) = self.settings_path.as_deref() {
             self.settings = load_settings(path);
+            self.logs.set_disk_logging(self.settings.disk_logging);
         }
+    }
+
+    fn allow_live_mode_switch(&mut self) -> bool {
+        self.reload_settings();
+        self.settings.allow_live_mode_switch
+    }
+
+    fn arm_auto_connect_gate(&mut self) {
+        self.auto_connect_gate.arm();
+    }
+
+    fn disarm_auto_connect_gate(&mut self) {
+        self.auto_connect_gate.disarm();
+    }
+
+    fn claim_auto_connect_notification(&mut self) -> bool {
+        self.auto_connect_gate.claim()
     }
 
     fn ip_endpoint(&mut self) -> String {
@@ -169,6 +198,8 @@ struct StoreSeed {
     mode_override: Option<RouteMode>,
     discovery_root: Option<PathBuf>,
     settings_path: Option<PathBuf>,
+    logs: LogService,
+    start_minimized: bool,
     netd_socket: Option<PathBuf>,
     pkexec_program: Option<PathBuf>,
     helper_binary: Option<PathBuf>,
@@ -286,6 +317,18 @@ impl AppStore {
         let discovery_root = options.discovery_root.clone();
         let settings_path = options.settings_path.clone();
         let netd_socket = options.netd_socket.clone();
+        let initial_settings = settings_path
+            .as_deref()
+            .map_or_else(Settings::default, load_settings);
+        let logs = settings_path
+            .as_deref()
+            .or(options.state_path.as_deref())
+            .and_then(Path::parent)
+            .map(|root| CorsaxPaths::new(root).logs_dir())
+            .map_or_else(LogService::disabled, |logs_dir| {
+                LogService::new(logs_dir, initial_settings.disk_logging)
+            });
+        options.logs = logs.clone();
         options.plugin_path = selection.plugin_path;
         options.plugin_override = selection.plugin_override.clone();
         options.selected_plugin_id = selection.selected_plugin_id.clone();
@@ -301,6 +344,8 @@ impl AppStore {
             mode_override,
             discovery_root,
             settings_path,
+            logs,
+            start_minimized: starts_minimized(&initial_settings),
             netd_socket,
             pkexec_program: helper.pkexec_program,
             helper_binary: helper.helper_binary,
@@ -317,7 +362,7 @@ impl AppStore {
             busy: signal(false),
             disconnect_requested: signal(false),
             quitting: signal(false),
-            window_open: signal(true),
+            window_open: signal(!seed.start_minimized),
             plugins: signal(seed.plugins),
             selected_plugin_id: signal(seed.selected_plugin_id),
             mode: signal(seed.mode),
@@ -338,7 +383,7 @@ impl AppStore {
             telemetry_interface: signal(None),
             telemetry_exit_ip: signal(ExitIpState::Unknown),
             telemetry_ping_ms: signal(None),
-            telemetry_runtime: stored(TelemetryRuntime::new(seed.settings_path)),
+            telemetry_runtime: stored(TelemetryRuntime::new(seed.settings_path, seed.logs)),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             window_ref: stored(None),
             worker: stored(seed.worker),
@@ -351,6 +396,7 @@ impl AppStore {
         if self.automatic_network_probes_enabled() {
             self.trigger_exit_ip_lookup(false);
         }
+        self.initialize_startup_lifecycle();
         set_interval(EVENT_POLL_INTERVAL, move || {
             self.refresh_netd_availability();
             let quit_ready = self.poll_events();
@@ -359,6 +405,95 @@ impl AppStore {
                 crate::platform::quit();
             }
         });
+    }
+
+    fn logs(self) -> LogService {
+        self.telemetry_runtime.with(|runtime| runtime.logs.clone())
+    }
+
+    fn initialize_startup_lifecycle(self) {
+        let settings = self.telemetry_runtime.with(|runtime| {
+            runtime.reload_settings();
+            runtime.settings.clone()
+        });
+        let target_valid = self.auto_connect_target_valid();
+        match plan_auto_connect(&settings, target_valid) {
+            AutoConnectDecision::Disabled => {}
+            AutoConnectDecision::NotifyMissing => {
+                self.telemetry_runtime
+                    .with(|runtime| runtime.arm_auto_connect_gate());
+                self.logs().log_host(
+                    LogLevel::Warn,
+                    "auto_connect skipped: no valid last-active plugin or configuration",
+                );
+                self.notify_auto_connect_failure(
+                    "Automatic connection was skipped because no valid last-active plugin or configuration is available.",
+                );
+            }
+            AutoConnectDecision::Attempt => {
+                self.telemetry_runtime
+                    .with(|runtime| runtime.arm_auto_connect_gate());
+                self.logs().log_host(
+                    LogLevel::Info,
+                    "auto_connect: attempting the last-active plugin",
+                );
+                self.start_auto_connect_attempt();
+            }
+        }
+    }
+
+    /// Validates that the last-active plugin exists and its runtime bundle is
+    /// usable. Missing settings or explicitly configured overrides fall back
+    /// to the normalized plugin selection, but a stale plugin id never falls
+    /// back to some other installed plugin.
+    fn auto_connect_target_valid(self) -> bool {
+        if let Some(path) = self.plugin_override.get() {
+            return corsax_core::validate_plugin_folder(&path).is_ok();
+        }
+        let selected = self.telemetry_runtime.with(|runtime| {
+            runtime.reload_settings();
+            runtime.settings.selected_plugin().map(str::to_owned)
+        });
+        let Some(selected) = selected else {
+            return false;
+        };
+        self.plugins.with(|plugins| {
+            plugins
+                .iter()
+                .find(|plugin| plugin_id_eq(&plugin.id, &selected))
+                .is_some_and(|plugin| corsax_core::validate_plugin_folder(&plugin.path).is_ok())
+        })
+    }
+
+    fn start_auto_connect_attempt(self) {
+        self.clear_notice();
+        self.disconnect_requested.set(false);
+        self.error_detail.set(None);
+        self.netd_connection_error.set(None);
+        self.busy.set(true);
+        self.status.set(ConnectionStatus::Connecting);
+        if let Err(error) = self.send_command(Command::Connect) {
+            self.report_send_error(error.clone());
+            self.notify_auto_connect_failure(&format!(
+                "Automatic connection could not start: {error}"
+            ));
+        }
+    }
+
+    fn notify_auto_connect_failure(self, body: &str) {
+        let should_notify = self
+            .telemetry_runtime
+            .with(|runtime| runtime.claim_auto_connect_notification());
+        if !should_notify {
+            return;
+        }
+        self.logs()
+            .log_host(LogLevel::Warn, format!("auto_connect notification: {body}"));
+        // Fire-and-forget: desktop notification failures are non-fatal and
+        // must never block or panic the connection lifecycle.
+        drop(show_notification(
+            Notification::new("corsax-auto-connect", "Corsax", body).silent(true),
+        ));
     }
 
     fn start_interface_detection(self) {
@@ -590,6 +725,8 @@ impl AppStore {
                 self.status.set(ConnectionStatus::Connected);
                 self.error_detail.set(None);
                 self.busy.set(self.disconnect_requested.get_untracked());
+                self.telemetry_runtime
+                    .with(|runtime| runtime.disarm_auto_connect_gate());
                 self.on_telemetry_connected();
             }
             ConnectionStatus::Disconnected => {
@@ -597,6 +734,8 @@ impl AppStore {
                 self.error_detail.set(None);
                 self.busy.set(false);
                 self.disconnect_requested.set(false);
+                self.telemetry_runtime
+                    .with(|runtime| runtime.disarm_auto_connect_gate());
                 self.on_telemetry_disconnected();
             }
             ConnectionStatus::Error => {
@@ -607,6 +746,13 @@ impl AppStore {
                 self.busy.set(false);
                 self.disconnect_requested.set(false);
                 self.on_telemetry_disconnected();
+                let body = format!(
+                    "Automatic connection failed: {}",
+                    self.error_detail
+                        .get_untracked()
+                        .map_or_else(String::new, |detail| detail.as_str().to_owned())
+                );
+                self.notify_auto_connect_failure(&body);
             }
         }
     }
@@ -657,6 +803,18 @@ impl AppStore {
 
     pub(crate) fn mode(self) -> RouteMode {
         self.mode.get()
+    }
+
+    fn allow_live_mode_switch(self) -> bool {
+        self.telemetry_runtime
+            .with(|runtime| runtime.allow_live_mode_switch())
+    }
+
+    pub(crate) fn close_should_quit(self) -> bool {
+        self.telemetry_runtime.with(|runtime| {
+            runtime.reload_settings();
+            close_should_quit(&runtime.settings)
+        })
     }
 
     pub(crate) fn mode_label(self) -> SharedString {
@@ -977,7 +1135,23 @@ impl AppStore {
     }
 
     pub(crate) fn mode_switch_disabled(self) -> bool {
-        self.connection_controls_disabled() || self.mode_override.get().is_some()
+        if self.quitting.get() || self.mode_override.get().is_some() {
+            return true;
+        }
+        let status = self.status.get();
+        if matches!(
+            status,
+            ConnectionStatus::Connecting | ConnectionStatus::Connected
+        ) {
+            if status == ConnectionStatus::Connecting
+                || self.busy.get()
+                || self.disconnect_requested.get()
+            {
+                return true;
+            }
+            return !self.allow_live_mode_switch();
+        }
+        self.busy.get()
     }
 
     fn connection_controls_disabled(self) -> bool {
@@ -1027,10 +1201,26 @@ impl AppStore {
     }
 
     pub(crate) fn set_mode(self, mode: RouteMode) {
-        if !self.connection_settings_editable()
+        if self.quitting.get_untracked()
             || self.mode_override.get().is_some()
             || self.mode.get_untracked() == mode
         {
+            return;
+        }
+        let status = self.status.get_untracked();
+        let connected = matches!(
+            status,
+            ConnectionStatus::Connecting | ConnectionStatus::Connected
+        );
+        if connected {
+            if status == ConnectionStatus::Connecting
+                || self.busy.get_untracked()
+                || self.disconnect_requested.get_untracked()
+                || !self.allow_live_mode_switch()
+            {
+                return;
+            }
+        } else if self.busy.get_untracked() || self.disconnect_requested.get_untracked() {
             return;
         }
         let previous = self.mode.get_untracked();
@@ -1048,6 +1238,10 @@ impl AppStore {
 
     fn report_send_error(self, error: String) {
         tracing::error!(target: "corsax_ui", "{error}");
+        self.logs().log_host(
+            LogLevel::Error,
+            format!("could not send worker command: {error}"),
+        );
         self.error_detail.set(Some(SharedString::from(error)));
         self.netd_connection_error.set(None);
         self.status.set(ConnectionStatus::Error);

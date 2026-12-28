@@ -22,7 +22,7 @@ pub use corsax_plugin_sdk::{
 };
 pub use error::HostError;
 #[cfg(unix)]
-pub use host::PluginHost;
+pub use host::{PluginHost, PluginLogHook};
 pub use manifest::{load_plugin_manifest, validate_plugin_folder};
 pub use schema::{
     ConfigSchema, FieldError, FieldMetadata, FileField, SchemaError, SplitConfig, X_CORSAX_FILE,

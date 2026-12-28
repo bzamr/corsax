@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use nsh_core::desktop::{DesktopCommand, MenuAction, MenuItem, Tray};
 use nsh_core::file_dialog::FileRequest;
+use nsh_core::notifications::{Notification, NotificationCommand};
 use nsh_core::{Command as CoreCommand, EventKind, EventPayload, PayloadValue, ROOT_ID};
 use nsh_engine::EngineConfig;
 use nsh_testing::{Headless, Screen};
@@ -41,6 +42,52 @@ fn start_with_root(root: nsh_core::element::Root) -> Result<Headless, String> {
     config.environment.os = nsh_core::platform::Os::Linux;
     config.environment.idiom = nsh_core::platform::Idiom::Desktop;
     Headless::start(config).map_err(|error| error.to_string())
+}
+
+fn start_with_notifications(root: nsh_core::element::Root) -> Result<Headless, String> {
+    let mut config = EngineConfig::new(root);
+    config.environment.os = nsh_core::platform::Os::Linux;
+    config.environment.idiom = nsh_core::platform::Idiom::Desktop;
+    config.environment.notifications = true;
+    Headless::start(config).map_err(|error| error.to_string())
+}
+
+fn notification_shows(app: &Headless) -> Vec<Notification> {
+    app.screen()
+        .commands()
+        .iter()
+        .filter_map(|(_, command)| match command {
+            CoreCommand::Notification(NotificationCommand::Show { notification, .. }) => {
+                Some(notification.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn wait_for_notifications(
+    app: &mut Headless,
+    expected: usize,
+    timeout: Duration,
+) -> Result<Vec<Notification>, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let shows = notification_shows(app);
+        if shows.len() >= expected {
+            return Ok(shows);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "expected at least {expected} notifications, saw {}",
+                shows.len()
+            ));
+        }
+        app.next_change(Duration::from_millis(50))?;
+    }
+}
+
+fn write_settings(path: &Path, settings: &corsax::Settings) {
+    settings.save(path).expect("save test settings.json");
 }
 
 #[cfg(target_os = "linux")]
@@ -204,6 +251,258 @@ fn wait_for_quit(app: &mut Headless, timeout: Duration) -> Result<(), String> {
         }
         app.next_change(Duration::from_millis(50))?;
     }
+}
+
+#[test]
+fn auto_connect_connects_last_active_plugin_on_launch() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({
+        "pid_file": "dummy.pid",
+        "socket_path_file": "socket.path",
+    }));
+    let temp = TestDir::new();
+    let plugins_root = temp.path().join("plugins");
+    let installed = corsax::install_plugin(fixture.path(), &plugins_root)?;
+    let settings_path = temp.path().join(".corsax").join("settings.json");
+    let mut settings = corsax::Settings {
+        auto_connect: true,
+        ..corsax::Settings::default()
+    };
+    settings.set_last_used(Some(installed.id.clone()), corsax::RouteMode::ProxyOnly);
+    write_settings(&settings_path, &settings);
+
+    let mut options = corsax::StartupOptions::default();
+    options.discovery_root = Some(plugins_root.clone());
+    options.settings_path = Some(settings_path);
+    options.selected_plugin_id = Some(installed.id.clone());
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+
+    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    assert!(
+        plugins_root.join(&installed.id).join("dummy.pid").is_file(),
+        "auto_connect must launch the last-active plugin without user action"
+    );
+    app.press("role:button[Disconnect]")?;
+    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    Ok(())
+}
+
+#[test]
+fn auto_connect_with_missing_plugin_stays_disconnected_and_notifies_once() -> Result<(), String> {
+    let other = PluginFixture::dummy(json!({ "pid_file": "dummy.pid" }));
+    let temp = TestDir::new();
+    let plugins_root = temp.path().join("plugins");
+    let installed_other = corsax::install_plugin(other.path(), &plugins_root)?;
+    let settings_path = temp.path().join(".corsax").join("settings.json");
+    let mut settings = corsax::Settings {
+        auto_connect: true,
+        ..corsax::Settings::default()
+    };
+    settings.set_last_used(
+        Some("io.example.missing".to_owned()),
+        corsax::RouteMode::ProxyOnly,
+    );
+    write_settings(&settings_path, &settings);
+
+    let mut options = corsax::StartupOptions::default();
+    options.discovery_root = Some(plugins_root.clone());
+    options.settings_path = Some(settings_path);
+    options.selected_plugin_id = Some("io.example.missing".to_owned());
+    let mut app = start_with_notifications(corsax::root_with_startup(options))?;
+
+    app.wait_for("Status: Disconnected")?;
+    let notifications = wait_for_notifications(&mut app, 1, Duration::from_secs(5))?;
+    assert_eq!(notifications.len(), 1, "missing plugin must notify once");
+    assert!(
+        notifications[0].body.contains("skipped") || notifications[0].body.contains("no valid"),
+        "unexpected notification body: {}",
+        notifications[0].body
+    );
+    app.next_change(Duration::from_millis(250))?;
+    assert_eq!(
+        notification_shows(&app).len(),
+        1,
+        "auto_connect must not spam notifications"
+    );
+    assert!(
+        !plugins_root
+            .join(&installed_other.id)
+            .join("dummy.pid")
+            .exists(),
+        "a stale last-selected plugin id must not fall back to another plugin"
+    );
+    app.wait_for("Status: Disconnected")?;
+    Ok(())
+}
+
+#[test]
+fn auto_connect_failure_notifies_once_and_stays_disconnected() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({ "fail_start": true }));
+    let temp = TestDir::new();
+    let settings_path = temp.path().join(".corsax").join("settings.json");
+    let settings = corsax::Settings {
+        auto_connect: true,
+        ..corsax::Settings::default()
+    };
+    write_settings(&settings_path, &settings);
+
+    let mut options = corsax::StartupOptions::default();
+    options.plugin_path = Some(fixture.path().to_path_buf());
+    options.plugin_override = Some(fixture.path().to_path_buf());
+    options.settings_path = Some(settings_path);
+    let mut app = start_with_notifications(corsax::root_with_startup(options))?;
+
+    app.wait_for_within("Status: Error", Duration::from_secs(15))?;
+    let notifications = wait_for_notifications(&mut app, 1, Duration::from_secs(5))?;
+    assert_eq!(
+        notifications.len(),
+        1,
+        "failed auto_connect must notify once"
+    );
+    assert!(
+        notifications[0]
+            .body
+            .contains("Automatic connection failed"),
+        "unexpected notification body: {}",
+        notifications[0].body
+    );
+    app.next_change(Duration::from_millis(250))?;
+    assert_eq!(
+        notification_shows(&app).len(),
+        1,
+        "failed auto_connect must not spam notifications"
+    );
+    assert!(
+        app.screen()
+            .texts()
+            .iter()
+            .any(|text| text.contains("Status: Error")),
+        "failure must remain a graceful disconnected error state"
+    );
+    Ok(())
+}
+
+#[test]
+fn start_minimized_launches_hidden_in_tray_and_can_open_from_tray() -> Result<(), String> {
+    let temp = TestDir::new();
+    let settings_path = temp.path().join(".corsax").join("settings.json");
+    let settings = corsax::Settings {
+        start_minimized: true,
+        ..corsax::Settings::default()
+    };
+    write_settings(&settings_path, &settings);
+    let mut options = corsax::StartupOptions::default();
+    options.settings_path = Some(settings_path);
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+
+    wait_for_tray(
+        &mut app,
+        "tray is installed",
+        Duration::from_secs(5),
+        |_| true,
+    )?;
+    let visible = app.window_state("main")?.is_some_and(|state| state.visible);
+    assert!(
+        !visible,
+        "start_minimized must launch with the main window hidden in the tray"
+    );
+    choose_tray_item(&mut app, "Open window")?;
+    app.next_change(Duration::from_millis(100))?;
+    let state = app
+        .window_state("main")?
+        .ok_or("Open window did not create the main window")?;
+    assert!(
+        state.visible,
+        "the tray must be able to show the hidden window"
+    );
+    Ok(())
+}
+
+#[test]
+fn close_behavior_quit_stops_plugin_and_quits_app() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({
+        "pid_file": "dummy.pid",
+        "socket_path_file": "socket.path",
+    }));
+    let temp = TestDir::new();
+    let settings_path = temp.path().join(".corsax").join("settings.json");
+    let settings = corsax::Settings {
+        close_behavior: corsax::CloseBehavior::Quit,
+        ..corsax::Settings::default()
+    };
+    write_settings(&settings_path, &settings);
+
+    let mut options = corsax::StartupOptions::default();
+    options.plugin_path = Some(fixture.path().to_path_buf());
+    options.plugin_override = Some(fixture.path().to_path_buf());
+    options.settings_path = Some(settings_path);
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("Status: Disconnected")?;
+    app.press("role:button[Connect]")?;
+    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+
+    let socket_path = PathBuf::from(read_trimmed(&fixture.path().join("socket.path")));
+    let pid: u32 = read_trimmed(&fixture.path().join("dummy.pid"))
+        .parse()
+        .expect("pid file contains a number");
+    assert!(socket_path.exists(), "socket should exist while connected");
+    assert!(process_exists(pid), "plugin should be running");
+
+    app.press_window_close("main")?;
+    wait_for_quit(&mut app, Duration::from_secs(8))?;
+    assert!(
+        !socket_path.exists(),
+        "close_behavior=quit must remove the plugin socket"
+    );
+    assert!(
+        !process_exists(pid),
+        "close_behavior=quit must reap the plugin process"
+    );
+    Ok(())
+}
+
+#[test]
+fn mode_switch_is_enabled_while_connected_only_when_live_switch_allowed() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({}));
+    let temp = TestDir::new();
+    let settings_path = temp.path().join(".corsax").join("settings.json");
+    let settings = corsax::Settings {
+        allow_live_mode_switch: true,
+        ..corsax::Settings::default()
+    };
+    write_settings(&settings_path, &settings);
+
+    let mut options = corsax::StartupOptions::default();
+    options.plugin_path = Some(fixture.path().to_path_buf());
+    options.plugin_override = Some(fixture.path().to_path_buf());
+    options.settings_path = Some(settings_path);
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("Status: Disconnected")?;
+    app.press("role:button[Connect]")?;
+    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    assert!(
+        app.screen().enabled("role:switch[TUN mode]")?,
+        "live mode switch setting must keep the mode switch enabled while connected"
+    );
+    app.press("role:button[Disconnect]")?;
+    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+
+    let default_settings_path = temp.path().join(".corsax-default").join("settings.json");
+    write_settings(&default_settings_path, &corsax::Settings::default());
+    let mut default_options = corsax::StartupOptions::default();
+    default_options.plugin_path = Some(fixture.path().to_path_buf());
+    default_options.plugin_override = Some(fixture.path().to_path_buf());
+    default_options.settings_path = Some(default_settings_path);
+    let mut default_app = start_with_root(corsax::root_with_startup(default_options))?;
+    default_app.wait_for("Status: Disconnected")?;
+    default_app.press("role:button[Connect]")?;
+    default_app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    assert!(
+        !default_app.screen().enabled("role:switch[TUN mode]")?,
+        "live mode switch must stay disabled by default while connected"
+    );
+    default_app.press("role:button[Disconnect]")?;
+    default_app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    Ok(())
 }
 
 #[test]

@@ -19,9 +19,11 @@ use serde_json::{Map, Value};
 
 #[cfg(unix)]
 use crate::config::load_config_for_plugin_paths;
+use crate::lifecycle::{ModeSwitchDecision, ReconnectPolicy, ReconnectState, plan_mode_switch};
+use crate::logging::{LogLevel, LogService};
 use crate::mode::RouteMode;
 use crate::netd::{ConnectionError, NetdConnectionError};
-use crate::settings::{load_settings, save_settings};
+use crate::settings::{Settings, load_settings, save_settings};
 use crate::state::{PersistedState, save_state};
 use crate::telemetry::{SessionTracker, TelemetryHandle, TrafficCounters};
 #[cfg(all(test, target_os = "linux"))]
@@ -103,6 +105,8 @@ pub(crate) struct WorkerOptions {
     pub(crate) plugin_override: Option<PathBuf>,
     /// Explicit CLI mode; it wins over picker commands and persisted state.
     pub(crate) mode_override: Option<RouteMode>,
+    /// Shared Host log service (in-memory ring plus opt-in disk logging).
+    pub(crate) logs: LogService,
 }
 
 /// Fixed per-worker settings shared by production and test constructors.
@@ -116,6 +120,8 @@ struct WorkerSettings {
     selected_plugin_id: Option<String>,
     plugin_override: Option<PathBuf>,
     mode_override: Option<RouteMode>,
+    logs: LogService,
+    reconnect_policy: ReconnectPolicy,
     telemetry: WorkerTelemetry,
     #[cfg(all(test, target_os = "linux"))]
     test_net: Option<TestNetwork>,
@@ -136,6 +142,8 @@ impl WorkerSettings {
             selected_plugin_id: options.selected_plugin_id,
             plugin_override: options.plugin_override,
             mode_override: options.mode_override,
+            logs: options.logs,
+            reconnect_policy: ReconnectPolicy::standard(),
             telemetry: WorkerTelemetry::new(TelemetryHandle::new()),
             #[cfg(all(test, target_os = "linux"))]
             test_net: None,
@@ -144,6 +152,39 @@ impl WorkerSettings {
 
     fn effective_mode(&self) -> RouteMode {
         self.mode_override.unwrap_or(self.mode)
+    }
+
+    fn runtime_settings(&self) -> Settings {
+        self.settings_path
+            .as_deref()
+            .map_or_else(Settings::default, load_settings)
+    }
+
+    fn auto_reconnect_enabled(&self) -> bool {
+        self.runtime_settings().auto_reconnect
+    }
+
+    fn allow_live_mode_switch(&self) -> bool {
+        self.runtime_settings().allow_live_mode_switch
+    }
+}
+
+/// Mutable per-worker lifecycle state shared across commands and polling.
+struct WorkerState {
+    active: Option<ActiveConnection>,
+    reconnect: ReconnectState,
+    /// True after a successful connection until the user explicitly
+    /// disconnects or quits.
+    user_intent_connected: bool,
+}
+
+impl WorkerState {
+    fn new(policy: ReconnectPolicy) -> Self {
+        Self {
+            active: None,
+            reconnect: ReconnectState::new(policy),
+            user_intent_connected: false,
+        }
     }
 }
 
@@ -229,7 +270,36 @@ impl WorkerHandle {
             selected_plugin_id: None,
             plugin_override: None,
             mode_override: None,
+            logs: LogService::disabled(),
         });
+        settings.test_net = Some(TestNetwork {
+            netd_socket,
+            forwarder_start,
+        });
+        Self::spawn_settings(settings)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn spawn_with_options_and_policy(
+        options: WorkerOptions,
+        reconnect_policy: ReconnectPolicy,
+    ) -> Self {
+        let mut settings = WorkerSettings::from_options(options);
+        settings.reconnect_policy = reconnect_policy;
+        Self::spawn_settings(settings)
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    #[allow(dead_code)]
+    pub(crate) fn spawn_with_test_network_options(
+        options: WorkerOptions,
+        netd_socket: PathBuf,
+        forwarder_start: Option<ForwarderStart>,
+        reconnect_policy: ReconnectPolicy,
+    ) -> Self {
+        let mut settings = WorkerSettings::from_options(options);
+        settings.reconnect_policy = reconnect_policy;
         settings.test_net = Some(TestNetwork {
             netd_socket,
             forwarder_start,
@@ -337,24 +407,36 @@ fn run_worker(
     commands: Receiver<Command>,
     events: Sender<WorkerEvent>,
 ) {
-    let mut active = None;
+    let mut state = WorkerState::new(settings.reconnect_policy);
     let mut quit = false;
     while !quit {
-        match commands.recv_timeout(POLL_INTERVAL) {
-            Ok(command) => quit = handle_command(command, &mut settings, &mut active, &events),
+        let wait = state
+            .reconnect
+            .deadline()
+            .map(|deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(POLL_INTERVAL)
+            })
+            .unwrap_or(POLL_INTERVAL);
+        match commands.recv_timeout(wait) {
+            Ok(command) => quit = handle_command(command, &mut settings, &mut state, &events),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if !quit {
-            monitor_connection(&mut active, &events);
-            if active.is_none() {
+            monitor_connection(&mut settings, &mut state, &events);
+            tick_reconnect(&mut settings, &mut state, &events);
+            if state.active.is_none() {
                 settings.telemetry.on_disconnected();
             } else {
                 settings.telemetry.sample_if_due(Instant::now());
             }
         }
     }
-    if let Err(error) = stop_connection(&mut active) {
+    state.reconnect.cancel();
+    state.user_intent_connected = false;
+    if let Err(error) = stop_connection(&mut state.active) {
         tracing::warn!(target: "corsax", "connection cleanup during quit failed: {error}");
     }
     settings.telemetry.on_disconnected();
@@ -366,13 +448,15 @@ fn run_worker(
 fn handle_command(
     command: Command,
     settings: &mut WorkerSettings,
-    active: &mut Option<ActiveConnection>,
+    state: &mut WorkerState,
     events: &Sender<WorkerEvent>,
 ) -> bool {
     match command {
         Command::Connect => {
+            state.reconnect.cancel();
+            state.user_intent_connected = false;
             send_status(events, ConnectionStatus::Connecting, None);
-            if let Err(error) = stop_connection(active) {
+            if let Err(error) = stop_connection(&mut state.active) {
                 send_status(
                     events,
                     ConnectionStatus::Error,
@@ -384,36 +468,50 @@ fn handle_command(
             }
             match connect(settings) {
                 Ok((connection, details)) => {
-                    *active = Some(connection);
-                    settings.telemetry.on_connected(&details, Instant::now());
-                    send_status(events, ConnectionStatus::Connected, None);
-                    tracing::info!(
-                        target: "corsax",
-                        socks5_addr = %details.socks5_addr,
-                        mode = %settings.effective_mode(),
-                        "plugin connected"
+                    install_connected(
+                        settings,
+                        state,
+                        events,
+                        connection,
+                        details,
+                        "plugin connected",
                     );
                 }
                 Err(detail) => {
                     tracing::error!(target: "corsax", "{detail}");
+                    settings.logs.log_host(
+                        LogLevel::Error,
+                        format!("plugin connection failed: {detail}"),
+                    );
                     send_status(events, ConnectionStatus::Error, Some(detail));
                 }
             }
         }
-        Command::Disconnect => match stop_connection(active) {
-            Ok(()) => {
-                send_status(events, ConnectionStatus::Disconnected, None);
-                tracing::info!(target: "corsax", "plugin disconnected");
+        Command::Disconnect => {
+            state.user_intent_connected = false;
+            state.reconnect.cancel();
+            match stop_connection(&mut state.active) {
+                Ok(()) => {
+                    send_status(events, ConnectionStatus::Disconnected, None);
+                    tracing::info!(target: "corsax", "plugin disconnected");
+                    settings
+                        .logs
+                        .log_host(LogLevel::Info, "plugin disconnected");
+                }
+                Err(error) => {
+                    tracing::error!(target: "corsax", "plugin disconnect failed: {error}");
+                    settings.logs.log_host(
+                        LogLevel::Error,
+                        format!("plugin disconnect failed: {error}"),
+                    );
+                    send_status(
+                        events,
+                        ConnectionStatus::Error,
+                        Some(ConnectionError::message(error)),
+                    );
+                }
             }
-            Err(error) => {
-                tracing::error!(target: "corsax", "plugin disconnect failed: {error}");
-                send_status(
-                    events,
-                    ConnectionStatus::Error,
-                    Some(ConnectionError::message(error)),
-                );
-            }
-        },
+        }
         Command::SelectPlugin {
             plugin_id,
             plugin_path,
@@ -431,12 +529,119 @@ fn handle_command(
                 tracing::warn!(target: "corsax", "ignoring mode selection while --mode is explicit");
                 return false;
             }
-            settings.mode = mode;
-            persist_last_used(settings);
+            let current = settings.effective_mode();
+            let connected = state.active.is_some();
+            match plan_mode_switch(current, mode, connected, settings.allow_live_mode_switch()) {
+                ModeSwitchDecision::NoChange => {}
+                ModeSwitchDecision::Apply => {
+                    settings.mode = mode;
+                    persist_last_used(settings);
+                    settings
+                        .logs
+                        .log_host(LogLevel::Info, format!("routing mode set to {mode}"));
+                }
+                ModeSwitchDecision::Rejected => {
+                    tracing::warn!(
+                        target: "corsax",
+                        "live mode switch is disabled; disconnect before switching from {current} to {mode}"
+                    );
+                    settings.logs.log_host(
+                        LogLevel::Warn,
+                        format!(
+                            "mode switch from {current} to {mode} blocked while connected; allow_live_mode_switch is false"
+                        ),
+                    );
+                }
+                ModeSwitchDecision::Restart => {
+                    tracing::info!(
+                        target: "corsax",
+                        "restarting active connection for live mode switch from {current} to {mode}"
+                    );
+                    settings.logs.log_host(
+                        LogLevel::Info,
+                        format!(
+                            "restarting active connection for mode switch from {current} to {mode}"
+                        ),
+                    );
+                    if let Err(error) = stop_connection(&mut state.active) {
+                        let detail =
+                            format!("could not restart connection for mode switch: {error}");
+                        tracing::error!(target: "corsax", "{detail}");
+                        settings.logs.log_host(LogLevel::Error, &detail);
+                        state.user_intent_connected = false;
+                        state.reconnect.cancel();
+                        send_status(
+                            events,
+                            ConnectionStatus::Error,
+                            Some(ConnectionError::message(detail)),
+                        );
+                        return false;
+                    }
+                    settings.mode = mode;
+                    persist_last_used(settings);
+                    state.reconnect.cancel();
+                    state.user_intent_connected = false;
+                    send_status(events, ConnectionStatus::Connecting, None);
+                    match connect(settings) {
+                        Ok((connection, details)) => {
+                            install_connected(
+                                settings,
+                                state,
+                                events,
+                                connection,
+                                details,
+                                "mode-switch connection restarted",
+                            );
+                        }
+                        Err(detail) => {
+                            tracing::error!(target: "corsax", "{detail}");
+                            settings.logs.log_host(
+                                LogLevel::Error,
+                                format!("mode-switch restart failed: {detail}"),
+                            );
+                            send_status(events, ConnectionStatus::Error, Some(detail));
+                        }
+                    }
+                }
+            }
         }
-        Command::Quit => return true,
+        Command::Quit => {
+            state.user_intent_connected = false;
+            state.reconnect.cancel();
+            return true;
+        }
     }
     false
+}
+
+fn install_connected(
+    settings: &mut WorkerSettings,
+    state: &mut WorkerState,
+    events: &Sender<WorkerEvent>,
+    connection: ActiveConnection,
+    details: ConnectionDetails,
+    message: &str,
+) {
+    state.active = Some(connection);
+    state.user_intent_connected = true;
+    state.reconnect.reset();
+    settings.telemetry.on_connected(&details, Instant::now());
+    send_status(events, ConnectionStatus::Connected, None);
+    tracing::info!(
+        target: "corsax",
+        socks5_addr = %details.socks5_addr,
+        mode = %settings.effective_mode(),
+        "{message}"
+    );
+    settings.logs.log_host(
+        LogLevel::Info,
+        format!(
+            "{message}: plugin {} mode {} at {}",
+            details.plugin_name.as_deref().unwrap_or("unknown"),
+            settings.effective_mode(),
+            details.socks5_addr
+        ),
+    );
 }
 
 fn send_status(
@@ -470,6 +675,10 @@ fn connect(
             "no plugin configured; install a plugin or pass --plugin <path>".to_owned()
         })?;
     let mut host = PluginHost::load(&path).map_err(|error| error.to_string())?;
+    let logs = settings.logs.clone();
+    host.set_log_hook(move |plugin_id, level, message| {
+        logs.log_plugin(plugin_id, LogLevel::from(level), message);
+    });
     let plugin_id = host.manifest().id.clone();
     let data_config = data_config_path(settings, &plugin_id);
     let config = load_config_for_plugin_paths(
@@ -859,8 +1068,12 @@ fn stop_connection(active: &mut Option<ActiveConnection>) -> Result<(), String> 
 }
 
 #[cfg(all(unix, not(target_os = "android")))]
-fn monitor_connection(active: &mut Option<ActiveConnection>, events: &Sender<WorkerEvent>) {
-    let Some(current) = active.as_ref() else {
+fn monitor_connection(
+    settings: &mut WorkerSettings,
+    state: &mut WorkerState,
+    events: &Sender<WorkerEvent>,
+) {
+    let Some(current) = state.active.as_ref() else {
         return;
     };
     if current.host.state() != PluginState::Error {
@@ -870,20 +1083,16 @@ fn monitor_connection(active: &mut Option<ActiveConnection>, events: &Sender<Wor
         .host
         .last_error()
         .unwrap_or_else(|| "plugin entered error state".to_owned());
-    if let Err(error) = stop_connection(active) {
-        tracing::warn!(target: "corsax", "plugin error cleanup failed: {error}");
-    }
-    tracing::error!(target: "corsax", "{detail}");
-    send_status(
-        events,
-        ConnectionStatus::Error,
-        Some(ConnectionError::message(detail)),
-    );
+    handle_unexpected_disconnect(settings, state, events, detail);
 }
 
 #[cfg(target_os = "android")]
-fn monitor_connection(active: &mut Option<ActiveConnection>, events: &Sender<WorkerEvent>) {
-    let Some(current) = active.as_mut() else {
+fn monitor_connection(
+    settings: &mut WorkerSettings,
+    state: &mut WorkerState,
+    events: &Sender<WorkerEvent>,
+) {
+    let Some(current) = state.active.as_mut() else {
         return;
     };
     if current.host.state() != PluginState::Error
@@ -904,10 +1113,53 @@ fn monitor_connection(active: &mut Option<ActiveConnection>, events: &Sender<Wor
         .host
         .last_error()
         .unwrap_or_else(|| "plugin entered error state".to_owned());
-    if let Err(error) = stop_connection(active) {
+    handle_unexpected_disconnect(settings, state, events, detail);
+}
+
+#[cfg(unix)]
+fn handle_unexpected_disconnect(
+    settings: &mut WorkerSettings,
+    state: &mut WorkerState,
+    events: &Sender<WorkerEvent>,
+    detail: String,
+) {
+    if let Err(error) = stop_connection(&mut state.active) {
         tracing::warn!(target: "corsax", "plugin error cleanup failed: {error}");
+        settings.logs.log_host(
+            LogLevel::Warn,
+            format!("plugin error cleanup failed: {error}"),
+        );
     }
     tracing::error!(target: "corsax", "{detail}");
+    settings.logs.log_host(
+        LogLevel::Error,
+        format!("plugin disconnected unexpectedly: {detail}"),
+    );
+
+    if state.user_intent_connected
+        && settings.auto_reconnect_enabled()
+        && let Some(delay) = state.reconnect.schedule(Instant::now())
+    {
+        let attempt = state.reconnect.attempts();
+        let max = state.reconnect.max_attempts();
+        tracing::warn!(
+            target: "corsax",
+            "scheduling automatic reconnect attempt {attempt}/{max} in {} ms",
+            delay.as_millis()
+        );
+        settings.logs.log_host(
+            LogLevel::Warn,
+            format!(
+                "unexpected disconnect; reconnecting attempt {attempt}/{max} in {} ms",
+                delay.as_millis()
+            ),
+        );
+        send_status(events, ConnectionStatus::Connecting, None);
+        return;
+    }
+
+    state.user_intent_connected = false;
+    state.reconnect.cancel();
     send_status(
         events,
         ConnectionStatus::Error,
@@ -915,8 +1167,90 @@ fn monitor_connection(active: &mut Option<ActiveConnection>, events: &Sender<Wor
     );
 }
 
+#[cfg(unix)]
+fn tick_reconnect(
+    settings: &mut WorkerSettings,
+    state: &mut WorkerState,
+    events: &Sender<WorkerEvent>,
+) {
+    if state.active.is_some() || !state.reconnect.is_pending() {
+        return;
+    }
+    if !state.reconnect.take_if_due(Instant::now()) {
+        return;
+    }
+    if !state.user_intent_connected || !settings.auto_reconnect_enabled() {
+        state.user_intent_connected = false;
+        state.reconnect.cancel();
+        return;
+    }
+
+    let attempt = state.reconnect.attempts();
+    let max = state.reconnect.max_attempts();
+    tracing::info!(target: "corsax", "automatic reconnect attempt {attempt}/{max}");
+    settings.logs.log_host(
+        LogLevel::Info,
+        format!("automatic reconnect attempt {attempt}/{max}"),
+    );
+    send_status(events, ConnectionStatus::Connecting, None);
+    match connect(settings) {
+        Ok((connection, details)) => {
+            install_connected(
+                settings,
+                state,
+                events,
+                connection,
+                details,
+                "automatic reconnect succeeded",
+            );
+        }
+        Err(detail) => {
+            tracing::error!(target: "corsax", "{detail}");
+            settings.logs.log_host(
+                LogLevel::Error,
+                format!("automatic reconnect attempt {attempt}/{max} failed: {detail}"),
+            );
+            if settings.auto_reconnect_enabled()
+                && let Some(delay) = state.reconnect.schedule(Instant::now())
+            {
+                let next = state.reconnect.attempts();
+                tracing::warn!(
+                    target: "corsax",
+                    "next automatic reconnect attempt {next}/{max} in {} ms",
+                    delay.as_millis()
+                );
+                settings.logs.log_host(
+                    LogLevel::Warn,
+                    format!(
+                        "next automatic reconnect attempt {next}/{max} in {} ms",
+                        delay.as_millis()
+                    ),
+                );
+                send_status(events, ConnectionStatus::Connecting, None);
+                return;
+            }
+            state.user_intent_connected = false;
+            state.reconnect.cancel();
+            send_status(events, ConnectionStatus::Error, Some(detail));
+        }
+    }
+}
+
 #[cfg(not(unix))]
-fn monitor_connection(_active: &mut Option<ActiveConnection>, _events: &Sender<WorkerEvent>) {}
+fn tick_reconnect(
+    _settings: &mut WorkerSettings,
+    _state: &mut WorkerState,
+    _events: &Sender<WorkerEvent>,
+) {
+}
+
+#[cfg(not(unix))]
+fn monitor_connection(
+    _settings: &mut WorkerSettings,
+    _state: &mut WorkerState,
+    _events: &Sender<WorkerEvent>,
+) {
+}
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
@@ -1034,13 +1368,14 @@ mod tests {
             selected_plugin_id: None,
             plugin_override: Some(PathBuf::from("/tmp/development-plugin")),
             mode_override: Some(RouteMode::Tun),
+            logs: LogService::disabled(),
         });
-        let mut active = None;
+        let mut state = WorkerState::new(ReconnectPolicy::standard());
 
         assert!(!handle_command(
             Command::SetMode(RouteMode::ProxyOnly),
             &mut settings,
-            &mut active,
+            &mut state,
             &events,
         ));
         assert_eq!(settings.effective_mode(), RouteMode::Tun);
@@ -1050,7 +1385,7 @@ mod tests {
                 plugin_path: PathBuf::from("/tmp/other-plugin"),
             },
             &mut settings,
-            &mut active,
+            &mut state,
             &events,
         ));
         assert_eq!(settings.plugin_path, None);
@@ -1088,6 +1423,7 @@ mod tests {
             selected_plugin_id: None,
             plugin_override: None,
             mode_override: None,
+            logs: LogService::disabled(),
         });
         settings.selected_plugin_id = Some("io.example.vpn".to_owned());
         settings.mode = RouteMode::Tun;
