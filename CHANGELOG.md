@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.15.0](https://github.com/bzamr/corsax/compare/71d3d9309656a1060534fad55b1cbe85f2721e60..v0.15.0) - 2026-12-28
+#### Features
+- (**lifecycle**) add app lifecycle controls and privacy-safe logging (#17) - ([71d3d93](https://github.com/bzamr/corsax/commit/71d3d9309656a1060534fad55b1cbe85f2721e60)) - Amirreza
+
+- - -
+
 ## [v0.14.0](https://github.com/bzamr/corsax/compare/81268d25f9f57a6876518f040c6ada599cba7049..v0.14.0) - 2026-12-28
 #### Features
 - (**telemetry**) add host-owned live telemetry backend (#16) - ([81268d2](https://github.com/bzamr/corsax/commit/81268d25f9f57a6876518f040c6ada599cba7049)) - Amirreza
