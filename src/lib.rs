@@ -12,6 +12,8 @@ mod discovery;
 mod forwarder;
 #[cfg(target_os = "linux")]
 mod helper;
+pub mod lifecycle;
+pub mod logging;
 mod mode;
 mod netd;
 mod paths;
@@ -42,6 +44,13 @@ pub use cxp::{
     remove as remove_plugin, update as update_cxp, update_for_target as update_cxp_for_target,
 };
 pub use discovery::{DiscoveredPlugin, discover_plugins, select_plugin_path};
+pub use lifecycle::{
+    AutoConnectDecision, ModeSwitchDecision, NotificationGate, ReconnectPolicy, ReconnectState,
+};
+pub use logging::{
+    DiskLogger, LogEntry, LogFilter, LogLevel, LogRingBuffer, LogService, LogSource,
+    redact_payload, redact_secrets,
+};
 pub use mode::RouteMode;
 pub use paths::CorsaxPaths;
 pub use plugin_files::{delete_plugin_file, import_plugin_file, resolve_plugin_file};

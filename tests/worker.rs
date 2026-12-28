@@ -11,8 +11,15 @@ mod config;
 #[path = "../src/connection.rs"]
 mod connection;
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 #[path = "../src/forwarder/mod.rs"]
 mod forwarder;
+#[allow(dead_code)]
+#[path = "../src/lifecycle.rs"]
+mod lifecycle;
+#[allow(dead_code)]
+#[path = "../src/logging.rs"]
+mod logging;
 #[path = "../src/mode.rs"]
 mod mode;
 #[path = "../src/netd.rs"]
@@ -38,6 +45,8 @@ use std::time::{Duration, Instant};
 
 use common::{PluginFixture, TestDir, read_trimmed};
 use connection::{Command, ConnectionStatus, WorkerEvent, WorkerHandle, WorkerOptions};
+use lifecycle::ReconnectPolicy;
+use logging::LogService;
 use mode::RouteMode;
 use serde_json::{Value, json};
 
@@ -56,6 +65,7 @@ fn spawn_worker(
         selected_plugin_id: None,
         plugin_override: None,
         mode_override: None,
+        logs: logging::LogService::disabled(),
     })
 }
 
@@ -121,6 +131,46 @@ fn plugin_id(fixture: &PluginFixture) -> String {
     )
     .expect("parse test manifest");
     manifest["id"].as_str().expect("manifest id").to_owned()
+}
+
+fn wait_for_log_contains(logs: &LogService, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if logs
+            .entries()
+            .iter()
+            .any(|entry| entry.message.contains(needle))
+        {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for log containing {needle:?}; logs: {:?}",
+            logs.entries()
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn runtime_settings_options(
+    plugin_path: Option<PathBuf>,
+    settings_path: Option<PathBuf>,
+    mode: RouteMode,
+    logs: LogService,
+) -> WorkerOptions {
+    WorkerOptions {
+        plugin_path,
+        config: Some(serde_json::Map::new()),
+        mode,
+        netd_socket: None,
+        state_path: None,
+        settings_path,
+        discovery_root: None,
+        selected_plugin_id: None,
+        plugin_override: None,
+        mode_override: None,
+        logs,
+    }
 }
 
 fn wait_for_state(path: &Path, expected: &state::PersistedState) {
@@ -286,6 +336,7 @@ fn connect_loads_automatic_config_and_persists_last_used_state() {
         selected_plugin_id: None,
         plugin_override: None,
         mode_override: None,
+        logs: logging::LogService::disabled(),
     });
     worker.send(Command::Connect).expect("send connect");
     wait_for_status(&worker, ConnectionStatus::Connected);
@@ -331,6 +382,7 @@ fn select_plugin_loads_new_plugin_config_on_next_connect() {
         selected_plugin_id: Some(first_id),
         plugin_override: None,
         mode_override: None,
+        logs: logging::LogService::disabled(),
     });
     worker
         .send(Command::SelectPlugin {
@@ -377,6 +429,7 @@ fn select_plugin_with_missing_config_sends_empty_object() {
         selected_plugin_id: Some(first_id),
         plugin_override: None,
         mode_override: None,
+        logs: logging::LogService::disabled(),
     });
     worker
         .send(Command::SelectPlugin {
@@ -403,6 +456,210 @@ fn select_plugin_with_missing_config_sends_empty_object() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn live_mode_switch_disabled_rejects_while_connected() {
+    let fixture = PluginFixture::dummy(json!({
+        "pid_file": "dummy.pid",
+        "socket_path_file": "socket.path",
+    }));
+    let temp = TestDir::new();
+    let settings_path = temp.path().join("settings.json");
+    let initial = settings::Settings {
+        allow_live_mode_switch: false,
+        ..settings::Settings::default()
+    };
+    settings::save_settings(&settings_path, &initial).expect("write settings");
+    let logs = LogService::disabled();
+    let mut worker = WorkerHandle::spawn_with_options(runtime_settings_options(
+        Some(fixture.path().to_path_buf()),
+        Some(settings_path.clone()),
+        RouteMode::ProxyOnly,
+        logs.clone(),
+    ));
+    worker.send(Command::Connect).expect("send connect");
+    wait_for_status(&worker, ConnectionStatus::Connected);
+    let pid: u32 = read_trimmed(&fixture.path().join("dummy.pid"))
+        .parse()
+        .expect("pid file contains a number");
+    assert!(
+        process_exists(pid),
+        "plugin must be running while connected"
+    );
+
+    worker
+        .send(Command::SetMode(RouteMode::Tun))
+        .expect("send blocked mode switch");
+    wait_for_log_contains(&logs, "blocked while connected");
+
+    assert!(
+        process_exists(pid),
+        "a rejected live switch must not stop or restart the active plugin"
+    );
+    assert_eq!(
+        settings::load_settings(&settings_path).active_mode(),
+        RouteMode::ProxyOnly,
+        "a rejected mode switch must not be persisted"
+    );
+    let connected = worker.drain_events();
+    assert!(
+        !connected.iter().any(|event| matches!(
+            event,
+            WorkerEvent::Status {
+                status: ConnectionStatus::Error,
+                ..
+            } | WorkerEvent::Status {
+                status: ConnectionStatus::Disconnected,
+                ..
+            }
+        )),
+        "rejected live switch must keep the connection active: {connected:?}"
+    );
+
+    worker.send(Command::Disconnect).expect("send disconnect");
+    wait_for_status(&worker, ConnectionStatus::Disconnected);
+    quit_worker(&mut worker);
+}
+
+#[test]
+fn auto_reconnect_retries_are_bounded_after_plugin_crash() {
+    let fixture = PluginFixture::dummy(json!({
+        "pid_file": "dummy.pid",
+        "socket_path_file": "socket.path",
+    }));
+    let temp = TestDir::new();
+    let settings_path = temp.path().join("settings.json");
+    let initial = settings::Settings {
+        auto_reconnect: true,
+        ..settings::Settings::default()
+    };
+    settings::save_settings(&settings_path, &initial).expect("write settings");
+    let logs = LogService::disabled();
+    let policy = ReconnectPolicy::new(2, Duration::from_millis(10), Duration::from_millis(30));
+    let mut worker = WorkerHandle::spawn_with_options_and_policy(
+        runtime_settings_options(
+            Some(fixture.path().to_path_buf()),
+            Some(settings_path),
+            RouteMode::ProxyOnly,
+            logs.clone(),
+        ),
+        policy,
+    );
+    worker.send(Command::Connect).expect("send connect");
+    wait_for_status(&worker, ConnectionStatus::Connected);
+    let pid: u32 = read_trimmed(&fixture.path().join("dummy.pid"))
+        .parse()
+        .expect("pid file contains a number");
+
+    // Make every reconnect launch fail in `start` so the policy is exercised.
+    let behavior_path = fixture.path().join("dummy-behavior.json");
+    let mut behavior: Value =
+        serde_json::from_slice(&fs::read(&behavior_path).expect("read behavior"))
+            .expect("parse behavior");
+    behavior["fail_start"] = json!(true);
+    fs::write(
+        &behavior_path,
+        serde_json::to_vec(&behavior).expect("serialize behavior"),
+    )
+    .expect("write failing behavior");
+
+    let status = ProcessCommand::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "kill -KILL {pid} failed");
+
+    wait_for_log_contains(&logs, "automatic reconnect attempt 1/2");
+    wait_for_log_contains(&logs, "automatic reconnect attempt 2/2");
+    wait_for_status(&worker, ConnectionStatus::Error);
+    thread::sleep(Duration::from_millis(150));
+    let attempts = logs
+        .entries()
+        .iter()
+        .filter(|entry| {
+            entry.message.starts_with("automatic reconnect attempt ")
+                && !entry.message.contains(" failed")
+        })
+        .count();
+    assert_eq!(
+        attempts,
+        2,
+        "reconnect attempts must stay bounded: {:?}",
+        logs.entries()
+    );
+    assert!(
+        !logs
+            .entries()
+            .iter()
+            .any(|entry| entry.message.contains("automatic reconnect attempt 3/2")),
+        "policy must not exceed max_attempts"
+    );
+    quit_worker(&mut worker);
+}
+
+#[test]
+fn explicit_disconnect_cancels_pending_auto_reconnect_immediately() {
+    let fixture = PluginFixture::dummy(json!({
+        "pid_file": "dummy.pid",
+        "socket_path_file": "socket.path",
+    }));
+    let temp = TestDir::new();
+    let settings_path = temp.path().join("settings.json");
+    let initial = settings::Settings {
+        auto_reconnect: true,
+        ..settings::Settings::default()
+    };
+    settings::save_settings(&settings_path, &initial).expect("write settings");
+    let logs = LogService::disabled();
+    let policy = ReconnectPolicy::new(3, Duration::from_millis(250), Duration::from_millis(500));
+    let mut worker = WorkerHandle::spawn_with_options_and_policy(
+        runtime_settings_options(
+            Some(fixture.path().to_path_buf()),
+            Some(settings_path),
+            RouteMode::ProxyOnly,
+            logs.clone(),
+        ),
+        policy,
+    );
+    worker.send(Command::Connect).expect("send connect");
+    wait_for_status(&worker, ConnectionStatus::Connected);
+    let pid: u32 = read_trimmed(&fixture.path().join("dummy.pid"))
+        .parse()
+        .expect("pid file contains a number");
+    let status = ProcessCommand::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "kill -KILL {pid} failed");
+
+    wait_for_log_contains(&logs, "unexpected disconnect; reconnecting attempt 1/3");
+    worker.send(Command::Disconnect).expect("send disconnect");
+    wait_for_status(&worker, ConnectionStatus::Disconnected);
+    thread::sleep(Duration::from_millis(400));
+    assert!(
+        !logs
+            .entries()
+            .iter()
+            .any(|entry| entry.message.contains("automatic reconnect attempt")),
+        "explicit disconnect must cancel the pending reconnect: {:?}",
+        logs.entries()
+    );
+    let events = worker.drain_events();
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            WorkerEvent::Status {
+                status: ConnectionStatus::Connected,
+                ..
+            } | WorkerEvent::Status {
+                status: ConnectionStatus::Connecting,
+                ..
+            }
+        )),
+        "no reconnect may run after explicit disconnect: {events:?}"
+    );
+    quit_worker(&mut worker);
+}
+
 #[test]
 fn mode_change_applies_to_next_connect_without_host_tun() {
     let fixture = PluginFixture::dummy(json!({}));
@@ -443,8 +700,12 @@ mod tun_worker_tests {
 
     use super::{
         Command, ConnectionStatus, PluginFixture, RouteMode, TestDir, WorkerEvent, WorkerHandle,
-        process_exists, read_trimmed, wait_for_error_detail, wait_for_event, wait_for_status,
+        WorkerOptions, process_exists, read_trimmed, wait_for_error_detail, wait_for_event,
+        wait_for_log_contains, wait_for_status,
     };
+    use crate::lifecycle::ReconnectPolicy;
+    use crate::logging::LogService;
+    use crate::settings;
     use crate::tunnel::{DataPlane, ForwarderStart};
 
     enum FakeNetdReply {
@@ -641,6 +902,91 @@ mod tun_worker_tests {
             Duration::from_secs(8),
         );
         worker.join();
+    }
+
+    #[test]
+    fn live_mode_switch_enabled_restarts_active_connection_in_new_mode() {
+        let fixture = PluginFixture::dummy(json!({
+            "pid_file": "dummy.pid",
+            "socket_path_file": "socket.path",
+            "start_config_file": "start-config.json",
+        }));
+        let temp = TestDir::new();
+        let settings_path = temp.path().join("settings.json");
+        let initial = settings::Settings {
+            allow_live_mode_switch: true,
+            ..settings::Settings::default()
+        };
+        settings::save_settings(&settings_path, &initial).expect("write settings");
+
+        let mut netd = FakeNetd::start("live-switch", FakeNetdReply::Ok, None);
+        let (starter, probe) = recording_forwarder(fixture.path().join("dummy.pid"));
+        let logs = LogService::disabled();
+        let options = WorkerOptions {
+            plugin_path: Some(fixture.path().to_path_buf()),
+            config: Some(Map::new()),
+            mode: RouteMode::Tun,
+            netd_socket: None,
+            state_path: None,
+            settings_path: Some(settings_path.clone()),
+            discovery_root: None,
+            selected_plugin_id: None,
+            plugin_override: None,
+            mode_override: None,
+            logs: logs.clone(),
+        };
+        let mut worker = WorkerHandle::spawn_with_test_network_options(
+            options,
+            netd.socket_path.clone(),
+            Some(starter),
+            ReconnectPolicy::standard(),
+        );
+        worker.send(Command::Connect).expect("send tun connect");
+        wait_for_status(&worker, ConnectionStatus::Connected);
+        let first_pid: u32 = read_trimmed(&fixture.path().join("dummy.pid"))
+            .parse()
+            .expect("pid file contains a number");
+        assert!(process_exists(first_pid));
+        assert!(probe.started.load(Ordering::SeqCst));
+
+        worker
+            .send(Command::SetMode(RouteMode::ProxyOnly))
+            .expect("send live mode switch");
+        wait_for_log_contains(&logs, "mode-switch connection restarted");
+        wait_for_status(&worker, ConnectionStatus::Connected);
+
+        assert!(
+            probe.shutdown.load(Ordering::SeqCst),
+            "live switch must cleanly stop the previous TUN forwarder"
+        );
+        netd.wait_closed(Duration::from_secs(5));
+        let second_pid: u32 = read_trimmed(&fixture.path().join("dummy.pid"))
+            .parse()
+            .expect("pid file contains a number");
+        assert_ne!(
+            first_pid, second_pid,
+            "live switch must start a fresh plugin connection"
+        );
+        assert!(
+            !process_exists(first_pid),
+            "live switch must reap the old plugin process"
+        );
+        assert!(
+            logs.entries().iter().any(|entry| entry
+                .message
+                .contains("restarting active connection for mode switch from tun to proxy_only")),
+            "restart sequence was not logged: {:?}",
+            logs.entries()
+        );
+        assert_eq!(
+            settings::load_settings(&settings_path).active_mode(),
+            RouteMode::ProxyOnly,
+            "live switch must persist the new mode"
+        );
+
+        worker.send(Command::Disconnect).expect("send disconnect");
+        wait_for_status(&worker, ConnectionStatus::Disconnected);
+        quit_worker(&mut worker);
     }
 
     #[test]
