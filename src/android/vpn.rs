@@ -74,6 +74,15 @@ impl AndroidVpnSession {
         ))
     }
 
+    /// Returns the shared byte counters for the active TUN forwarder.
+    pub(crate) fn traffic_counters(&self) -> crate::telemetry::TrafficCounters {
+        self.forwarder
+            .as_ref()
+            .map_or_else(crate::telemetry::TrafficCounters::new, |forwarder| {
+                forwarder.traffic_counters()
+            })
+    }
+
     /// Stops the data plane, closes the TUN fd, and stops `CorsaxVpnService`.
     pub(crate) fn shutdown(mut self) {
         self.shutdown_inner();

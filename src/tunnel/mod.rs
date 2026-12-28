@@ -16,6 +16,11 @@ pub(crate) const DEFAULT_NETD_SOCKET: &str = "/run/corsax-netd/netd.sock";
 pub(crate) trait DataPlane: std::fmt::Debug {
     /// Stops the data plane and joins its workers.
     fn shutdown(self: Box<Self>);
+
+    /// Returns the shared byte counters for this data plane, if it exposes any.
+    fn traffic_counters(&self) -> crate::telemetry::TrafficCounters {
+        crate::telemetry::TrafficCounters::new()
+    }
 }
 
 #[cfg(target_os = "linux")]

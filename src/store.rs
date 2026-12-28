@@ -1,8 +1,11 @@
 //! Root-owned UI state and the non-blocking connection command channel.
 
 use std::fs;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use corsax_core::{load_plugin_manifest, plugin_id_eq};
 use nsh_core::file_dialog::{FileFilter, OpenDialog};
@@ -11,6 +14,11 @@ use crate::connection::{Command, ConnectionStatus, WorkerEvent, WorkerHandle, Wo
 use crate::discovery::{DiscoveredPlugin, discover_platform_plugins};
 use crate::mode::RouteMode;
 use crate::netd::NetdConnectionError;
+use crate::settings::{Settings, load_settings};
+use crate::telemetry::{
+    DEFAULT_IP_ENDPOINT, DEFAULT_PING_TARGET, DEFAULT_PROBE_TIMEOUT, ExitIpError, ExitIpState,
+    PingError, PingScheduler, SessionStats, TelemetrySnapshot, UNKNOWN_PROTOCOL_LABEL,
+};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use nsh_core::element::desktop::WindowRef;
 use nsh_core::prelude::*;
@@ -57,9 +65,99 @@ pub(crate) struct AppStore {
     pkexec_program: Stored<Option<PathBuf>>,
     helper_binary: Stored<Option<PathBuf>>,
     helper_user: Stored<Option<String>>,
+    telemetry_stats: Signal<SessionStats>,
+    telemetry_protocol: Signal<SharedString>,
+    telemetry_interface: Signal<Option<SharedString>>,
+    telemetry_exit_ip: Signal<ExitIpState>,
+    telemetry_ping_ms: Signal<Option<u64>>,
+    telemetry_runtime: Stored<TelemetryRuntime>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     window_ref: Stored<Option<WindowRef>>,
     worker: Stored<WorkerHandle>,
+}
+
+/// Completion posted by a detached exit-IP lookup worker thread.
+struct ExitIpCompletion {
+    generation: u64,
+    result: Result<IpAddr, ExitIpError>,
+}
+
+/// Completion posted by a detached ping probe worker thread.
+struct PingCompletion {
+    generation: u64,
+    result: Result<u64, PingError>,
+}
+
+/// Engine-thread telemetry orchestration: one-shot exit IP lookups, the 5s
+/// ping gate, and the last loaded `settings.json` preferences.
+struct TelemetryRuntime {
+    settings_path: Option<PathBuf>,
+    settings: Settings,
+    exit_ip_generation: u64,
+    exit_ip_tx: Sender<ExitIpCompletion>,
+    exit_ip_rx: Receiver<ExitIpCompletion>,
+    ping_generation: u64,
+    ping_in_flight: bool,
+    ping_tx: Sender<PingCompletion>,
+    ping_rx: Receiver<PingCompletion>,
+    ping_scheduler: PingScheduler,
+}
+
+impl TelemetryRuntime {
+    fn new(settings_path: Option<PathBuf>) -> Self {
+        let settings = settings_path
+            .as_deref()
+            .map_or_else(Settings::default, load_settings);
+        let (exit_ip_tx, exit_ip_rx) = mpsc::channel();
+        let (ping_tx, ping_rx) = mpsc::channel();
+        Self {
+            settings_path,
+            settings,
+            exit_ip_generation: 0,
+            exit_ip_tx,
+            exit_ip_rx,
+            ping_generation: 0,
+            ping_in_flight: false,
+            ping_tx,
+            ping_rx,
+            ping_scheduler: PingScheduler::new(),
+        }
+    }
+
+    fn reload_settings(&mut self) {
+        if let Some(path) = self.settings_path.as_deref() {
+            self.settings = load_settings(path);
+        }
+    }
+
+    fn ip_endpoint(&mut self) -> String {
+        self.reload_settings();
+        self.settings
+            .ip_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|endpoint| !endpoint.is_empty())
+            .unwrap_or(DEFAULT_IP_ENDPOINT)
+            .to_owned()
+    }
+
+    fn ping_target(&mut self) -> String {
+        self.reload_settings();
+        self.settings
+            .ping_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|target| !target.is_empty())
+            .unwrap_or(DEFAULT_PING_TARGET)
+            .to_owned()
+    }
+
+    /// Automatic background network probes are enabled when the Host has a
+    /// configured settings source; explicit manual refresh still works without
+    /// one and uses the sensible defaults.
+    fn automatic_network_probes_enabled(&self) -> bool {
+        self.settings_path.is_some()
+    }
 }
 
 struct StoreSeed {
@@ -70,6 +168,7 @@ struct StoreSeed {
     plugin_override: Option<PathBuf>,
     mode_override: Option<RouteMode>,
     discovery_root: Option<PathBuf>,
+    settings_path: Option<PathBuf>,
     netd_socket: Option<PathBuf>,
     pkexec_program: Option<PathBuf>,
     helper_binary: Option<PathBuf>,
@@ -185,6 +284,7 @@ impl AppStore {
         let selection = normalize_plugin_selection(&options, &plugins);
         let mode = options.mode_override.unwrap_or(options.mode);
         let discovery_root = options.discovery_root.clone();
+        let settings_path = options.settings_path.clone();
         let netd_socket = options.netd_socket.clone();
         options.plugin_path = selection.plugin_path;
         options.plugin_override = selection.plugin_override.clone();
@@ -200,6 +300,7 @@ impl AppStore {
             plugin_override: selection.plugin_override,
             mode_override,
             discovery_root,
+            settings_path,
             netd_socket,
             pkexec_program: helper.pkexec_program,
             helper_binary: helper.helper_binary,
@@ -232,6 +333,12 @@ impl AppStore {
             pkexec_program: stored(seed.pkexec_program),
             helper_binary: stored(seed.helper_binary),
             helper_user: stored(seed.helper_user),
+            telemetry_stats: signal(SessionStats::default()),
+            telemetry_protocol: signal(SharedString::from(UNKNOWN_PROTOCOL_LABEL)),
+            telemetry_interface: signal(None),
+            telemetry_exit_ip: signal(ExitIpState::Unknown),
+            telemetry_ping_ms: signal(None),
+            telemetry_runtime: stored(TelemetryRuntime::new(seed.settings_path)),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             window_ref: stored(None),
             worker: stored(seed.worker),
@@ -240,12 +347,204 @@ impl AppStore {
 
     /// Drains worker events without ever waiting on the plugin thread.
     pub(crate) fn start_polling(self) {
+        self.start_interface_detection();
+        if self.automatic_network_probes_enabled() {
+            self.trigger_exit_ip_lookup(false);
+        }
         set_interval(EVENT_POLL_INTERVAL, move || {
             self.refresh_netd_availability();
-            if self.poll_events() {
+            let quit_ready = self.poll_events();
+            self.refresh_telemetry();
+            if quit_ready {
                 crate::platform::quit();
             }
         });
+    }
+
+    fn start_interface_detection(self) {
+        spawn(async move {
+            match blocking(crate::telemetry::detect_active_interface).await {
+                Ok(Some(interface)) => {
+                    self.telemetry_interface
+                        .set(Some(SharedString::from(interface.label())));
+                }
+                Ok(None) => {
+                    self.telemetry_interface.set(None);
+                }
+                Err(error) if error.is_panic() => {
+                    tracing::warn!(target: "corsax", "interface detection task panicked");
+                }
+                Err(_) => {}
+            }
+        });
+    }
+
+    fn automatic_network_probes_enabled(self) -> bool {
+        self.telemetry_runtime
+            .with(|runtime| runtime.automatic_network_probes_enabled())
+    }
+
+    fn refresh_telemetry(self) {
+        let snapshot = self.worker.with(|worker| worker.telemetry().snapshot());
+        self.telemetry_stats.set(snapshot.stats);
+        if self.telemetry_protocol.get_untracked().as_str() != snapshot.protocol_label {
+            self.telemetry_protocol
+                .set(SharedString::from(snapshot.protocol_label.clone()));
+        }
+        self.apply_exit_ip_completions();
+        self.apply_ping_completions();
+        self.tick_ping_probe(snapshot);
+    }
+
+    fn apply_exit_ip_completions(self) {
+        let results = self.telemetry_runtime.with(|runtime| {
+            let mut accepted = Vec::new();
+            while let Ok(completion) = runtime.exit_ip_rx.try_recv() {
+                if completion.generation == runtime.exit_ip_generation {
+                    accepted.push(completion.result);
+                }
+            }
+            accepted
+        });
+        for result in results {
+            let state = match result {
+                Ok(ip) => ExitIpState::Available(ip),
+                Err(error) => ExitIpState::Offline(error),
+            };
+            self.telemetry_exit_ip.set(state);
+        }
+    }
+
+    fn apply_ping_completions(self) {
+        let results = self.telemetry_runtime.with(|runtime| {
+            let mut accepted = Vec::new();
+            while let Ok(completion) = runtime.ping_rx.try_recv() {
+                runtime.ping_in_flight = false;
+                if completion.generation == runtime.ping_generation {
+                    accepted.push(completion.result);
+                }
+            }
+            accepted
+        });
+        let active = self.status.get_untracked() == ConnectionStatus::Connected
+            && self.window_open.get_untracked();
+        if !active {
+            self.telemetry_ping_ms.set(None);
+            return;
+        }
+        if let Some(result) = results.into_iter().last() {
+            self.telemetry_ping_ms.set(result.ok());
+        }
+    }
+
+    fn tick_ping_probe(self, snapshot: TelemetrySnapshot) {
+        let now = Instant::now();
+        let connected = self.status.get_untracked() == ConnectionStatus::Connected;
+        let visible = self.window_open.get_untracked();
+        let due = self.telemetry_runtime.with(|runtime| {
+            if !runtime.automatic_network_probes_enabled() {
+                runtime.ping_scheduler.set_connected(false);
+                runtime.ping_scheduler.reset();
+                return None;
+            }
+            runtime.ping_scheduler.set_gating(connected, visible);
+            if !runtime.ping_scheduler.is_active() {
+                runtime.ping_scheduler.reset();
+                return None;
+            }
+            if runtime.ping_in_flight || !runtime.ping_scheduler.should_probe(now) {
+                return None;
+            }
+            let proxy = snapshot.socks5_addr?;
+            let target_text = runtime.ping_target();
+            let target = crate::telemetry::parse_ping_target(&target_text).ok()?;
+            runtime.ping_generation += 1;
+            runtime.ping_in_flight = true;
+            runtime.ping_scheduler.record_probe(now);
+            Some((
+                runtime.ping_generation,
+                runtime.ping_tx.clone(),
+                proxy,
+                target,
+            ))
+        });
+        let Some((generation, tx, proxy, target)) = due else {
+            return;
+        };
+        let spawned = thread::Builder::new()
+            .name("corsax-telemetry-ping".to_owned())
+            .spawn(move || {
+                let result =
+                    crate::telemetry::measure_socks5_rtt(proxy, &target, DEFAULT_PROBE_TIMEOUT);
+                let _ = tx.send(PingCompletion { generation, result });
+            });
+        if spawned.is_err() {
+            self.telemetry_runtime
+                .with(|runtime| runtime.ping_in_flight = false);
+        }
+    }
+
+    fn trigger_exit_ip_lookup(self, through_proxy: bool) {
+        let snapshot = self.worker.with(|worker| worker.telemetry().snapshot());
+        let proxy = if through_proxy && snapshot.connected {
+            snapshot.socks5_addr
+        } else {
+            None
+        };
+        let (generation, tx, endpoint) = self.telemetry_runtime.with(|runtime| {
+            runtime.exit_ip_generation += 1;
+            (
+                runtime.exit_ip_generation,
+                runtime.exit_ip_tx.clone(),
+                runtime.ip_endpoint(),
+            )
+        });
+        self.telemetry_exit_ip.set(ExitIpState::Loading);
+        let spawned = thread::Builder::new()
+            .name("corsax-telemetry-exit-ip".to_owned())
+            .spawn(move || {
+                let result = crate::telemetry::lookup_exit_ip(&endpoint, proxy);
+                let _ = tx.send(ExitIpCompletion { generation, result });
+            });
+        if spawned.is_err() {
+            self.telemetry_exit_ip
+                .set(ExitIpState::Offline(ExitIpError::RequestFailed(
+                    "could not start lookup thread".to_owned(),
+                )));
+        }
+    }
+
+    /// Explicitly refreshes the exit IP through the active tunnel when
+    /// connected, or directly when offline.
+    #[allow(dead_code)]
+    pub(crate) fn refresh_exit_ip(self) {
+        let through_proxy = self.status.get_untracked() == ConnectionStatus::Connected;
+        self.trigger_exit_ip_lookup(through_proxy);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn telemetry_stats(self) -> SessionStats {
+        self.telemetry_stats.get()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn telemetry_protocol_label(self) -> SharedString {
+        self.telemetry_protocol.get()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn telemetry_interface_label(self) -> Option<SharedString> {
+        self.telemetry_interface.get()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn telemetry_exit_ip(self) -> ExitIpState {
+        self.telemetry_exit_ip.get()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn telemetry_ping_ms(self) -> Option<u64> {
+        self.telemetry_ping_ms.get()
     }
 
     fn refresh_netd_availability(self) {
@@ -291,12 +590,14 @@ impl AppStore {
                 self.status.set(ConnectionStatus::Connected);
                 self.error_detail.set(None);
                 self.busy.set(self.disconnect_requested.get_untracked());
+                self.on_telemetry_connected();
             }
             ConnectionStatus::Disconnected => {
                 self.status.set(ConnectionStatus::Disconnected);
                 self.error_detail.set(None);
                 self.busy.set(false);
                 self.disconnect_requested.set(false);
+                self.on_telemetry_disconnected();
             }
             ConnectionStatus::Error => {
                 let detail = detail.unwrap_or_else(|| SharedString::from("unknown plugin error"));
@@ -305,7 +606,27 @@ impl AppStore {
                 self.status.set(ConnectionStatus::Error);
                 self.busy.set(false);
                 self.disconnect_requested.set(false);
+                self.on_telemetry_disconnected();
             }
+        }
+    }
+
+    fn on_telemetry_connected(self) {
+        self.telemetry_runtime
+            .with(|runtime| runtime.ping_scheduler.set_connected(true));
+        if self.automatic_network_probes_enabled() {
+            self.trigger_exit_ip_lookup(true);
+        }
+    }
+
+    fn on_telemetry_disconnected(self) {
+        self.telemetry_ping_ms.set(None);
+        self.telemetry_runtime.with(|runtime| {
+            runtime.ping_scheduler.set_connected(false);
+            runtime.ping_scheduler.reset();
+        });
+        if self.automatic_network_probes_enabled() {
+            self.trigger_exit_ip_lookup(false);
         }
     }
 
