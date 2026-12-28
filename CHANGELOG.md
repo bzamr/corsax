@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.14.0](https://github.com/bzamr/corsax/compare/81268d25f9f57a6876518f040c6ada599cba7049..v0.14.0) - 2026-12-28
+#### Features
+- (**telemetry**) add host-owned live telemetry backend (#16) - ([81268d2](https://github.com/bzamr/corsax/commit/81268d25f9f57a6876518f040c6ada599cba7049)) - Amirreza
+
+- - -
+
 ## [v0.13.0](https://github.com/bzamr/corsax/compare/dc922702defd45c584248925605dd2a3b4d545ea..v0.13.0) - 2026-12-27
 #### Features
 - (**schema**) add plugin schema engine and optional SDK types (#15) - ([dc92270](https://github.com/bzamr/corsax/commit/dc922702defd45c584248925605dd2a3b4d545ea)) - Amirreza
