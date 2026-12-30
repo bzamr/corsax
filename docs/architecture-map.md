@@ -25,8 +25,8 @@ Gate platform/optional modules behind Cargo features inside crates so Android ne
 
 ## Flow
 
-- UI is one NSH window: `Root` and `connection_view` in `src/app.rs`, controls in `src/ui.rs`, tray in `src/platform.rs`.
-- `AppStore` in `src/store.rs` owns selection, mode, notices, and telemetry snapshots. It sends worker commands and polls events. It never opens a TUN device.
+- UI is one NSH window: `Root` and `connection_view` in `src/app/` (`mod.rs`, `view.rs`), controls in `src/ui.rs`, tray in `src/platform.rs`.
+- `AppStore` in `src/store/` (`mod.rs` + `selection`/`telemetry`/`events`/`commands`/`management`/`getters`) owns selection, mode, notices, and telemetry snapshots. It sends worker commands and polls events. It never opens a TUN device.
 - `src/connection.rs` runs plugin and tunnel work on one thread named `corsax-plugin-worker`.
 - `proxy_only` talks to the plugin only. The plugin binds SOCKS5 at `127.0.0.1:<port>`. This mode does not contact `corsax-netd` and does not create a TUN device.
 - Linux `tun`: `src/tunnel/` is the `corsax-netd` client. The helper creates the TUN device and policy routes, then passes one fd. `src/forwarder/` relays that device to the plugin SOCKS5 port.
@@ -57,7 +57,7 @@ Desktop root is `~/.corsax/`; Android uses the same relative paths under the app
 - Schema engine: `crates/corsax-core/src/schema.rs` (JSON Schema draft 2020-12, `x-corsax-secret`, `x-corsax-file`) and `crates/corsax-core/src/ui_schema.rs` (VerticalLayout, Group, Control, show/hide/enable/disable).
 - Telemetry: `crates/corsax-telemetry/src/` (`stats.rs`, `interface.rs`, `exit_ip.rs`, `ping.rs`, `protocol.rs`). The store polls them.
 - Lifecycle and logs: `src/lifecycle.rs`, `crates/corsax-storage/src/logging.rs`.
-- UI: `src/app.rs` (`connection_view`), `src/ui.rs`, `src/platform.rs`. There are no TSX views.
+- UI: `src/app/` (`mod.rs`, `view.rs`), `src/ui.rs`, `src/platform.rs`. There are no TSX views.
 
 ## Platforms
 
