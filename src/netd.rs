@@ -2,20 +2,25 @@
 
 use std::fmt;
 use std::io;
+#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 
 /// Stable, user-visible prefix for an unavailable netd socket.
+#[cfg(target_os = "linux")]
 pub(crate) const NETD_UNAVAILABLE_ERROR: &str = "corsax-netd is not running";
 
 /// The structured result of a failed netd socket connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct NetdConnectionError {
     pub(crate) kind: io::ErrorKind,
+    #[cfg(target_os = "linux")]
     pub(crate) path: PathBuf,
+    #[cfg(target_os = "linux")]
     source: String,
 }
 
 impl NetdConnectionError {
+    #[cfg(target_os = "linux")]
     pub(crate) fn new(path: &Path, error: &io::Error) -> Self {
         Self {
             kind: error.kind(),
@@ -32,6 +37,7 @@ impl NetdConnectionError {
         )
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn detail(&self) -> String {
         if self.is_unavailable() {
             format!(
@@ -68,6 +74,7 @@ impl ConnectionError {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(crate) fn netd_connect(path: &Path, error: io::Error) -> Self {
         let netd_connection = NetdConnectionError::new(path, &error);
         let detail = netd_connection.detail();
@@ -98,7 +105,7 @@ impl From<&str> for ConnectionError {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 

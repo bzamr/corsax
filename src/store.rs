@@ -12,8 +12,10 @@ use nsh_core::file_dialog::{FileFilter, OpenDialog};
 
 use crate::connection::{Command, ConnectionStatus, WorkerEvent, WorkerHandle, WorkerOptions};
 use crate::discovery::{DiscoveredPlugin, discover_platform_plugins};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+use crate::lifecycle::close_should_quit;
 use crate::lifecycle::{
-    AutoConnectDecision, NotificationGate, close_should_quit, plan_auto_connect, starts_minimized,
+    AutoConnectDecision, NotificationGate, plan_auto_connect, starts_minimized,
 };
 use crate::logging::{LogLevel, LogService};
 use crate::mode::RouteMode;
@@ -34,8 +36,11 @@ const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Test/dev seams for the Linux helper installer, mirroring [`WorkerOptions`].
 #[derive(Clone, Default)]
 pub(crate) struct HelperOptions {
+    #[cfg(target_os = "linux")]
     pub(crate) pkexec_program: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
     pub(crate) helper_binary: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
     pub(crate) helper_user: Option<String>,
 }
 
@@ -68,8 +73,11 @@ pub(crate) struct AppStore {
     helper_busy: Signal<bool>,
     netd_available: Signal<bool>,
     netd_socket: Stored<Option<PathBuf>>,
+    #[cfg(target_os = "linux")]
     pkexec_program: Stored<Option<PathBuf>>,
+    #[cfg(target_os = "linux")]
     helper_binary: Stored<Option<PathBuf>>,
+    #[cfg(target_os = "linux")]
     helper_user: Stored<Option<String>>,
     telemetry_stats: Signal<SessionStats>,
     telemetry_protocol: Signal<SharedString>,
@@ -201,8 +209,11 @@ struct StoreSeed {
     logs: LogService,
     start_minimized: bool,
     netd_socket: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
     pkexec_program: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
     helper_binary: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
     helper_user: Option<String>,
 }
 
@@ -302,7 +313,7 @@ fn normalize_plugin_selection(
 }
 
 impl AppStore {
-    pub(crate) fn new(mut options: WorkerOptions, helper: HelperOptions) -> Self {
+    pub(crate) fn new(mut options: WorkerOptions, _helper: HelperOptions) -> Self {
         // Bounded-scope deferral: this is a one-shot scan of direct children of
         // one local directory, completed before the first frame. Background
         // discovery with loading/refresh state would be a separate UI
@@ -347,9 +358,12 @@ impl AppStore {
             logs,
             start_minimized: starts_minimized(&initial_settings),
             netd_socket,
-            pkexec_program: helper.pkexec_program,
-            helper_binary: helper.helper_binary,
-            helper_user: helper.helper_user,
+            #[cfg(target_os = "linux")]
+            pkexec_program: _helper.pkexec_program,
+            #[cfg(target_os = "linux")]
+            helper_binary: _helper.helper_binary,
+            #[cfg(target_os = "linux")]
+            helper_user: _helper.helper_user,
         })
     }
 
@@ -375,8 +389,11 @@ impl AppStore {
             helper_busy: signal(false),
             netd_available: signal(netd_available),
             netd_socket: stored(seed.netd_socket),
+            #[cfg(target_os = "linux")]
             pkexec_program: stored(seed.pkexec_program),
+            #[cfg(target_os = "linux")]
             helper_binary: stored(seed.helper_binary),
+            #[cfg(target_os = "linux")]
             helper_user: stored(seed.helper_user),
             telemetry_stats: signal(SessionStats::default()),
             telemetry_protocol: signal(SharedString::from(UNKNOWN_PROTOCOL_LABEL)),
@@ -810,6 +827,7 @@ impl AppStore {
             .with(|runtime| runtime.allow_live_mode_switch())
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     pub(crate) fn close_should_quit(self) -> bool {
         self.telemetry_runtime.with(|runtime| {
             runtime.reload_settings();
@@ -1096,6 +1114,7 @@ impl AppStore {
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn request_install_helper(self) {}
 
+    #[cfg(target_os = "linux")]
     fn clear_unavailable_netd_error(self) {
         if self.status.get_untracked() == ConnectionStatus::Error
             && self.mode.get_untracked() == RouteMode::Tun

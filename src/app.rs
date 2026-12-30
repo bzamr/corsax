@@ -446,14 +446,17 @@ pub fn Root(props: RootProps) -> impl IntoElement {
         .netd_socket
         .get_untracked()
         .map(|path| path_from_shared(&path));
+    #[cfg(target_os = "linux")]
     let pkexec_program = props
         .pkexec_program
         .get_untracked()
         .map(|path| path_from_shared(&path));
+    #[cfg(target_os = "linux")]
     let helper_binary = props
         .helper_binary
         .get_untracked()
         .map(|path| path_from_shared(&path));
+    #[cfg(target_os = "linux")]
     let helper_user = props
         .helper_user
         .get_untracked()
@@ -564,8 +567,11 @@ pub fn Root(props: RootProps) -> impl IntoElement {
             logs: crate::logging::LogService::disabled(),
         },
         HelperOptions {
+            #[cfg(target_os = "linux")]
             pkexec_program,
+            #[cfg(target_os = "linux")]
             helper_binary,
+            #[cfg(target_os = "linux")]
             helper_user,
         },
     );
