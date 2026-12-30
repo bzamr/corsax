@@ -1,13 +1,11 @@
 //! Android platform layer for plugin discovery, JNI glue, and the `VpnService`
 //! tunnel session.
 //!
-//! The pure storage layout and candidate-selection helpers are compiled for
-//! host tests; JNI, discovery, host, and VPN pieces are Android-only.
+//! The pure candidate-selection helpers are compiled for host tests; JNI,
+//! discovery, host, and VPN pieces are Android-only.
 
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod selection;
-#[cfg(any(target_os = "android", test))]
-pub(crate) mod storage;
 
 #[cfg(target_os = "android")]
 mod discovery;

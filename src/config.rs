@@ -43,15 +43,6 @@ pub fn load_plugin_config_or_empty(path: &Path) -> Result<Map<String, Value>, St
     }
 }
 
-/// Selects an explicit config or loads `<plugin folder>/config.json`.
-#[cfg(any(target_os = "android", test))]
-pub(crate) fn load_config_for_plugin(
-    plugin_dir: &Path,
-    explicit_config: Option<&Map<String, Value>>,
-) -> Result<Map<String, Value>, String> {
-    load_config_for_plugin_paths(plugin_dir, None, explicit_config)
-}
-
 /// Selects an explicit config, an optional persistent `data/<plugin_id>/config.json`,
 /// and finally the legacy `<plugin folder>/config.json`.
 pub(crate) fn load_config_for_plugin_paths(
@@ -209,8 +200,8 @@ mod tests {
     fn missing_automatic_config_becomes_empty_object() {
         let temp = TestDir::new();
         let plugin_dir = make_plugin_dir(&temp, "io.example.missing");
-        let config =
-            load_config_for_plugin(&plugin_dir, None).expect("missing config is not an error");
+        let config = load_config_for_plugin_paths(&plugin_dir, None, None)
+            .expect("missing config is not an error");
         assert!(config.is_empty());
     }
 
@@ -222,7 +213,8 @@ mod tests {
             "io.example.vpn/config.json",
             r#"{"region": "eu", "retries": 2}"#,
         );
-        let config = load_config_for_plugin(&plugin_dir, None).expect("read automatic config");
+        let config =
+            load_config_for_plugin_paths(&plugin_dir, None, None).expect("read automatic config");
         assert_eq!(Value::Object(config), json!({"region": "eu", "retries": 2}));
     }
 
@@ -231,8 +223,8 @@ mod tests {
         let temp = TestDir::new();
         make_plugin_dir(&temp, "io.example.vpn");
         temp.file("io.example.vpn/config.json", r#"{"source": "nested"}"#);
-        let config =
-            load_config_for_plugin(&temp.0, None).expect("the parent directory has no config.json");
+        let config = load_config_for_plugin_paths(&temp.0, None, None)
+            .expect("the parent directory has no config.json");
         assert!(
             config.is_empty(),
             "config must come from the exact plugin directory"
@@ -249,8 +241,8 @@ mod tests {
             .as_object()
             .expect("config object")
             .clone();
-        let config =
-            load_config_for_plugin(&plugin_dir, Some(&explicit)).expect("explicit config wins");
+        let config = load_config_for_plugin_paths(&plugin_dir, None, Some(&explicit))
+            .expect("explicit config wins");
         assert_eq!(Value::Object(config), json!({"source": "development"}));
     }
 

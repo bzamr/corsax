@@ -116,6 +116,7 @@ struct WorkerSettings {
     state_path: Option<PathBuf>,
     settings_path: Option<PathBuf>,
     mode: RouteMode,
+    #[cfg(target_os = "linux")]
     netd_socket: Option<PathBuf>,
     selected_plugin_id: Option<String>,
     plugin_override: Option<PathBuf>,
@@ -138,6 +139,7 @@ impl WorkerSettings {
             state_path: options.state_path,
             settings_path: options.settings_path,
             mode,
+            #[cfg(target_os = "linux")]
             netd_socket: options.netd_socket,
             selected_plugin_id: options.selected_plugin_id,
             plugin_override: options.plugin_override,
