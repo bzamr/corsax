@@ -4,7 +4,7 @@ Short locator. Contracts live in `docs/plugin-protocol.md` and `docs/adr/`.
 
 ## Architecture (locked)
 
-Hexagonal (Ports & Adapters) + Layered Cargo Workspace. Target crates: `corsax-plugin-sdk`, `corsax-core`, planned `corsax-storage`, `corsax-telemetry`, `corsax-ui` (dumb/presentational shadcn-style `nsh` components only), `corsax-netd` (Linux-only), and a thin `src/` app shell.
+Hexagonal (Ports & Adapters) + Layered Cargo Workspace. Target crates: `corsax-plugin-sdk`, `corsax-core`, `corsax-storage`, `corsax-telemetry`, `corsax-ui` (dumb/presentational shadcn-style `nsh` components only), `corsax-netd` (Linux-only), and a thin `src/` app shell.
 
 Patterns: Ports & Adapters, Bridge (connection control vs. OS backend), explicit Connection State Machine, Command + Snapshot (MVU), Strategy, Null Object, Facade.
 
@@ -36,13 +36,13 @@ Gate platform/optional modules behind Cargo features inside crates so Android ne
 
 ## Storage
 
-Desktop root is `~/.corsax/`; Android uses the same relative paths under the app private `filesDir`. Both come from `src/paths.rs`.
+Desktop root is `~/.corsax/`; Android uses the same relative paths under the app private `filesDir`. Both come from `crates/corsax-storage/src/paths.rs`.
 
-- `~/.corsax/settings.json` — host preferences (`src/settings.rs`): mode, close behavior, auto-connect, disk logging.
+- `~/.corsax/settings.json` — host preferences (`crates/corsax-storage/src/settings.rs`): mode, close behavior, auto-connect, disk logging.
 - `plugins/<id>/` — disposable runtime bundle (manifest and entrypoint).
 - `data/<id>/config.json` — persistent non-secret plugin config.
-- `data/<id>/files/` — imported files (`src/plugin_files.rs`). Names in config are relative to `files/`.
-- OS keyring — secret field values (`src/secret_store.rs`). Linux Secret Service, service `corsax`. Never written into JSON or logs.
+- `data/<id>/files/` — imported files (`crates/corsax-storage/src/plugin_files.rs`). Names in config are relative to `files/`.
+- OS keyring — secret field values (`crates/corsax-storage/src/secret_store.rs`). Linux Secret Service, service `corsax`. Never written into JSON or logs.
 - `logs/` — opt-in rotating logs. Default is off; the in-memory ring still runs.
 - `cache/` — reserved. Treat as disposable.
 - Legacy files are still read, then left in place: `state.json` and `plugins/<id>/config.json`. `migrate_legacy_layout` copies them into the layout above.
@@ -51,12 +51,12 @@ Desktop root is `~/.corsax/`; Android uses the same relative paths under the app
 
 - Unix RPC host: `crates/corsax-core/src/host.rs`. Wire types and method names: `crates/corsax-plugin-sdk/src/messages.rs` and `manifest.rs`.
 - Android RPC host: `src/plugin_rpc.rs`, `src/android/transport.rs`, `src/android/host.rs`, `src/android/jni.rs`.
-- Settings and paths: `src/paths.rs`, `src/settings.rs`, `src/atomic_file.rs`. Legacy selection file: `src/state.rs`.
+- Settings and paths: `crates/corsax-storage/src/paths.rs`, `crates/corsax-storage/src/settings.rs`, `crates/corsax-storage/src/atomic_file.rs`. Legacy selection file: `crates/corsax-storage/src/state.rs`.
 - Secret store: `src/secret_store.rs` (`SecretStore`, `MemorySecretStore`, Linux `KeyringSecretStore`).
 - `.cxp` packages: `src/cxp.rs` (zip, one platform/arch, atomic swap). Plain folder install is still `src/plugins.rs`.
 - Schema engine: `crates/corsax-core/src/schema.rs` (JSON Schema draft 2020-12, `x-corsax-secret`, `x-corsax-file`) and `crates/corsax-core/src/ui_schema.rs` (VerticalLayout, Group, Control, show/hide/enable/disable).
 - Telemetry: `src/telemetry/stats.rs`, `interface.rs`, `exit_ip.rs`, `ping.rs`, `protocol.rs`. The store polls them.
-- Lifecycle and logs: `src/lifecycle.rs`, `src/logging.rs`.
+- Lifecycle and logs: `src/lifecycle.rs`, `crates/corsax-storage/src/logging.rs`.
 - UI: `src/app.rs` (`connection_view`), `src/ui.rs`, `src/platform.rs`. There are no TSX views.
 
 ## Platforms

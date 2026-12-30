@@ -16,9 +16,9 @@ use corsax_core::{is_safe_plugin_id, validate_plugin_folder};
 use serde::Deserialize;
 use zip::ZipArchive;
 
-use crate::paths::CorsaxPaths;
 use crate::plugins::InstalledPlugin;
-use crate::secret_store::SecretStore;
+use corsax_storage::paths::CorsaxPaths;
+use corsax_storage::secret_store::SecretStore;
 
 /// Manifest expected at the root of a `.cxp` archive.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -767,7 +767,7 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     use super::*;
-    use crate::secret_store::MemorySecretStore;
+    use corsax_storage::secret_store::MemorySecretStore;
 
     struct TestDir(PathBuf);
 

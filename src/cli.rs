@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use crate::mode::RouteMode;
+use corsax_storage::mode::RouteMode;
 
 /// The usage text shown for `--help` and argument errors.
 pub const USAGE: &str = "\

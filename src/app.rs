@@ -12,12 +12,12 @@ use nsh_core::prelude::*;
 use serde_json::{Map, Value};
 
 use crate::connection::WorkerOptions;
-use crate::mode::RouteMode;
 use crate::platform;
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-use crate::state::PersistedState;
 use crate::store::{AppStore, ConnectionAction, HelperOptions};
 use crate::ui;
+use corsax_storage::mode::RouteMode;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+use corsax_storage::state::PersistedState;
 
 /// Startup choices for plugin discovery, configuration, and persisted state.
 ///
@@ -564,7 +564,7 @@ pub fn Root(props: RootProps) -> impl IntoElement {
             selected_plugin_id,
             plugin_override,
             mode_override,
-            logs: crate::logging::LogService::disabled(),
+            logs: corsax_storage::logging::LogService::disabled(),
         },
         HelperOptions {
             #[cfg(target_os = "linux")]
@@ -636,7 +636,7 @@ fn apply_android_startup_defaults(
             return;
         }
     };
-    let paths = crate::paths::CorsaxPaths::new(&files_dir);
+    let paths = corsax_storage::paths::CorsaxPaths::new(&files_dir);
     if let Err(error) = paths.ensure_dirs() {
         tracing::warn!(
             target: "corsax",
@@ -644,13 +644,13 @@ fn apply_android_startup_defaults(
             paths.root.display()
         );
     }
-    if let Err(error) = crate::settings::migrate_legacy_layout(&paths) {
+    if let Err(error) = corsax_storage::settings::migrate_legacy_layout(&paths) {
         tracing::warn!(
             target: "corsax",
             "could not migrate Android legacy storage: {error}"
         );
     }
-    let settings = crate::settings::load_settings(&paths.settings_file);
+    let settings = corsax_storage::settings::load_settings(&paths.settings_file);
     if let Some(id) = settings.selected_plugin() {
         *selected_plugin_id = Some(id.to_owned());
     }
@@ -731,7 +731,7 @@ pub struct DesktopStartup {
     /// Persisted last-used plugin selection and routing mode.
     pub persisted: PersistedState,
     /// Host preferences loaded from `settings.json`.
-    pub settings: crate::settings::Settings,
+    pub settings: corsax_storage::settings::Settings,
 }
 
 /// Initializes desktop tracing and resolves paths, migration, and settings.
@@ -749,9 +749,9 @@ pub struct DesktopStartup {
 pub fn desktop_startup() -> DesktopStartup {
     init_desktop_tracing();
     let paths = desktop_paths();
-    let mut settings = crate::settings::Settings::default();
+    let mut settings = corsax_storage::settings::Settings::default();
     if let Some(root) = paths.root.as_deref() {
-        let resolver = crate::paths::CorsaxPaths::new(root);
+        let resolver = corsax_storage::paths::CorsaxPaths::new(root);
         if let Err(error) = resolver.ensure_dirs() {
             tracing::warn!(
                 target: "corsax",
@@ -759,14 +759,14 @@ pub fn desktop_startup() -> DesktopStartup {
                 resolver.root.display()
             );
         }
-        if let Err(error) = crate::settings::migrate_legacy_layout(&resolver) {
+        if let Err(error) = corsax_storage::settings::migrate_legacy_layout(&resolver) {
             tracing::warn!(
                 target: "corsax",
                 "could not migrate legacy Corsax storage: {error}"
             );
         }
         if let Some(settings_file) = paths.settings_file.as_deref() {
-            settings = crate::settings::load_settings(settings_file);
+            settings = corsax_storage::settings::load_settings(settings_file);
         }
     }
     let persisted = PersistedState::from(&settings);
@@ -786,7 +786,7 @@ fn init_desktop_tracing() {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn paths_from(home: Option<&Path>) -> DesktopPaths {
-    let Some(home) = home.and_then(crate::paths::CorsaxPaths::from_home) else {
+    let Some(home) = home.and_then(corsax_storage::paths::CorsaxPaths::from_home) else {
         return DesktopPaths::default();
     };
     DesktopPaths {

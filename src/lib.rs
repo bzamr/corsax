@@ -3,7 +3,6 @@
 #[cfg(any(target_os = "android", test))]
 mod android;
 mod app;
-mod atomic_file;
 mod cli;
 mod config;
 mod connection;
@@ -13,18 +12,11 @@ mod forwarder;
 #[cfg(target_os = "linux")]
 mod helper;
 pub mod lifecycle;
-pub mod logging;
-mod mode;
 mod netd;
-mod paths;
 mod platform;
-pub mod plugin_files;
 #[cfg(any(target_os = "android", test))]
 mod plugin_rpc;
 pub mod plugins;
-pub mod secret_store;
-mod settings;
-mod state;
 mod store;
 pub mod telemetry;
 #[cfg(target_os = "linux")]
@@ -39,6 +31,22 @@ pub use app::{
 };
 pub use cli::{CliAction, CliInvocation, USAGE, parse_args, parse_invocation};
 pub use config::{load_plugin_config, load_plugin_config_or_empty};
+pub use corsax_storage::logging::{
+    DiskLogger, LogEntry, LogFilter, LogLevel, LogRingBuffer, LogService, LogSource,
+    redact_payload, redact_secrets,
+};
+pub use corsax_storage::mode::RouteMode;
+pub use corsax_storage::paths::CorsaxPaths;
+pub use corsax_storage::plugin_files::{
+    delete_plugin_file, import_plugin_file, resolve_plugin_file,
+};
+#[cfg(target_os = "linux")]
+pub use corsax_storage::secret_store::KeyringSecretStore;
+pub use corsax_storage::secret_store::{MemorySecretStore, SecretStore};
+pub use corsax_storage::settings::{
+    CloseBehavior, MigrationReport, Settings, load_settings, migrate_legacy_layout, save_settings,
+};
+pub use corsax_storage::state::{PersistedState, load_state, save_state};
 pub use cxp::{
     CxpManifest, HostTarget, install as install_cxp, install_for_target as install_cxp_for_target,
     remove as remove_plugin, update as update_cxp, update_for_target as update_cxp_for_target,
@@ -47,21 +55,7 @@ pub use discovery::{DiscoveredPlugin, discover_plugins, select_plugin_path};
 pub use lifecycle::{
     AutoConnectDecision, ModeSwitchDecision, NotificationGate, ReconnectPolicy, ReconnectState,
 };
-pub use logging::{
-    DiskLogger, LogEntry, LogFilter, LogLevel, LogRingBuffer, LogService, LogSource,
-    redact_payload, redact_secrets,
-};
-pub use mode::RouteMode;
-pub use paths::CorsaxPaths;
-pub use plugin_files::{delete_plugin_file, import_plugin_file, resolve_plugin_file};
 pub use plugins::{InstalledPlugin, import_plugin_config, install_plugin};
-#[cfg(target_os = "linux")]
-pub use secret_store::KeyringSecretStore;
-pub use secret_store::{MemorySecretStore, SecretStore};
-pub use settings::{
-    CloseBehavior, MigrationReport, Settings, load_settings, migrate_legacy_layout, save_settings,
-};
-pub use state::{PersistedState, load_state, save_state};
 
 use nsh_core::prelude::*;
 

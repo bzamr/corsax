@@ -518,7 +518,7 @@ fn unique_temp_path(root: &Path, prefix: &str) -> Result<PathBuf, String> {
 }
 
 fn write_config_atomically(target: &Path, bytes: &[u8]) -> Result<(), String> {
-    crate::atomic_file::write_atomic(target, bytes, "config")
+    corsax_storage::atomic_file::write_atomic(target, bytes, "config")
 }
 
 #[cfg(all(test, unix))]

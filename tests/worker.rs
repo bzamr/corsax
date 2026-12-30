@@ -4,8 +4,6 @@ mod common;
 
 // Include the private worker modules in this test crate so their shutdown API
 // can be exercised without making application-internal types public.
-#[path = "../src/atomic_file.rs"]
-mod atomic_file;
 #[path = "../src/config.rs"]
 mod config;
 #[path = "../src/connection.rs"]
@@ -17,25 +15,17 @@ mod forwarder;
 #[allow(dead_code)]
 #[path = "../src/lifecycle.rs"]
 mod lifecycle;
-#[allow(dead_code)]
-#[path = "../src/logging.rs"]
-mod logging;
-#[path = "../src/mode.rs"]
-mod mode;
 #[path = "../src/netd.rs"]
 mod netd;
-#[path = "../src/paths.rs"]
-mod paths;
-#[path = "../src/settings.rs"]
-mod settings;
-#[path = "../src/state.rs"]
-mod state;
 #[allow(dead_code, unused_imports)]
 #[path = "../src/telemetry/mod.rs"]
 mod telemetry;
 #[cfg(target_os = "linux")]
 #[path = "../src/tunnel/mod.rs"]
 mod tunnel;
+
+// Storage modules live in the `corsax-storage` crate.
+use corsax_storage::{logging, mode, settings, state};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -704,9 +694,9 @@ mod tun_worker_tests {
         wait_for_log_contains, wait_for_status,
     };
     use crate::lifecycle::ReconnectPolicy;
-    use crate::logging::LogService;
     use crate::settings;
     use crate::tunnel::{DataPlane, ForwarderStart};
+    use corsax_storage::logging::LogService;
 
     enum FakeNetdReply {
         Ok,
