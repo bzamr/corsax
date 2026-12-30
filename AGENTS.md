@@ -3,6 +3,14 @@
 Pure Rust cross-platform VPN/proxy client on `nsh` (Linux desktop and Android).
 Plugins run out of process: JSON-RPC 2.0 control plane, local SOCKS5 data plane. Linux `tun` uses `corsax-netd`; Android `tun` uses `VpnService`.
 
+## Architecture (locked)
+
+Hexagonal (Ports & Adapters) + Layered Cargo Workspace. Target crates: `corsax-plugin-sdk`, `corsax-core`, planned `corsax-storage`, `corsax-telemetry`, `corsax-ui` (dumb/presentational shadcn-style `nsh` components only), `corsax-netd` (Linux-only), and a thin `src/` app shell.
+
+Patterns in use: Ports & Adapters, Bridge (connection control vs. OS backend), explicit Connection State Machine, Command + Snapshot (MVU), Strategy, Null Object, Facade.
+
+Gate platform/optional modules behind Cargo features inside crates so Android never pulls in Linux-only dependencies. No OS `#[cfg(target_os = ...)]` mixed into core logic or UI views — push behind trait adapters.
+
 ## Rules
 
 - Do not commit, push, or open a PR unless the user asks. Leave the worktree for them to verify.
@@ -11,6 +19,18 @@ Plugins run out of process: JSON-RPC 2.0 control plane, local SOCKS5 data plane.
 - Branch from `main` with a short name and no phase numbers. Never commit on `main`.
 - Prefer deleting or reusing a helper over adding another wrapper.
 - Docs stay short. Do not paste ADR prose into new files.
+
+### Anti-bloat rules (hard)
+
+- File impl size: soft cap **300 lines**, hard cap **450 lines** (split before growing past it).
+- No large inline `#[cfg(test)]` blocks (≤ ~30 lines inline; move larger suites to `tests.rs` / `tests/`).
+- Delete legacy wrappers/helpers in the same PR that replaces them.
+
+### Test layout (3-tier)
+
+1. Sibling `tests.rs` — unit tests, white-box.
+2. `crates/<crate>/tests/<topic>.rs` — integration.
+3. `corsax-netd/tests/standalone_netns.sh` — OS harness (manual, isolated).
 
 ## Layout
 
