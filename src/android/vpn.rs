@@ -75,10 +75,10 @@ impl AndroidVpnSession {
     }
 
     /// Returns the shared byte counters for the active TUN forwarder.
-    pub(crate) fn traffic_counters(&self) -> crate::telemetry::TrafficCounters {
+    pub(crate) fn traffic_counters(&self) -> corsax_telemetry::TrafficCounters {
         self.forwarder
             .as_ref()
-            .map_or_else(crate::telemetry::TrafficCounters::new, |forwarder| {
+            .map_or_else(corsax_telemetry::TrafficCounters::new, |forwarder| {
                 forwarder.traffic_counters()
             })
     }

@@ -18,14 +18,14 @@ use crate::lifecycle::{
     AutoConnectDecision, NotificationGate, plan_auto_connect, starts_minimized,
 };
 use crate::netd::NetdConnectionError;
-use crate::telemetry::{
-    DEFAULT_IP_ENDPOINT, DEFAULT_PING_TARGET, DEFAULT_PROBE_TIMEOUT, ExitIpError, ExitIpState,
-    PingError, PingScheduler, SessionStats, TelemetrySnapshot, UNKNOWN_PROTOCOL_LABEL,
-};
 use corsax_storage::logging::{LogLevel, LogService};
 use corsax_storage::mode::RouteMode;
 use corsax_storage::paths::CorsaxPaths;
 use corsax_storage::settings::{Settings, load_settings};
+use corsax_telemetry::{
+    DEFAULT_IP_ENDPOINT, DEFAULT_PING_TARGET, DEFAULT_PROBE_TIMEOUT, ExitIpError, ExitIpState,
+    PingError, PingScheduler, SessionStats, TelemetrySnapshot, UNKNOWN_PROTOCOL_LABEL,
+};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use nsh_core::element::desktop::WindowRef;
 use nsh_core::notifications::Notification;
@@ -515,7 +515,7 @@ impl AppStore {
 
     fn start_interface_detection(self) {
         spawn(async move {
-            match blocking(crate::telemetry::detect_active_interface).await {
+            match blocking(corsax_telemetry::detect_active_interface).await {
                 Ok(Some(interface)) => {
                     self.telemetry_interface
                         .set(Some(SharedString::from(interface.label())));
@@ -609,7 +609,7 @@ impl AppStore {
             }
             let proxy = snapshot.socks5_addr?;
             let target_text = runtime.ping_target();
-            let target = crate::telemetry::parse_ping_target(&target_text).ok()?;
+            let target = corsax_telemetry::parse_ping_target(&target_text).ok()?;
             runtime.ping_generation += 1;
             runtime.ping_in_flight = true;
             runtime.ping_scheduler.record_probe(now);
@@ -627,7 +627,7 @@ impl AppStore {
             .name("corsax-telemetry-ping".to_owned())
             .spawn(move || {
                 let result =
-                    crate::telemetry::measure_socks5_rtt(proxy, &target, DEFAULT_PROBE_TIMEOUT);
+                    corsax_telemetry::measure_socks5_rtt(proxy, &target, DEFAULT_PROBE_TIMEOUT);
                 let _ = tx.send(PingCompletion { generation, result });
             });
         if spawned.is_err() {
@@ -655,7 +655,7 @@ impl AppStore {
         let spawned = thread::Builder::new()
             .name("corsax-telemetry-exit-ip".to_owned())
             .spawn(move || {
-                let result = crate::telemetry::lookup_exit_ip(&endpoint, proxy);
+                let result = corsax_telemetry::lookup_exit_ip(&endpoint, proxy);
                 let _ = tx.send(ExitIpCompletion { generation, result });
             });
         if spawned.is_err() {

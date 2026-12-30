@@ -18,7 +18,6 @@ mod platform;
 mod plugin_rpc;
 pub mod plugins;
 mod store;
-pub mod telemetry;
 #[cfg(target_os = "linux")]
 mod tunnel;
 mod ui;

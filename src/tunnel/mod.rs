@@ -18,8 +18,8 @@ pub(crate) trait DataPlane: std::fmt::Debug {
     fn shutdown(self: Box<Self>);
 
     /// Returns the shared byte counters for this data plane, if it exposes any.
-    fn traffic_counters(&self) -> crate::telemetry::TrafficCounters {
-        crate::telemetry::TrafficCounters::new()
+    fn traffic_counters(&self) -> corsax_telemetry::TrafficCounters {
+        corsax_telemetry::TrafficCounters::new()
     }
 }
 
