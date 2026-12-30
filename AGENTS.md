@@ -55,7 +55,7 @@ Gate platform/optional modules behind Cargo features inside crates so Android ne
 - `crates/corsax-storage/src/plugin_files.rs` — files under `data/<id>/files/`.
 - `src/lifecycle.rs` — start-minimized, close, mode-switch, and reconnect decisions.
 - `crates/corsax-storage/src/logging.rs` — redacting ring buffer; disk logs are opt-in.
-- `src/telemetry/` — host stats, interface, exit IP, SOCKS5 ping. Not plugin code.
+- `crates/corsax-telemetry/` — host stats, interface, exit IP, SOCKS5 ping. Not plugin code.
 - `src/plugin_rpc.rs` — Android JSON-RPC client (one envelope per message).
 - `src/android/` — JNI, plugin-APK discovery, Messenger host, `VpnService` session.
 - `src/forwarder/` — unprivileged TUN to SOCKS5 relay (Linux and Android).

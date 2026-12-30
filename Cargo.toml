@@ -11,6 +11,7 @@ members = [
     "crates/corsax-core",
     "crates/corsax-storage",
     "crates/corsax-netd",
+    "crates/corsax-telemetry",
 ]
 resolver = "3"
 
@@ -22,6 +23,7 @@ rust-version = "1.100"
 [dependencies]
 corsax-core = { path = "crates/corsax-core" }
 corsax-storage = { path = "crates/corsax-storage" }
+corsax-telemetry = { path = "crates/corsax-telemetry" }
 nsh-core = "0.10.1"
 nsh-base = "0.10.1"
 serde = { version = "1", features = ["derive"] }
@@ -29,7 +31,6 @@ serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = "0.3"
-ureq = { version = "3.5", default-features = false, features = ["rustls", "socks-proxy"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
@@ -47,6 +48,7 @@ tun-rs = { version = "2.8", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 corsax-netd = { path = "crates/corsax-netd" }
 corsax-storage = { path = "crates/corsax-storage", features = ["linux-keyring"] }
+corsax-telemetry = { path = "crates/corsax-telemetry", features = ["linux-iface"] }
 nsh-platform-linux = { version = "0.10.1", default-features = false, features = ["svg", "net"] }
 
 [target.'cfg(target_os = "android")'.dependencies]

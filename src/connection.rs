@@ -21,7 +21,6 @@ use serde_json::{Map, Value};
 use crate::config::load_config_for_plugin_paths;
 use crate::lifecycle::{ModeSwitchDecision, ReconnectPolicy, ReconnectState, plan_mode_switch};
 use crate::netd::{ConnectionError, NetdConnectionError};
-use crate::telemetry::{SessionTracker, TelemetryHandle, TrafficCounters};
 #[cfg(all(test, target_os = "linux"))]
 use crate::tunnel::ForwarderStart;
 #[cfg(all(unix, target_os = "linux"))]
@@ -30,6 +29,7 @@ use corsax_storage::logging::{LogLevel, LogService};
 use corsax_storage::mode::RouteMode;
 use corsax_storage::settings::{Settings, load_settings, save_settings};
 use corsax_storage::state::{PersistedState, save_state};
+use corsax_telemetry::{SessionTracker, TelemetryHandle, TrafficCounters};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const WORKER_NAME: &str = "corsax-plugin-worker";
@@ -1321,7 +1321,7 @@ mod tests {
         assert!(!disconnected.connected);
         assert_eq!(
             disconnected.stats,
-            crate::telemetry::SessionStats::default()
+            corsax_telemetry::SessionStats::default()
         );
         assert_eq!(disconnected.socks5_addr, None);
         assert_eq!(disconnected.protocol_label, "WireGuard");

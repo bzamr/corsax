@@ -17,9 +17,6 @@ mod forwarder;
 mod lifecycle;
 #[path = "../src/netd.rs"]
 mod netd;
-#[allow(dead_code, unused_imports)]
-#[path = "../src/telemetry/mod.rs"]
-mod telemetry;
 #[cfg(target_os = "linux")]
 #[path = "../src/tunnel/mod.rs"]
 mod tunnel;

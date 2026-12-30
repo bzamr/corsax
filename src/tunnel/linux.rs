@@ -35,7 +35,7 @@ impl DataPlane for TunForwarder {
         (*self).shutdown();
     }
 
-    fn traffic_counters(&self) -> crate::telemetry::TrafficCounters {
+    fn traffic_counters(&self) -> corsax_telemetry::TrafficCounters {
         TunForwarder::traffic_counters(self)
     }
 }
@@ -94,7 +94,7 @@ impl TunnelSession {
     }
 
     /// Returns the shared byte counters for the active data plane.
-    pub(crate) fn traffic_counters(&self) -> crate::telemetry::TrafficCounters {
+    pub(crate) fn traffic_counters(&self) -> corsax_telemetry::TrafficCounters {
         self.data_plane.traffic_counters()
     }
 

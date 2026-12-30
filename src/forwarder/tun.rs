@@ -24,7 +24,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::time::timeout;
 use tun_rs::SyncDevice;
 
-use crate::telemetry::TrafficCounters;
+use corsax_telemetry::TrafficCounters;
 
 use super::socks5::{self, Address, Command, ReplyCode, Socks5Error};
 

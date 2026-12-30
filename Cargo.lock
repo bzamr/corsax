@@ -667,6 +667,7 @@ dependencies = [
  "corsax-core",
  "corsax-netd",
  "corsax-storage",
+ "corsax-telemetry",
  "ipstack-geph",
  "libc",
  "ndk-context",
@@ -685,7 +686,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tun-rs",
- "ureq",
  "zip",
 ]
 
@@ -733,6 +733,14 @@ dependencies = [
  "serde",
  "serde_json",
  "tracing",
+]
+
+[[package]]
+name = "corsax-telemetry"
+version = "0.15.0"
+dependencies = [
+ "serde_json",
+ "ureq",
 ]
 
 [[package]]

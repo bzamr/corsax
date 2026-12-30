@@ -55,7 +55,7 @@ Desktop root is `~/.corsax/`; Android uses the same relative paths under the app
 - Secret store: `src/secret_store.rs` (`SecretStore`, `MemorySecretStore`, Linux `KeyringSecretStore`).
 - `.cxp` packages: `src/cxp.rs` (zip, one platform/arch, atomic swap). Plain folder install is still `src/plugins.rs`.
 - Schema engine: `crates/corsax-core/src/schema.rs` (JSON Schema draft 2020-12, `x-corsax-secret`, `x-corsax-file`) and `crates/corsax-core/src/ui_schema.rs` (VerticalLayout, Group, Control, show/hide/enable/disable).
-- Telemetry: `src/telemetry/stats.rs`, `interface.rs`, `exit_ip.rs`, `ping.rs`, `protocol.rs`. The store polls them.
+- Telemetry: `crates/corsax-telemetry/src/` (`stats.rs`, `interface.rs`, `exit_ip.rs`, `ping.rs`, `protocol.rs`). The store polls them.
 - Lifecycle and logs: `src/lifecycle.rs`, `crates/corsax-storage/src/logging.rs`.
 - UI: `src/app.rs` (`connection_view`), `src/ui.rs`, `src/platform.rs`. There are no TSX views.
 
