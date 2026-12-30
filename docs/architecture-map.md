@@ -2,6 +2,27 @@
 
 Short locator. Contracts live in `docs/plugin-protocol.md` and `docs/adr/`.
 
+## Architecture (locked)
+
+Hexagonal (Ports & Adapters) + Layered Cargo Workspace. Target crates: `corsax-plugin-sdk`, `corsax-core`, planned `corsax-storage`, `corsax-telemetry`, `corsax-ui` (dumb/presentational shadcn-style `nsh` components only), `corsax-netd` (Linux-only), and a thin `src/` app shell.
+
+Patterns: Ports & Adapters, Bridge (connection control vs. OS backend), explicit Connection State Machine, Command + Snapshot (MVU), Strategy, Null Object, Facade.
+
+Gate platform/optional modules behind Cargo features inside crates so Android never pulls in Linux-only dependencies.
+
+### Anti-bloat rules
+
+- File impl size: soft cap **300 lines**, hard cap **450 lines** (split before growing past it).
+- No large inline `#[cfg(test)]` blocks (≤ ~30 lines inline; move larger suites to `tests.rs` / `tests/`).
+- No OS `#[cfg(target_os = ...)]` mixed into core logic or UI views (push behind trait adapters).
+- Delete legacy wrappers/helpers in the same PR that replaces them.
+
+### Test layout (3-tier)
+
+1. Sibling `tests.rs` — unit tests, white-box.
+2. `crates/<crate>/tests/<topic>.rs` — integration.
+3. `corsax-netd/tests/standalone_netns.sh` — OS harness (manual, isolated).
+
 ## Flow
 
 - UI is one NSH window: `Root` and `connection_view` in `src/app.rs`, controls in `src/ui.rs`, tray in `src/platform.rs`.
