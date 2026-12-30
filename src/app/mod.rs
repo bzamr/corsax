@@ -23,6 +23,7 @@ mod view;
 mod tests;
 
 pub(crate) use paths::path_from_shared;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use paths::{DesktopPaths, desktop_paths};
 pub use props::{
     RootProps, StartupOptions, root_with_config, root_with_config_and_mode, root_with_mode,
@@ -32,6 +33,7 @@ pub use props::{
 pub(crate) use startup::apply_android_startup_defaults;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub(crate) use startup::apply_desktop_startup_defaults;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use startup::{DesktopStartup, desktop_startup};
 pub(crate) use view::connection_view;
 

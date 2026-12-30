@@ -10,6 +10,7 @@ use corsax_storage::mode::RouteMode;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use corsax_storage::state::PersistedState;
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use super::paths::{DesktopPaths, desktop_paths};
 
 /// Desktop startup environment resolved from paths and persisted state.
