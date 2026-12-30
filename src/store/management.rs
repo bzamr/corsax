@@ -6,6 +6,7 @@
 use nsh_core::file_dialog::{FileFilter, OpenDialog};
 use nsh_core::prelude::*;
 
+#[cfg(target_os = "linux")]
 use crate::connection::ConnectionStatus;
 use corsax_storage::mode::RouteMode;
 
