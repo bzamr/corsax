@@ -17,15 +17,15 @@ use crate::lifecycle::close_should_quit;
 use crate::lifecycle::{
     AutoConnectDecision, NotificationGate, plan_auto_connect, starts_minimized,
 };
-use crate::logging::{LogLevel, LogService};
-use crate::mode::RouteMode;
 use crate::netd::NetdConnectionError;
-use crate::paths::CorsaxPaths;
-use crate::settings::{Settings, load_settings};
 use crate::telemetry::{
     DEFAULT_IP_ENDPOINT, DEFAULT_PING_TARGET, DEFAULT_PROBE_TIMEOUT, ExitIpError, ExitIpState,
     PingError, PingScheduler, SessionStats, TelemetrySnapshot, UNKNOWN_PROTOCOL_LABEL,
 };
+use corsax_storage::logging::{LogLevel, LogService};
+use corsax_storage::mode::RouteMode;
+use corsax_storage::paths::CorsaxPaths;
+use corsax_storage::settings::{Settings, load_settings};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use nsh_core::element::desktop::WindowRef;
 use nsh_core::notifications::Notification;

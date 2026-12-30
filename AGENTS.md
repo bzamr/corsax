@@ -5,7 +5,7 @@ Plugins run out of process: JSON-RPC 2.0 control plane, local SOCKS5 data plane.
 
 ## Architecture (locked)
 
-Hexagonal (Ports & Adapters) + Layered Cargo Workspace. Target crates: `corsax-plugin-sdk`, `corsax-core`, planned `corsax-storage`, `corsax-telemetry`, `corsax-ui` (dumb/presentational shadcn-style `nsh` components only), `corsax-netd` (Linux-only), and a thin `src/` app shell.
+Hexagonal (Ports & Adapters) + Layered Cargo Workspace. Target crates: `corsax-plugin-sdk`, `corsax-core`, `corsax-storage`, `corsax-telemetry`, `corsax-ui` (dumb/presentational shadcn-style `nsh` components only), `corsax-netd` (Linux-only), and a thin `src/` app shell.
 
 Patterns in use: Ports & Adapters, Bridge (connection control vs. OS backend), explicit Connection State Machine, Command + Snapshot (MVU), Strategy, Null Object, Facade.
 
@@ -42,19 +42,19 @@ Gate platform/optional modules behind Cargo features inside crates so Android ne
 - `src/store.rs` — UI state and the non-blocking worker channel.
 - `src/connection.rs` — one background thread for plugin RPC and the TUN session.
 - `src/cli.rs` — argv parsing for the desktop binary.
-- `src/mode.rs` — `RouteMode`: `proxy_only` (default) or `tun`.
+- `crates/corsax-storage/src/mode.rs` — `RouteMode`: `proxy_only` (default) or `tun`.
 - `src/discovery.rs` — find installed plugin folders.
 - `src/plugins.rs` — copy a plugin folder into `plugins/<id>/`.
 - `src/cxp.rs` — install, update, and remove a `.cxp` zip.
 - `src/config.rs` — JSON object for plugin `start`. Prefers `data/<id>/config.json`.
-- `src/paths.rs` — `CorsaxPaths` under `~/.corsax/` or Android `filesDir`.
-- `src/settings.rs` — `settings.json` plus non-destructive legacy migration.
-- `src/state.rs` — legacy `state.json` (`PersistedState` only).
-- `src/atomic_file.rs` — crash-safe JSON replace.
-- `src/secret_store.rs` — secrets by plugin and field. Linux uses the Secret Service.
-- `src/plugin_files.rs` — files under `data/<id>/files/`.
+- `crates/corsax-storage/src/paths.rs` — `CorsaxPaths` under `~/.corsax/` or Android `filesDir`.
+- `crates/corsax-storage/src/settings.rs` — `settings.json` plus non-destructive legacy migration.
+- `crates/corsax-storage/src/state.rs` — legacy `state.json` (`PersistedState` only).
+- `crates/corsax-storage/src/atomic_file.rs` — crash-safe JSON replace.
+- `crates/corsax-storage/src/secret_store.rs` — secrets by plugin and field. Linux uses the Secret Service.
+- `crates/corsax-storage/src/plugin_files.rs` — files under `data/<id>/files/`.
 - `src/lifecycle.rs` — start-minimized, close, mode-switch, and reconnect decisions.
-- `src/logging.rs` — redacting ring buffer; disk logs are opt-in.
+- `crates/corsax-storage/src/logging.rs` — redacting ring buffer; disk logs are opt-in.
 - `src/telemetry/` — host stats, interface, exit IP, SOCKS5 ping. Not plugin code.
 - `src/plugin_rpc.rs` — Android JSON-RPC client (one envelope per message).
 - `src/android/` — JNI, plugin-APK discovery, Messenger host, `VpnService` session.
@@ -75,7 +75,7 @@ Gate platform/optional modules behind Cargo features inside crates so Android ne
 - Plugin protocol v1 (`SDK_VERSION` in `crates/corsax-plugin-sdk`, `docs/plugin-protocol.md`). User traffic stays on local SOCKS5, never on the control socket.
 - `corsax-netd` frames in `crates/corsax-netd/src/protocol.rs`: magic `CORSXND`, `VERSION` 2, 64-byte request, 16-byte response. Also `SO_PEERCRED` and single-fd `SCM_RIGHTS`.
 - Linux tun order in `src/tunnel/`: launch plugin, request the TUN fd with that pid, start the plugin, then start `src/forwarder/`.
-- Path names in `src/paths.rs` (`settings.json`, `plugins/`, `data/`, `logs/`, `cache/`).
+- Path names in `crates/corsax-storage/src/paths.rs` (`settings.json`, `plugins/`, `data/`, `logs/`, `cache/`).
 - NSH seams: module `corsax/native`, component `Root`, and the `CorsaxVpnService` name in `nsh.json`.
 
 ## Verify

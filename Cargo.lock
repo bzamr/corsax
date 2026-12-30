@@ -666,8 +666,8 @@ dependencies = [
  "bytes",
  "corsax-core",
  "corsax-netd",
+ "corsax-storage",
  "ipstack-geph",
- "keyring",
  "libc",
  "ndk-context",
  "nsh-base",
@@ -721,6 +721,18 @@ version = "0.15.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "corsax-storage"
+version = "0.15.0"
+dependencies = [
+ "corsax-core",
+ "keyring",
+ "nsh-core",
+ "serde",
+ "serde_json",
+ "tracing",
 ]
 
 [[package]]

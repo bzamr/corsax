@@ -6,8 +6,8 @@
 
 use std::time::{Duration, Instant};
 
-use crate::mode::RouteMode;
-use crate::settings::{CloseBehavior, Settings};
+use corsax_storage::mode::RouteMode;
+use corsax_storage::settings::{CloseBehavior, Settings};
 
 /// Default maximum number of automatic reconnect attempts after a crash.
 pub const DEFAULT_RECONNECT_MAX_ATTEMPTS: usize = 5;

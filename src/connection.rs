@@ -20,16 +20,16 @@ use serde_json::{Map, Value};
 #[cfg(unix)]
 use crate::config::load_config_for_plugin_paths;
 use crate::lifecycle::{ModeSwitchDecision, ReconnectPolicy, ReconnectState, plan_mode_switch};
-use crate::logging::{LogLevel, LogService};
-use crate::mode::RouteMode;
 use crate::netd::{ConnectionError, NetdConnectionError};
-use crate::settings::{Settings, load_settings, save_settings};
-use crate::state::{PersistedState, save_state};
 use crate::telemetry::{SessionTracker, TelemetryHandle, TrafficCounters};
 #[cfg(all(test, target_os = "linux"))]
 use crate::tunnel::ForwarderStart;
 #[cfg(all(unix, target_os = "linux"))]
 use crate::tunnel::{DEFAULT_NETD_SOCKET, TunnelSession};
+use corsax_storage::logging::{LogLevel, LogService};
+use corsax_storage::mode::RouteMode;
+use corsax_storage::settings::{Settings, load_settings, save_settings};
+use corsax_storage::state::{PersistedState, save_state};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const WORKER_NAME: &str = "corsax-plugin-worker";
@@ -773,7 +773,7 @@ fn persist_last_used(settings: &WorkerSettings) {
 #[cfg(unix)]
 fn data_config_path(settings: &WorkerSettings, plugin_id: &str) -> Option<PathBuf> {
     let root = settings.settings_path.as_deref()?.parent()?;
-    let paths = crate::paths::CorsaxPaths::new(root);
+    let paths = corsax_storage::paths::CorsaxPaths::new(root);
     Some(paths.plugin_config_file(plugin_id))
 }
 
@@ -1407,12 +1407,13 @@ mod tests {
         fs::create_dir_all(&dir).expect("create settings test dir");
         let settings_path = dir.join("settings.json");
         let state_path = dir.join("state.json");
-        let initial = crate::settings::Settings {
+        let initial = corsax_storage::settings::Settings {
             auto_connect: true,
             ping_target: Some("1.1.1.1".to_owned()),
-            ..crate::settings::Settings::default()
+            ..corsax_storage::settings::Settings::default()
         };
-        crate::settings::save_settings(&settings_path, &initial).expect("write initial settings");
+        corsax_storage::settings::save_settings(&settings_path, &initial)
+            .expect("write initial settings");
 
         let mut settings = WorkerSettings::from_options(WorkerOptions {
             plugin_path: None,
@@ -1431,7 +1432,7 @@ mod tests {
         settings.mode = RouteMode::Tun;
         persist_last_used(&settings);
 
-        let loaded = crate::settings::load_settings(&settings_path);
+        let loaded = corsax_storage::settings::load_settings(&settings_path);
         assert!(
             loaded.auto_connect,
             "unrelated preferences must be preserved"
