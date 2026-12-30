@@ -62,7 +62,7 @@ Plugins run out of process: JSON-RPC 2.0 control plane, local SOCKS5 data plane.
 
 - Fast: `cargo test --workspace --locked --lib`
 - Linux (CI): `cargo fmt --all -- --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked && nsh check`
-- Android library (not the desktop bin): `cargo check -p corsax --lib --locked --target aarch64-linux-android`. Needs `ANDROID_HOME` (`platforms/android-35`), a JDK, the rustup target, and NDK clang (`TARGET_CC` or `aarch64-linux-android-clang` on `PATH`). `src/main.rs` and `corsax-netd` are not Android binaries; `--workspace` fails there.
+- Android library (not the desktop bin): `cargo check -p corsax --lib --locked --target x86_64-linux-android` — use x86_64 only; it compiles faster, so do not check other Android architectures routinely. Needs `ANDROID_HOME` (`platforms/android-35`), a JDK, the rustup target, and NDK clang (`TARGET_CC` or `x86_64-linux-android-clang` on `PATH`). `src/main.rs` and `corsax-netd` are not Android binaries; `--workspace` fails there.
 - Android package (not a host TUN test): `nsh package --target android --abi arm64-v8a`
 
 ## Read next
