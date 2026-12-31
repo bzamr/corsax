@@ -50,7 +50,7 @@ validation remain future work from ADR-0006.
 Prerequisites: Rust (workspace MSRV 1.100, edition 2024), and on Linux the NSH
 desktop build dependencies used by CI: `libgtk-4-dev`, `libwebkitgtk-6.0-dev`,
 `libasound2-dev`, `clang`, and `libxkbcommon-x11-dev`. The NSH toolchain
-(`nsh` 0.10.1) is required for `nsh check`, `nsh test`, `nsh run`, and
+(`nsh` 0.12.0) is required for `nsh check`, `nsh test`, `nsh run`, and
 `nsh package`.
 
 ```bash

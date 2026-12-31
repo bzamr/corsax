@@ -20,12 +20,16 @@ version = "0.15.0"
 edition = "2024"
 rust-version = "1.100"
 
+[workspace.dependencies]
+nsh-core = "0.12.0"
+nsh-base = "0.12.0"
+
 [dependencies]
 corsax-core = { path = "crates/corsax-core" }
 corsax-storage = { path = "crates/corsax-storage" }
 corsax-telemetry = { path = "crates/corsax-telemetry" }
-nsh-core = "0.10.1"
-nsh-base = "0.10.1"
+nsh-core = "0.12.0"
+nsh-base = "0.12.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -34,8 +38,8 @@ tracing-subscriber = "0.3"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
-nsh-engine = { version = "0.10.1", default-features = false }
-nsh-testing = { version = "0.10.1", default-features = false }
+nsh-engine = { version = "0.12.0", default-features = false }
+nsh-testing = { version = "0.12.0", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
 async-channel = "2.5"
@@ -49,14 +53,14 @@ tun-rs = { version = "2.8", default-features = false }
 corsax-netd = { path = "crates/corsax-netd" }
 corsax-storage = { path = "crates/corsax-storage", features = ["linux-keyring"] }
 corsax-telemetry = { path = "crates/corsax-telemetry", features = ["linux-iface"] }
-nsh-platform-linux = { version = "0.10.1", default-features = false, features = ["svg", "net"] }
+nsh-platform-linux = { version = "0.12.0", default-features = false, features = ["svg", "net"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 ndk-context = "0.1"
-nsh-platform-android = { version = "=0.10.1", default-features = false }
+nsh-platform-android = { version = "=0.12.0", default-features = false, features = ["svg"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos = { version = "0.10.1", default-features = false, features = ["svg"] }
+nsh-platform-macos = { version = "0.12.0", default-features = false, features = ["svg"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-nsh-platform-windows = { version = "0.10.1", default-features = false, features = ["svg", "net"] }
+nsh-platform-windows = { version = "0.12.0", default-features = false, features = ["svg", "net"] }

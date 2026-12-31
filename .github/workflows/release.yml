@@ -14,7 +14,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  NSH_VERSION: "0.10.1" # keep equal to the nsh-* crates in Cargo.toml
+  NSH_VERSION: "0.12.0" # keep equal to the nsh-* crates in Cargo.toml
 
 jobs:
   version:
