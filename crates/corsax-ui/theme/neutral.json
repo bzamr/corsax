@@ -1,0 +1,58 @@
+{
+  "name": "Corsax Neutral",
+  "cssVars": {
+    "theme": {
+      "radius-card": "12px",
+      "radius-card-sm": "10px",
+      "radius-sheet": "16px",
+      "radius-icon": "6px",
+      "font-sans": "Roboto, system-ui, sans-serif",
+      "font-mono": "Roboto Mono, ui-monospace, monospace",
+      "text-headline-lg": "28px",
+      "text-headline-md": "22px",
+      "text-headline-sm": "18px",
+      "text-title-sm": "14px",
+      "text-body-md": "13px",
+      "text-body-sm": "12px",
+      "text-label-lg": "14px",
+      "text-label-md": "12px",
+      "text-label-sm": "12px",
+      "text-mono-md": "14px",
+      "text-mono-sm": "12px"
+    },
+    "light": {
+      "scrim": "#000000",
+      "surface-lowest": "#FFFFFF",
+      "surface-low": "#F5F5F5",
+      "surface-container": "#E5E5E5",
+      "surface-container-high": "#D4D4D4",
+      "surface-high": "#D4D4D4",
+      "surface-highest": "#A3A3A3",
+      "outline-variant": "#E5E5E5",
+      "on-surface-variant": "#525252",
+      "success": "#16A34A",
+      "on-success": "#FFFFFF",
+      "warning": "#D97706",
+      "on-warning": "#FFFFFF",
+      "destructive-container": "#FEE2E2",
+      "on-destructive-container": "#7F1D1D"
+    },
+    "dark": {
+      "scrim": "#000000",
+      "surface-lowest": "#0A0A0A",
+      "surface-low": "#171717",
+      "surface-container": "#262626",
+      "surface-container-high": "#404040",
+      "surface-high": "#404040",
+      "surface-highest": "#525252",
+      "outline-variant": "#404040",
+      "on-surface-variant": "#A3A3A3",
+      "success": "#4ADE80",
+      "on-success": "#052E16",
+      "warning": "#FBBF24",
+      "on-warning": "#451A03",
+      "destructive-container": "#7F1D1D",
+      "on-destructive-container": "#FEE2E2"
+    }
+  }
+}

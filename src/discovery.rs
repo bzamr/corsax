@@ -12,6 +12,10 @@ use corsax_core::{is_safe_plugin_id, load_plugin_manifest, plugin_id_eq, plugin_
 pub struct DiscoveredPlugin {
     /// Stable identifier declared by the manifest.
     pub id: String,
+    /// Human-readable name declared by the manifest.
+    pub name: String,
+    /// Plugin version declared by the manifest or reported by the plugin.
+    pub version: String,
     /// Folder containing the manifest and plugin executable.
     pub path: PathBuf,
 }
@@ -50,6 +54,8 @@ pub fn discover_plugins(discovery_root: &Path) -> Vec<DiscoveredPlugin> {
             }
             Some(DiscoveredPlugin {
                 id: manifest.id,
+                name: manifest.name,
+                version: manifest.version,
                 path,
             })
         })

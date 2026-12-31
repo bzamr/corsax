@@ -5,7 +5,10 @@
 //! - `startup.rs` — platform startup defaults (Android/desktop)
 //! - `view.rs` — connection window view rendering
 
-use nsh_core::desktop::WindowAttributes;
+use nsh_core::desktop::{
+    TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes, WindowFrameStyle,
+    WindowLevel,
+};
 use nsh_core::element::desktop::{OpenChange, window as app_window};
 use nsh_core::prelude::*;
 use serde_json::{Map, Value};
@@ -14,8 +17,14 @@ use crate::connection::WorkerOptions;
 use crate::platform;
 use crate::store::{AppStore, HelperOptions};
 
+mod about;
+mod drawer;
+mod logs;
+mod main;
+mod navigation;
 mod paths;
 mod props;
+mod settings;
 mod startup;
 mod view;
 
@@ -35,7 +44,7 @@ pub(crate) use startup::apply_android_startup_defaults;
 pub(crate) use startup::apply_desktop_startup_defaults;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 pub use startup::{DesktopStartup, desktop_startup};
-pub(crate) use view::connection_view;
+pub(crate) use view::app_shell;
 
 /// The app's root component, registered by `#[native_module]` in `lib.rs`.
 ///
@@ -198,15 +207,43 @@ pub fn Root(props: RootProps) -> impl IntoElement {
     store.start_polling();
     platform::configure();
     platform::install_tray(store);
+    effect(move || {
+        let preset = match store.theme_preference() {
+            corsax_storage::theme::ThemePreference::Gruvbox => corsax_ui::ThemePreset::Gruvbox,
+            corsax_storage::theme::ThemePreference::Neutral => corsax_ui::ThemePreset::Neutral,
+        };
+        preset.apply();
+        let appearance = match store.appearance_preference() {
+            corsax_storage::theme::AppearancePreference::Dark => Appearance::Dark,
+            corsax_storage::theme::AppearancePreference::Light => Appearance::Light,
+        };
+        set_color_scheme(appearance);
+    });
 
     let mut attributes = WindowAttributes::default();
-    // The close button is handled by the window content so it can hide the
-    // native window instead of disposing the connection UI.
+    attributes.title = Some("Corsax".to_owned());
+    let mut title_bar = TitleBarOptions::default();
+    title_bar.style = TitleBarStyle::Hidden;
+    title_bar.controls = TitleBarControls::App;
+    title_bar.height = Some(px(48.0));
+    attributes.title_bar = Some(title_bar);
+    attributes.frame = Some(WindowFrameStyle::None);
+    attributes.min_size = Some(Some(size(px(380.0), px(715.0))));
+    attributes.max_size = Some(Some(size(px(380.0), px(715.0))));
+    attributes.resizable = Some(false);
+    attributes.movable = Some(true);
+    attributes.minimizable = Some(false);
+    attributes.maximizable = Some(false);
+    attributes.closable = Some(true);
     attributes.close_on_press = Some(false);
+    attributes.close_on_escape = Some(false);
+    attributes.level = Some(WindowLevel::Floating);
+    attributes.transparent = Some(false);
 
     app_window()
         .id("main")
         .title("Corsax")
+        .default_size(size(px(380.0), px(715.0)))
         .attributes(attributes)
         .open(store.window_open_signal())
         .on_open_change(move |event: &OpenChange| {
@@ -219,19 +256,16 @@ pub fn Root(props: RootProps) -> impl IntoElement {
             {
                 let window = nsh_core::element::desktop::current_window();
                 store.set_window_ref(window.clone());
-                let close_window = window.clone();
                 let close_store = store;
-                window.on_close_press(move |_| {
-                    if close_store.close_should_quit() {
-                        if close_store.request_quit() {
-                            platform::quit();
-                        }
-                    } else {
-                        close_window.hide();
+                window.on_close_press(move |_| close_store.execute_window_close());
+                let visibility_window = window.clone();
+                effect(move || {
+                    if let Some(state) = visibility_window.state() {
+                        store.set_window_visible(state.visible);
                     }
                 });
             }
-            connection_view(store)
+            app_shell(store)
         })
 }
 

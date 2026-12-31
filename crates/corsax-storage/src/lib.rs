@@ -13,3 +13,4 @@ pub mod plugin_files;
 pub mod secret_store;
 pub mod settings;
 pub mod state;
+pub mod theme;

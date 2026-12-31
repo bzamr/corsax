@@ -10,6 +10,13 @@ use corsax_storage::mode::RouteMode;
 use super::AppStore;
 
 impl AppStore {
+    pub(crate) fn mode_override(self) -> Option<RouteMode> {
+        self.mode_override.get()
+    }
+
+    pub(crate) fn netd_available(self) -> bool {
+        self.netd_available.get()
+    }
     pub(crate) fn plugins(self) -> Vec<crate::discovery::DiscoveredPlugin> {
         self.plugins.get()
     }
@@ -18,17 +25,20 @@ impl AppStore {
         self.selected_plugin_id
     }
 
-    pub(crate) fn plugin_label(self) -> SharedString {
-        if let Some(path) = self.plugin_override.get() {
-            return SharedString::from(format!("{} (CLI)", path.display()));
-        }
-        if self.plugins.with(|plugins| plugins.is_empty()) {
-            return SharedString::from("No plugins found");
-        }
-        self.selected_plugin_id
-            .get()
-            .map(SharedString::from)
-            .unwrap_or_else(|| SharedString::from("No plugins found"))
+    pub(crate) fn selected_plugin_name(self) -> SharedString {
+        let selected = self.selected_plugin_id.get();
+        let plugins = self.plugins.get();
+        let name = selected
+            .as_ref()
+            .and_then(|id| {
+                plugins
+                    .iter()
+                    .find(|plugin| corsax_core::plugin_id_eq(&plugin.id, id))
+                    .map(|plugin| plugin.name.clone())
+            })
+            .or(selected)
+            .unwrap_or_else(|| "No plugin selected".to_owned());
+        SharedString::from(name)
     }
 
     pub(crate) fn mode(self) -> RouteMode {
@@ -46,18 +56,6 @@ impl AppStore {
             runtime.reload_settings();
             crate::lifecycle::close_should_quit(&runtime.settings)
         })
-    }
-
-    pub(crate) fn mode_label(self) -> SharedString {
-        let mode = match self.mode.get() {
-            RouteMode::ProxyOnly => "Proxy",
-            RouteMode::Tun => "TUN",
-        };
-        if self.mode_override.get().is_some() {
-            SharedString::from(format!("{mode} (CLI)"))
-        } else {
-            SharedString::from(mode)
-        }
     }
 
     pub(crate) fn error_detail(self) -> Option<SharedString> {
@@ -148,26 +146,5 @@ impl AppStore {
 
     pub(crate) fn window_open_signal(self) -> Signal<bool> {
         self.window_open
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    pub(crate) fn set_window_ref(self, window: nsh_core::element::desktop::WindowRef) {
-        self.window_ref.replace(Some(window));
-    }
-
-    pub(crate) fn mark_window_closed(self) {
-        self.window_open.set(false);
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        self.window_ref.replace(None);
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    pub(crate) fn show_window(self) {
-        self.window_open.set(true);
-        let window = self.window_ref.with(|window| window.clone());
-        if let Some(window) = window {
-            window.show();
-            window.focus();
-        }
     }
 }

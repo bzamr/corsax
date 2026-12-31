@@ -25,7 +25,8 @@ Gate platform/optional modules behind Cargo features inside crates so Android ne
 
 ## Flow
 
-- UI is one NSH window: `Root` and `connection_view` in `src/app/` (`mod.rs`, `view.rs`), controls in `src/ui.rs`, tray in `src/platform.rs`.
+- UI is one NSH window: `Root` and `app_shell` in `src/app/` (`mod.rs`, `view.rs`, `navigation.rs`, `main.rs`, `drawer.rs`, `settings/`, `logs.rs`, `about.rs`), store-bound controls in `src/ui.rs`, presentational components/themes in `crates/corsax-ui`, tray in `src/platform.rs`.
+- Tilings: On Hyprland, use `windowrulev2 = float,title:^(Corsax)$` and `windowrulev2 = size 390 884,title:^(Corsax)$`; NSH 0.12.0 exposes no runtime Hyprland floating hint.
 - `AppStore` in `src/store/` (`mod.rs` + `selection`/`telemetry`/`events`/`commands`/`management`/`getters`) owns selection, mode, notices, and telemetry snapshots. It sends worker commands and polls events. It never opens a TUN device.
 - `src/connection.rs` runs plugin and tunnel work on one thread named `corsax-plugin-worker`.
 - `proxy_only` talks to the plugin only. The plugin binds SOCKS5 at `127.0.0.1:<port>`. This mode does not contact `corsax-netd` and does not create a TUN device.

@@ -46,6 +46,7 @@ pub use corsax_storage::settings::{
     CloseBehavior, MigrationReport, Settings, load_settings, migrate_legacy_layout, save_settings,
 };
 pub use corsax_storage::state::{PersistedState, load_state, save_state};
+pub use corsax_storage::theme::ThemePreference;
 pub use cxp::{
     CxpManifest, HostTarget, install as install_cxp, install_for_target as install_cxp_for_target,
     remove as remove_plugin, update as update_cxp, update_for_target as update_cxp_for_target,
@@ -61,5 +62,9 @@ use nsh_core::prelude::*;
 /// Required by `nsh` for crates listed in `nsh.json` "rust".
 #[native_module("corsax/native")]
 fn native(registry: &mut Registry) {
+    // The app's `assets/`: the Roboto font (registered before the first
+    // render), the tray and app icons.
+    registry.assets(assets!());
+    corsax_ui::register_assets(registry);
     registry.register::<Root>();
 }

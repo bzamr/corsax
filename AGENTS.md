@@ -37,7 +37,7 @@ Gate platform/optional modules behind Cargo features inside crates so Android ne
 - `src/lib.rs` — NSH module `corsax/native`; registers `Root`.
 - `src/main.rs` — desktop binary only. Parses `--plugin`, `--config`, `--mode`. `nsh run` does not.
 - `src/app/` — `Root` connection window and startup paths (`mod.rs`, `paths.rs`, `startup.rs`, `view.rs`).
-- `src/ui.rs` — shared controls (button, plugin picker, mode switch).
+- `src/ui.rs` — store-bound controls (plugin picker, mode selector, Exit IP card) over `crates/corsax-ui` presentational components.
 - `src/platform.rs` — desktop tray and explicit quit. No Android tray.
 - `src/store/` — UI state and the non-blocking worker channel (`mod.rs`, `selection.rs`, `telemetry.rs`, `events.rs`, `commands.rs`, `management.rs`, `getters.rs`).
 - `src/connection.rs` — one background thread for plugin RPC and the TUN session.

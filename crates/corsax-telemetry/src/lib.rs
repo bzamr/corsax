@@ -2,10 +2,11 @@
 //!
 //! The backend is deliberately independent of plugin code: byte counters come
 //! from the Host data plane, the active interface is detected from read-only OS
-//! metadata, and exit-IP/ping probes use the active local SOCKS5 endpoint. All
-//! response parsers and scheduling gates are pure so they can be unit-tested
+//! metadata, and exit-IP/ping/DNS probes use the active local SOCKS5 endpoint.
+//! All response parsers and scheduling gates are pure so they can be unit-tested
 //! without live network or TUN access.
 
+pub mod dns;
 pub mod exit_ip;
 pub mod interface;
 pub mod ping;
@@ -15,9 +16,13 @@ pub mod stats;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 
+pub use dns::{
+    DEFAULT_DNS_TARGET, DEFAULT_DNS_TIMEOUT, DnsAnswer, DnsError, parse_dns_answer, resolve_host,
+    resolve_host_with_timeout,
+};
 pub use exit_ip::{
-    DEFAULT_IP_ENDPOINT, ExitIpError, ExitIpState, lookup_exit_ip, lookup_exit_ip_with_timeout,
-    parse_exit_ip,
+    DEFAULT_IP_ENDPOINT, ExitIp, ExitIpError, ExitIpState, lookup_exit_ip,
+    lookup_exit_ip_with_timeout, parse_exit_ip,
 };
 pub use interface::{
     ActiveInterface, InterfaceKind, detect_active_interface, detect_interface_from,

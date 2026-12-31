@@ -1,6 +1,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
     DEFAULT_MAX_LOG_BYTES, DiskLogger, LogEntry, LogFilter, LogLevel, LogRingBuffer, LogSource,
@@ -18,6 +19,7 @@ struct LogServiceInner {
     ring: Mutex<LogRingBuffer>,
     secrets: Mutex<Vec<String>>,
     disk: DiskLogger,
+    revision: AtomicU64,
 }
 
 impl LogService {
@@ -41,6 +43,7 @@ impl LogService {
                 ring: Mutex::new(LogRingBuffer::new()),
                 secrets: Mutex::new(Vec::new()),
                 disk: DiskLogger::with_options(Some(logs_dir.into()), disk_logging, max_bytes),
+                revision: AtomicU64::new(0),
             }),
         }
     }
@@ -102,7 +105,14 @@ impl LogService {
         let redacted = self.redact(message.as_ref());
         let entry = LogEntry::new(source, level, redacted);
         lock(&self.inner.ring).push(entry.clone());
+        self.inner.revision.fetch_add(1, Ordering::Release);
         self.inner.disk.append_line(&entry.format_line());
+    }
+
+    /// Monotonic counter incremented whenever the in-memory ring changes.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.inner.revision.load(Ordering::Acquire)
     }
 
     /// Convenience helper logging a Host-sourced entry.
@@ -130,6 +140,7 @@ impl LogService {
     /// Clears the in-memory ring buffer. Disk files are unaffected.
     pub fn clear(&self) {
         lock(&self.inner.ring).clear();
+        self.inner.revision.fetch_add(1, Ordering::Release);
     }
 
     /// Formats all retained entries as plain text.
