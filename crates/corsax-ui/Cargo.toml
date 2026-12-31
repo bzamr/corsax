@@ -1,0 +1,10 @@
+[package]
+name = "corsax-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+nsh-core = { workspace = true, features = ["svg"] }
+nsh-base = { workspace = true }
