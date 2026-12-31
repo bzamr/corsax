@@ -5,10 +5,15 @@
   "build": 14,
   "rust": ".",
   "root": "Root",
+  "theme": "crates/corsax-ui/theme/gruvbox.json",
+  "appearance": "dark",
   "capabilities": {
     "application": true,
     "notifications": true,
-    "windows": true
+    "windows": true,
+    "clipboard": true,
+    "picker": true,
+    "openUrl": { "schemes": ["https"] }
   },
   "icon": {
     "android": {

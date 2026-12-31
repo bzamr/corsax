@@ -94,6 +94,15 @@ pub(super) fn handle_command(
             settings.selected_plugin_id = Some(plugin_id);
             persist_last_used(settings);
         }
+        Command::ClearPlugin => {
+            if settings.plugin_override.is_some() {
+                tracing::warn!(target: "corsax", "ignoring clear plugin while a development override is active");
+                return false;
+            }
+            settings.plugin_path = None;
+            settings.selected_plugin_id = None;
+            persist_last_used(settings);
+        }
         Command::SetMode(mode) => {
             if settings.mode_override.is_some() {
                 tracing::warn!(target: "corsax", "ignoring mode selection while --mode is explicit");

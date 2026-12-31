@@ -20,11 +20,15 @@ use corsax_storage::mode::RouteMode;
 use corsax_telemetry::{ExitIpState, SessionStats};
 
 mod commands;
+mod diagnostics;
 mod events;
 mod getters;
+mod logs;
 mod management;
 mod selection;
+mod settings;
 mod telemetry;
+mod window;
 
 pub(crate) use selection::normalize_plugin_selection;
 pub(crate) use telemetry::TelemetryRuntime;
@@ -57,6 +61,10 @@ pub(crate) struct AppStore {
     disconnect_requested: Signal<bool>,
     quitting: Signal<bool>,
     window_open: Signal<bool>,
+    window_visible: Signal<bool>,
+    settings: Signal<corsax_storage::settings::Settings>,
+    log_entries: Signal<Vec<corsax_storage::logging::LogEntry>>,
+    log_revision: Signal<u64>,
     plugins: Signal<Vec<DiscoveredPlugin>>,
     selected_plugin_id: Signal<Option<String>>,
     mode: Signal<RouteMode>,
@@ -76,11 +84,11 @@ pub(crate) struct AppStore {
     #[cfg(target_os = "linux")]
     helper_user: Stored<Option<String>>,
     telemetry_stats: Signal<SessionStats>,
-    telemetry_protocol: Signal<SharedString>,
     telemetry_interface: Signal<Option<SharedString>>,
     telemetry_exit_ip: Signal<ExitIpState>,
     telemetry_ping_ms: Signal<Option<u64>>,
     telemetry_runtime: Stored<TelemetryRuntime>,
+    diagnostics: Stored<diagnostics::DiagnosticsRuntime>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     window_ref: Stored<Option<nsh_core::element::desktop::WindowRef>>,
     worker: Stored<WorkerHandle>,
@@ -96,6 +104,7 @@ pub(crate) struct StoreSeed {
     discovery_root: Option<PathBuf>,
     settings_path: Option<PathBuf>,
     logs: corsax_storage::logging::LogService,
+    settings: corsax_storage::settings::Settings,
     start_minimized: bool,
     netd_socket: Option<PathBuf>,
     #[cfg(target_os = "linux")]
@@ -152,6 +161,7 @@ impl AppStore {
             settings_path,
             logs,
             start_minimized: crate::lifecycle::starts_minimized(&initial_settings),
+            settings: initial_settings,
             netd_socket,
             #[cfg(target_os = "linux")]
             pkexec_program: _helper.pkexec_program,
@@ -164,6 +174,8 @@ impl AppStore {
 
     fn from_worker(seed: StoreSeed) -> Self {
         let netd_available = selection::netd_socket_available(seed.netd_socket.as_deref());
+        let log_entries = seed.logs.entries();
+        let log_revision = seed.logs.revision();
         Self {
             status: signal(ConnectionStatus::Disconnected),
             error_detail: signal(None),
@@ -172,6 +184,10 @@ impl AppStore {
             disconnect_requested: signal(false),
             quitting: signal(false),
             window_open: signal(!seed.start_minimized),
+            window_visible: signal(!seed.start_minimized),
+            settings: signal(seed.settings),
+            log_entries: signal(log_entries),
+            log_revision: signal(log_revision),
             plugins: signal(seed.plugins),
             selected_plugin_id: signal(seed.selected_plugin_id),
             mode: signal(seed.mode),
@@ -191,13 +207,11 @@ impl AppStore {
             #[cfg(target_os = "linux")]
             helper_user: stored(seed.helper_user),
             telemetry_stats: signal(SessionStats::default()),
-            telemetry_protocol: signal(SharedString::from(
-                corsax_telemetry::UNKNOWN_PROTOCOL_LABEL,
-            )),
             telemetry_interface: signal(None),
             telemetry_exit_ip: signal(ExitIpState::Unknown),
             telemetry_ping_ms: signal(None),
             telemetry_runtime: stored(TelemetryRuntime::new(seed.settings_path, seed.logs)),
+            diagnostics: stored(diagnostics::DiagnosticsRuntime::new()),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
             window_ref: stored(None),
             worker: stored(seed.worker),

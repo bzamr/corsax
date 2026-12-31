@@ -28,21 +28,25 @@ fn finalize_is_deterministic_across_orderings_and_dedupes_case_insensitively() {
         let all = [
             ServiceCandidate {
                 id: "io.example.alpha".to_owned(),
+                version: "1.0.0".to_owned(),
                 package: "com.zeta.plugin".to_owned(),
                 service_class: "com.zeta.PluginService".to_owned(),
             },
             ServiceCandidate {
                 id: "io.example.Duplicate".to_owned(),
+                version: "1.0.0".to_owned(),
                 package: "com.b.plugin".to_owned(),
                 service_class: "com.b.PluginService".to_owned(),
             },
             ServiceCandidate {
                 id: "io.example.duplicate".to_owned(),
+                version: "1.0.0".to_owned(),
                 package: "com.a.plugin".to_owned(),
                 service_class: "com.a.PluginService".to_owned(),
             },
             ServiceCandidate {
                 id: "../unsafe".to_owned(),
+                version: "1.0.0".to_owned(),
                 package: "com.c.plugin".to_owned(),
                 service_class: "com.c.PluginService".to_owned(),
             },

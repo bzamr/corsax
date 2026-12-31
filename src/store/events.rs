@@ -26,6 +26,7 @@ impl AppStore {
             self.refresh_netd_availability();
             let quit_ready = self.poll_events();
             self.refresh_telemetry();
+            self.refresh_logs();
             if quit_ready {
                 crate::platform::quit();
             }
@@ -190,5 +191,6 @@ impl AppStore {
                 self.notify_auto_connect_failure(&body);
             }
         }
+        self.reload_settings_snapshot();
     }
 }

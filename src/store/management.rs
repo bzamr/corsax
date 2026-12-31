@@ -3,7 +3,7 @@
 //! File-picker flows run on the async runtime; blocking disk work is offloaded
 //! via `blocking`. Notices are surfaced through the store's notice signal.
 
-use nsh_core::file_dialog::{FileFilter, OpenDialog};
+use nsh_core::file_dialog::FileFilter;
 use nsh_core::prelude::*;
 
 #[cfg(target_os = "linux")]
@@ -12,8 +12,10 @@ use corsax_storage::mode::RouteMode;
 
 use super::AppStore;
 
+mod cxp;
+
 impl AppStore {
-    fn selected_managed_plugin_id(self) -> Option<String> {
+    pub(super) fn selected_managed_plugin_id(self) -> Option<String> {
         if self.plugin_override.get().is_some() {
             return None;
         }
@@ -51,20 +53,13 @@ impl AppStore {
         self.clear_notice();
         self.management_busy.set(true);
         spawn(async move {
-            let picked = pick_paths(
-                OpenDialog::folders()
-                    .title("Install plugin folder")
-                    .button_label("Install"),
-            )
-            .await;
+            let picked = file_dialog()
+                .title("Install plugin folder")
+                .button_label("Install")
+                .open_folder()
+                .await;
             let source = match picked {
-                Ok(Some(paths)) => match paths.into_iter().next() {
-                    Some(path) => path,
-                    None => {
-                        self.management_busy.set(false);
-                        return;
-                    }
-                },
+                Ok(Some(path)) => path,
                 Ok(None) => {
                     self.management_busy.set(false);
                     return;
@@ -138,21 +133,14 @@ impl AppStore {
         self.clear_notice();
         self.management_busy.set(true);
         spawn(async move {
-            let picked = pick_paths(
-                OpenDialog::files()
-                    .filter(FileFilter::new("JSON", ["json"]))
-                    .title("Import plugin config")
-                    .button_label("Import"),
-            )
-            .await;
+            let picked = file_dialog()
+                .filter(FileFilter::new("JSON", ["json"]))
+                .title("Import plugin config")
+                .button_label("Import")
+                .open_file()
+                .await;
             let file = match picked {
-                Ok(Some(paths)) => match paths.into_iter().next() {
-                    Some(path) => path,
-                    None => {
-                        self.management_busy.set(false);
-                        return;
-                    }
-                },
+                Ok(Some(path)) => path,
                 Ok(None) => {
                     self.management_busy.set(false);
                     return;
@@ -194,12 +182,8 @@ impl AppStore {
         cfg!(target_os = "linux") && self.mode.get() == RouteMode::Tun && !self.netd_available.get()
     }
 
-    pub(crate) fn helper_in_error_row(self) -> bool {
-        self.helper_visible() && self.show_proxy_fallback()
-    }
-
     pub(crate) fn show_proactive_helper(self) -> bool {
-        self.helper_visible() && !self.helper_in_error_row()
+        self.helper_visible() && !self.show_proxy_fallback()
     }
 
     pub(crate) fn helper_disabled(self) -> bool {
@@ -211,6 +195,19 @@ impl AppStore {
         if !self.helper_visible() || self.helper_disabled() {
             return;
         }
+        self.start_helper_install();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn request_update_helper(self) {
+        if self.helper_disabled() {
+            return;
+        }
+        self.start_helper_install();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_helper_install(self) {
         self.clear_notice();
         self.helper_busy.set(true);
         let pkexec_program = self.pkexec_program.get();
@@ -257,6 +254,9 @@ impl AppStore {
 
     #[cfg(not(target_os = "linux"))]
     pub(crate) fn request_install_helper(self) {}
+
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn request_update_helper(self) {}
 
     #[cfg(target_os = "linux")]
     fn clear_unavailable_netd_error(self) {

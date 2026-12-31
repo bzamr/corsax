@@ -118,6 +118,7 @@ pub(crate) fn discover_plugins(discovery_root: &Path) -> Vec<DiscoveredPlugin> {
         match hello {
             Ok(hello) => candidates.push(ServiceCandidate {
                 id: hello.id,
+                version: hello.version,
                 package: package_name,
                 service_class,
             }),
@@ -150,7 +151,9 @@ pub(crate) fn discover_plugins(discovery_root: &Path) -> Vec<DiscoveredPlugin> {
     valid
         .into_iter()
         .map(|service| DiscoveredPlugin {
+            name: service.id.clone(),
             id: service.id,
+            version: service.version,
             path: service.path,
         })
         .collect()

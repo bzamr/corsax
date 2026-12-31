@@ -12,14 +12,29 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use nsh_core::desktop::{DesktopCommand, MenuAction, MenuItem, Tray};
-use nsh_core::file_dialog::FileRequest;
+use nsh_core::file_dialog::{FileRequest, OpenDialogKind};
 use nsh_core::notifications::{Notification, NotificationCommand};
 use nsh_core::{Command as CoreCommand, EventKind, EventPayload, PayloadValue, ROOT_ID};
 use nsh_engine::EngineConfig;
-use nsh_testing::{Headless, Screen};
+use nsh_testing::{DragOptions, Headless, Screen};
 use serde_json::json;
 
 use common::{PluginFixture, TestDir, read_trimmed};
+
+fn current_drawer_detent(app: &Headless) -> Result<String, String> {
+    let node = app
+        .screen()
+        .accessibility(Some("role:adjustable[Resize drawer]"))?;
+    node.as_ref()
+        .and_then(|node| node.value.clone())
+        .ok_or_else(|| format!("drawer grabber has no detent value: {node:?}"))
+}
+
+fn open_settings_tab(app: &mut Headless, tab: &str) -> Result<(), String> {
+    app.press("role:button[Settings]")?;
+    app.press(&format!("role:tab[{tab}]"))?;
+    app.wait_for(&format!("role:tab[{tab}]"))
+}
 
 fn start(fixture: &PluginFixture) -> Result<Headless, String> {
     start_with_root(corsax::root_with_plugin(Some(fixture.path().to_path_buf())))
@@ -42,6 +57,18 @@ fn start_with_root(root: nsh_core::element::Root) -> Result<Headless, String> {
     config.environment.os = nsh_core::platform::Os::Linux;
     config.environment.idiom = nsh_core::platform::Idiom::Desktop;
     Headless::start(config).map_err(|error| error.to_string())
+}
+
+fn start_empty_drawer_app() -> Result<(TestDir, Headless), String> {
+    let temp = TestDir::new();
+    let discovery = temp.path().join("plugins");
+    fs::create_dir_all(&discovery).map_err(|error| error.to_string())?;
+    let mut options = corsax::StartupOptions::default();
+    options.discovery_root = Some(discovery);
+    options.state_path = Some(temp.path().join("state.json"));
+
+    let app = start_with_root(corsax::root_with_startup(options))?;
+    Ok((temp, app))
 }
 
 fn start_with_notifications(root: nsh_core::element::Root) -> Result<Headless, String> {
@@ -110,7 +137,7 @@ fn write_manifest(root: &Path, folder: &str, id: &str) {
     fs::create_dir_all(&plugin_dir).expect("create discovered plugin folder");
     let manifest = json!({
         "id": id,
-        "name": "Test Plugin",
+        "name": format!("Test Plugin {folder}"),
         "version": "1.0.0",
         "sdk_version": corsax_core::SDK_VERSION,
         "entrypoint": "bin/plugin",
@@ -251,6 +278,22 @@ fn wait_for_quit(app: &mut Headless, timeout: Duration) -> Result<(), String> {
         }
         app.next_change(Duration::from_millis(50))?;
     }
+}
+
+#[test]
+fn drawer_header_shows_selected_plugin_name() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({}));
+    let temp = TestDir::new();
+    let plugins_root = temp.path().join("plugins");
+    let installed = corsax::install_plugin(fixture.path(), &plugins_root)?;
+    let mut options = corsax::StartupOptions::default();
+    options.discovery_root = Some(plugins_root);
+    options.selected_plugin_id = Some(installed.id);
+    options.state_path = Some(temp.path().join("state.json"));
+
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("Dummy Plugin")?;
+    Ok(())
 }
 
 #[test]
@@ -436,7 +479,7 @@ fn close_behavior_quit_stops_plugin_and_quits_app() -> Result<(), String> {
     options.plugin_override = Some(fixture.path().to_path_buf());
     options.settings_path = Some(settings_path);
     let mut app = start_with_root(corsax::root_with_startup(options))?;
-    app.wait_for("Status: Disconnected")?;
+    app.wait_for("role:button[Connect]")?;
     app.press("role:button[Connect]")?;
     app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
 
@@ -480,7 +523,7 @@ fn mode_switch_is_enabled_while_connected_only_when_live_switch_allowed() -> Res
     app.press("role:button[Connect]")?;
     app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
     assert!(
-        app.screen().enabled("role:switch[TUN mode]")?,
+        app.screen().enabled("role:radio[TUN]")?,
         "live mode switch setting must keep the mode switch enabled while connected"
     );
     app.press("role:button[Disconnect]")?;
@@ -497,7 +540,7 @@ fn mode_switch_is_enabled_while_connected_only_when_live_switch_allowed() -> Res
     default_app.press("role:button[Connect]")?;
     default_app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
     assert!(
-        !default_app.screen().enabled("role:switch[TUN mode]")?,
+        !default_app.screen().enabled("role:radio[TUN]")?,
         "live mode switch must stay disabled by default while connected"
     );
     default_app.press("role:button[Disconnect]")?;
@@ -509,14 +552,14 @@ fn mode_switch_is_enabled_while_connected_only_when_live_switch_allowed() -> Res
 fn window_connect_and_disconnect() -> Result<(), String> {
     let fixture = PluginFixture::dummy(json!({}));
     let mut app = start(&fixture)?;
-    app.wait_for("Status: Disconnected")?;
+    app.wait_for("role:button[Connect]")?;
 
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    app.wait_for_within("role:button[Disconnect]", Duration::from_secs(15))?;
     assert!(app.screen().enabled("role:button[Disconnect]")?);
 
     app.press("role:button[Disconnect]")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    app.wait_for_within("role:button[Connect]", Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -908,13 +951,16 @@ fn plugin_picker_and_mode_switch_persist_choices() -> Result<(), String> {
     options.state_path = Some(state_path.clone());
 
     let mut app = start_with_root(corsax::root_with_startup(options))?;
-    app.wait_for("Status: Disconnected")?;
-    app.wait_for("io.example.first")?;
+    app.wait_for("role:button[Connect]")?;
+    app.wait_for("Test Plugin first")?;
 
-    app.press("role:combobox[Plugin]")?;
-    app.wait_for("role:listbox")?;
-    app.press("io.example.second")?;
-    app.wait_for("io.example.second")?;
+    app.drag(
+        "id:drawer-pan-area",
+        nsh_core::prelude::point(nsh_core::prelude::px(0.0), nsh_core::prelude::px(-220.0)),
+        DragOptions::default(),
+    )?;
+    app.wait_for("role:radio[Test Plugin second (io.example.second)]")?;
+    app.press("role:radio[Test Plugin second (io.example.second)]")?;
     wait_for_state(
         &state_path,
         &corsax::PersistedState::new(
@@ -922,15 +968,20 @@ fn plugin_picker_and_mode_switch_persist_choices() -> Result<(), String> {
             corsax::RouteMode::ProxyOnly,
         ),
     )?;
+    app.drag(
+        "id:drawer-pan-area",
+        nsh_core::prelude::point(nsh_core::prelude::px(0.0), nsh_core::prelude::px(220.0)),
+        DragOptions::default(),
+    )?;
 
-    app.press("role:switch[TUN mode]")?;
+    app.press("role:radio[TUN]")?;
     app.wait_for("TUN")?;
     wait_for_state(
         &state_path,
         &corsax::PersistedState::new(Some("io.example.second".to_owned()), corsax::RouteMode::Tun),
     )?;
 
-    app.press("role:switch[TUN mode]")?;
+    app.press("role:radio[Proxy]")?;
     app.wait_for("Proxy")?;
     wait_for_state(
         &state_path,
@@ -943,13 +994,207 @@ fn plugin_picker_and_mode_switch_persist_choices() -> Result<(), String> {
 }
 
 #[test]
+fn plugin_scope_filter_and_radio_selection() -> Result<(), String> {
+    let temp = TestDir::new();
+    let discovery = temp.path().join("plugins");
+    write_manifest(&discovery, "first", "io.example.first");
+    write_manifest(&discovery, "second", "io.example.second");
+    let state_path = temp.path().join("state.json");
+    let mut options = corsax::StartupOptions::default();
+    options.discovery_root = Some(discovery);
+    options.state_path = Some(state_path.clone());
+
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("role:button[Connect]")?;
+    app.drag(
+        "id:drawer-pan-area",
+        nsh_core::prelude::point(nsh_core::prelude::px(0.0), nsh_core::prelude::px(-220.0)),
+        DragOptions::default(),
+    )?;
+    app.wait_for("All Plugins")?;
+    app.wait_for("role:radio[Test Plugin first (io.example.first)]")?;
+    app.wait_for("role:radio[Test Plugin second (io.example.second)]")?;
+    assert!(
+        app.screen()
+            .selected("role:radio[Test Plugin first (io.example.first)]")?,
+        "startup selection should check the first plugin"
+    );
+
+    app.press("role:combobox[Filter by plugin]")?;
+    app.wait_for("role:listbox")?;
+    app.press("role:option[Test Plugin second]")?;
+    app.wait_for_gone(
+        "role:radio[Test Plugin first (io.example.first)]",
+        Duration::from_secs(5),
+    )?;
+    app.wait_for("role:radio[Test Plugin second (io.example.second)]")?;
+    assert!(
+        app.screen()
+            .accessibility(Some("role:radio[Test Plugin first (io.example.first)]"))?
+            .is_none(),
+        "filtered-out plugin row should be hidden"
+    );
+    assert!(
+        !app.screen()
+            .selected("role:radio[Test Plugin second (io.example.second)]")?,
+        "filtering must not change the selected plugin"
+    );
+
+    app.press("role:radio[Test Plugin second (io.example.second)]")?;
+    wait_for_state(
+        &state_path,
+        &corsax::PersistedState::new(
+            Some("io.example.second".to_owned()),
+            corsax::RouteMode::ProxyOnly,
+        ),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn telemetry_card_shows_totals_and_live_speed_columns() -> Result<(), String> {
+    let (_temp, mut app) = start_empty_drawer_app()?;
+    app.wait_for("role:button[Connect]")?;
+    app.drag(
+        "id:drawer-pan-area",
+        nsh_core::prelude::point(nsh_core::prelude::px(0.0), nsh_core::prelude::px(-220.0)),
+        DragOptions::default(),
+    )?;
+    app.wait_for("Session Total")?;
+    app.wait_for("Live Speed")?;
+    let texts = app.screen().texts();
+    assert!(
+        texts.iter().filter(|text| **text == "0 B").count() >= 2,
+        "session totals column should show both byte totals: {texts:?}"
+    );
+    assert!(
+        texts.iter().filter(|text| **text == "0 B/s").count() >= 2,
+        "live speed column should show both byte rates: {texts:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn drawer_shows_content_at_default_detent() -> Result<(), String> {
+    let (_temp, mut app) = start_empty_drawer_app()?;
+    app.wait_for("role:button[Connect]")?;
+    app.wait_for("No plugins found")?;
+    assert_eq!(current_drawer_detent(&app)?, "50%");
+    assert!(
+        app.screen()
+            .accessibility(Some("role:button[Connect]"))?
+            .is_some()
+    );
+    assert!(
+        app.screen()
+            .accessibility(Some("role:radio[TUN]"))?
+            .is_some()
+    );
+    assert!(
+        app.screen()
+            .accessibility(Some("role:button[Open drawer]"))?
+            .is_none()
+    );
+    assert!(
+        app.screen()
+            .accessibility(Some("role:button[Close drawer]"))?
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn drawer_header_drag_snaps_between_detents() -> Result<(), String> {
+    let (_temp, mut app) = start_empty_drawer_app()?;
+    app.wait_for("No plugins found")?;
+    assert_eq!(current_drawer_detent(&app)?, "50%");
+
+    app.drag(
+        "id:drawer-pan-area",
+        nsh_core::prelude::point(nsh_core::prelude::px(0.0), nsh_core::prelude::px(-220.0)),
+        DragOptions::default(),
+    )?;
+    assert_eq!(current_drawer_detent(&app)?, "90%");
+
+    app.drag(
+        "id:drawer-pan-area",
+        nsh_core::prelude::point(nsh_core::prelude::px(0.0), nsh_core::prelude::px(220.0)),
+        DragOptions::default(),
+    )?;
+    assert_eq!(current_drawer_detent(&app)?, "50%");
+
+    Ok(())
+}
+
+#[test]
+fn drawer_summary_stays_fixed_while_body_scrolls() -> Result<(), String> {
+    let temp = TestDir::new();
+    let discovery = temp.path().join("plugins");
+    for index in 0..8 {
+        let id = format!("io.example.plugin{index}");
+        let folder = format!("plugin{index}");
+        write_manifest(&discovery, &folder, &id);
+    }
+
+    let mut options = corsax::StartupOptions::default();
+    options.discovery_root = Some(discovery);
+    options.state_path = Some(temp.path().join("state.json"));
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("role:adjustable[Resize drawer]")?;
+    assert_eq!(current_drawer_detent(&app)?, "50%");
+
+    let summary_before = app
+        .screen()
+        .layout("id:drawer-fixed-summary")?
+        .ok_or("drawer summary is not laid out")?;
+    let body_before = app
+        .screen()
+        .layout("id:drawer-scroll-body")?
+        .ok_or("drawer scroll body is not laid out")?;
+
+    app.scroll("id:drawer-content-scroll", nsh_core::prelude::px(160.0))?;
+
+    let summary_after = app
+        .screen()
+        .layout("id:drawer-fixed-summary")?
+        .ok_or("drawer summary disappeared while scrolling")?;
+    let body_after = app
+        .screen()
+        .layout("id:drawer-scroll-body")?
+        .ok_or("drawer scroll body disappeared")?;
+    assert_eq!(summary_before, summary_after);
+    assert!(
+        body_after.bounds.origin.y < body_before.bounds.origin.y,
+        "scrolling should move the drawer body without moving its summary"
+    );
+    Ok(())
+}
+
+#[test]
+fn drawer_does_not_close_on_escape() -> Result<(), String> {
+    let (_temp, mut app) = start_empty_drawer_app()?;
+    app.wait_for("No plugins found")?;
+    app.press_key("escape")?;
+    assert_eq!(current_drawer_detent(&app)?, "50%");
+    Ok(())
+}
+
+#[test]
+fn drawer_does_not_close_on_back_press() -> Result<(), String> {
+    let (_temp, mut app) = start_empty_drawer_app()?;
+    app.wait_for("No plugins found")?;
+    app.back()?;
+    assert_eq!(current_drawer_detent(&app)?, "50%");
+    Ok(())
+}
+
+#[test]
 fn zero_discovered_plugins_is_safe() -> Result<(), String> {
     let temp = TestDir::new();
     let mut options = corsax::StartupOptions::default();
     options.discovery_root = Some(temp.path().join("missing"));
     let mut app = start_with_root(corsax::root_with_startup(options))?;
     app.wait_for("No plugins found")?;
-    assert!(!app.screen().enabled("role:combobox[Plugin]")?);
 
     app.press("role:button[Connect]")?;
     app.wait_for_within("Status: Error", Duration::from_secs(5))?;
@@ -1035,8 +1280,7 @@ fn cli_overrides_are_visible_and_locked() -> Result<(), String> {
     let mut app = start_with_root(corsax::root_with_startup(options))?;
     app.wait_for("Status: Disconnected")?;
 
-    assert!(!app.screen().enabled("role:combobox[Plugin]")?);
-    assert!(!app.screen().enabled("role:switch[TUN mode]")?);
+    assert!(!app.screen().enabled("role:radio[TUN (CLI)]")?);
     let texts = app.screen().texts();
     assert!(
         texts
@@ -1130,7 +1374,7 @@ fn explicit_mode_override_drives_store_and_worker() -> Result<(), String> {
     let mut app = start_tun_with_socket(&fixture, socket_path, Some(corsax::RouteMode::ProxyOnly))?;
     app.wait_for("Status: Disconnected")?;
     app.wait_for("Proxy (CLI)")?;
-    assert!(!app.screen().enabled("role:switch[TUN mode]")?);
+    assert!(!app.screen().enabled("role:radio[TUN]")?);
 
     app.press("role:button[Connect]")?;
     app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
@@ -1217,10 +1461,11 @@ fn install_plugin_picker_installs_and_selects_plugin() -> Result<(), String> {
     options.state_path = Some(state_path.clone());
     let mut app = start_with_root(corsax::root_with_startup(options))?;
     app.wait_for("No plugins found")?;
+    open_settings_tab(&mut app, "Plugins")?;
     assert!(app.screen().enabled("role:button[Install Plugin]")?);
     assert!(!app.screen().enabled("role:button[Import Config]")?);
 
-    app.on_pick_paths(vec![fixture.path().to_path_buf()])?;
+    app.on_open_dialog(vec![fixture.path().to_path_buf()])?;
     app.press("role:button[Install Plugin]")?;
     wait_for_text(
         &mut app,
@@ -1261,14 +1506,15 @@ fn install_plugin_picker_installs_and_selects_plugin() -> Result<(), String> {
         requests.iter().any(|request| matches!(
             request,
             FileRequest::OpenDialog(dialog)
-                if dialog.picks_folders()
-                    && !dialog.picks_files()
+                if dialog.kind == OpenDialogKind::Folders
+                    && !dialog.multiple
                     && dialog.title.as_deref() == Some("Install plugin folder")
                     && dialog.button_label.as_deref() == Some("Install")
         )),
         "unexpected file dialog requests: {requests:?}"
     );
 
+    app.press("role:button[Main]")?;
     app.press("role:button[Connect]")?;
     app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
     app.press("role:button[Disconnect]")?;
@@ -1286,7 +1532,8 @@ fn updating_plugin_preserves_existing_config_and_copies_new_files() -> Result<()
     options.discovery_root = Some(plugins_root.clone());
     let mut app = start_with_root(corsax::root_with_startup(options))?;
     app.wait_for("No plugins found")?;
-    app.on_pick_paths(vec![fixture.path().to_path_buf()])?;
+    open_settings_tab(&mut app, "Plugins")?;
+    app.on_open_dialog(vec![fixture.path().to_path_buf()])?;
     app.press("role:button[Install Plugin]")?;
     wait_for_text(
         &mut app,
@@ -1315,7 +1562,7 @@ fn updating_plugin_preserves_existing_config_and_copies_new_files() -> Result<()
         "role:button[Install Plugin]",
         Duration::from_secs(5),
     )?;
-    app.on_pick_paths(vec![fixture.path().to_path_buf()])?;
+    app.on_open_dialog(vec![fixture.path().to_path_buf()])?;
     app.press("role:button[Install Plugin]")?;
     wait_for_text(
         &mut app,
@@ -1354,12 +1601,13 @@ fn import_config_picker_writes_config_and_next_connect_uses_it() -> Result<(), S
     let mut app = start_with_root(corsax::root_with_startup(options))?;
     app.wait_for("Status: Disconnected")?;
     app.wait_for(&id)?;
+    open_settings_tab(&mut app, "Plugins")?;
     assert!(app.screen().enabled("role:button[Import Config]")?);
 
     let json_path = temp.path().join("import-config.json");
     let config_bytes = b"{\"secret\":\"hunter2\"}";
     fs::write(&json_path, config_bytes).expect("write import config");
-    app.on_pick_paths(vec![json_path])?;
+    app.on_open_dialog(vec![json_path])?;
     app.press("role:button[Import Config]")?;
     wait_for_text(
         &mut app,
@@ -1395,8 +1643,8 @@ fn import_config_picker_writes_config_and_next_connect_uses_it() -> Result<(), S
         requests.iter().any(|request| matches!(
             request,
             FileRequest::OpenDialog(dialog)
-                if dialog.picks_files()
-                    && !dialog.picks_folders()
+                if dialog.kind == OpenDialogKind::Files
+                    && !dialog.multiple
                     && dialog.title.as_deref() == Some("Import plugin config")
                     && dialog.button_label.as_deref() == Some("Import")
                     && dialog.filters.iter().any(|filter| {
@@ -1406,6 +1654,7 @@ fn import_config_picker_writes_config_and_next_connect_uses_it() -> Result<(), S
         "unexpected file dialog requests: {requests:?}"
     );
 
+    app.press("role:button[Main]")?;
     app.press("role:button[Connect]")?;
     app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
     let received: serde_json::Value = serde_json::from_slice(
@@ -1433,10 +1682,11 @@ fn import_config_rejects_invalid_json_without_leaking_contents() -> Result<(), S
     options.discovery_root = Some(plugins_root.clone());
     let mut app = start_with_root(corsax::root_with_startup(options))?;
     app.wait_for("Status: Disconnected")?;
+    open_settings_tab(&mut app, "Plugins")?;
 
     let bad_json = temp.path().join("bad.json");
     fs::write(&bad_json, b"{\"secret\":\"hunter2\"").expect("write invalid config");
-    app.on_pick_paths(vec![bad_json])?;
+    app.on_open_dialog(vec![bad_json])?;
     app.press("role:button[Import Config]")?;
     wait_for_text(&mut app, "Config import failed", Duration::from_secs(5))?;
     let texts = app.screen().texts();
@@ -1471,6 +1721,7 @@ fn management_buttons_respect_root_selection_and_cli_override() -> Result<(), St
         options.plugin_override = Some(fixture.path().to_path_buf());
         let mut app = start_with_root(corsax::root_with_startup(options))?;
         app.wait_for("Status: Disconnected")?;
+        open_settings_tab(&mut app, "Plugins")?;
         assert!(
             !app.screen().enabled("role:button[Install Plugin]")?,
             "Install Plugin needs a managed plugins root"
@@ -1488,6 +1739,7 @@ fn management_buttons_respect_root_selection_and_cli_override() -> Result<(), St
         options.plugin_override = Some(fixture.path().to_path_buf());
         let mut app = start_with_root(corsax::root_with_startup(options))?;
         app.wait_for("Status: Disconnected")?;
+        open_settings_tab(&mut app, "Plugins")?;
         assert!(app.screen().enabled("role:button[Install Plugin]")?);
         assert!(
             !app.screen().enabled("role:button[Import Config]")?,
@@ -1500,6 +1752,7 @@ fn management_buttons_respect_root_selection_and_cli_override() -> Result<(), St
         options.discovery_root = Some(empty_root);
         let mut app = start_with_root(corsax::root_with_startup(options))?;
         app.wait_for("No plugins found")?;
+        open_settings_tab(&mut app, "Plugins")?;
         assert!(app.screen().enabled("role:button[Install Plugin]")?);
         assert!(
             !app.screen().enabled("role:button[Import Config]")?,
@@ -1741,5 +1994,43 @@ fn helper_button_hidden_outside_tun_or_when_socket_exists() -> Result<(), String
             "helper action must be hidden when the netd socket path exists"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn about_page_shows_identity_runtime_plugins_and_resources() -> Result<(), String> {
+    let (_temp, mut app) = start_empty_drawer_app()?;
+    app.wait_for("role:button[Settings]")?;
+    app.press("role:button[Settings]")?;
+    app.press("role:tab[General]")?;
+    app.press("role:button[About]")?;
+    app.wait_for("Modular proxy & tunnel client")?;
+    app.wait_for("RUNTIME PLUGINS")?;
+    app.wait_for("No plugins installed")?;
+    app.wait_for("corsax-netd")?;
+    app.wait_for("Source Repository")?;
+    app.press("role:button[Back to Settings]")?;
+    app.wait_for("Start minimized")?;
+    Ok(())
+}
+
+#[test]
+fn about_page_lists_selected_plugin_with_active_state() -> Result<(), String> {
+    let fixture = PluginFixture::dummy(json!({}));
+    let temp = TestDir::new();
+    let plugins_root = temp.path().join("plugins");
+    let installed = corsax::install_plugin(fixture.path(), &plugins_root)?;
+    let mut options = corsax::StartupOptions::default();
+    options.discovery_root = Some(plugins_root);
+    options.selected_plugin_id = Some(installed.id);
+    options.state_path = Some(temp.path().join("state.json"));
+    let mut app = start_with_root(corsax::root_with_startup(options))?;
+    app.wait_for("role:button[Settings]")?;
+    app.press("role:button[Settings]")?;
+    app.press("role:tab[General]")?;
+    app.press("role:button[About]")?;
+    app.wait_for("Dummy Plugin")?;
+    app.wait_for("Active plugin")?;
+    app.wait_for("v0.1.0")?;
     Ok(())
 }

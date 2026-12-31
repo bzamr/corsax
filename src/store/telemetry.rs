@@ -1,7 +1,6 @@
 //! Engine-thread telemetry orchestration: one-shot exit IP lookups, the 5s
 //! ping gate, interface detection, and stats refresh.
 
-use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -13,8 +12,8 @@ use crate::connection::ConnectionStatus;
 use corsax_storage::logging::LogService;
 use corsax_storage::settings::{Settings, load_settings};
 use corsax_telemetry::{
-    DEFAULT_IP_ENDPOINT, DEFAULT_PING_TARGET, DEFAULT_PROBE_TIMEOUT, ExitIpError, ExitIpState,
-    PingError, PingScheduler, SessionStats, TelemetrySnapshot,
+    DEFAULT_IP_ENDPOINT, DEFAULT_PING_TARGET, DEFAULT_PROBE_TIMEOUT, ExitIp, ExitIpError,
+    ExitIpState, PingError, PingScheduler, SessionStats, TelemetrySnapshot,
 };
 
 use super::AppStore;
@@ -22,7 +21,7 @@ use super::AppStore;
 /// Completion posted by a detached exit-IP lookup worker thread.
 pub(crate) struct ExitIpCompletion {
     pub(crate) generation: u64,
-    pub(crate) result: Result<IpAddr, ExitIpError>,
+    pub(crate) result: Result<ExitIp, ExitIpError>,
 }
 
 /// Completion posted by a detached ping probe worker thread.
@@ -164,13 +163,10 @@ impl AppStore {
     pub(crate) fn refresh_telemetry(self) {
         let snapshot = self.worker.with(|worker| worker.telemetry().snapshot());
         self.telemetry_stats.set(snapshot.stats);
-        if self.telemetry_protocol.get_untracked().as_str() != snapshot.protocol_label {
-            self.telemetry_protocol
-                .set(SharedString::from(snapshot.protocol_label.clone()));
-        }
         self.apply_exit_ip_completions();
         self.apply_ping_completions();
         self.tick_ping_probe(snapshot);
+        self.apply_diagnostic_completions();
     }
 
     fn apply_exit_ip_completions(self) {
@@ -185,7 +181,7 @@ impl AppStore {
         });
         for result in results {
             let state = match result {
-                Ok(ip) => ExitIpState::Available(ip),
+                Ok(exit) => ExitIpState::Available(exit),
                 Err(error) => ExitIpState::Offline(error),
             };
             self.telemetry_exit_ip.set(state);
@@ -204,7 +200,7 @@ impl AppStore {
             accepted
         });
         let active = self.status.get_untracked() == ConnectionStatus::Connected
-            && self.window_open.get_untracked();
+            && self.window_visible.get_untracked();
         if !active {
             self.telemetry_ping_ms.set(None);
             return;
@@ -217,7 +213,7 @@ impl AppStore {
     fn tick_ping_probe(self, snapshot: TelemetrySnapshot) {
         let now = Instant::now();
         let connected = self.status.get_untracked() == ConnectionStatus::Connected;
-        let visible = self.window_open.get_untracked();
+        let visible = self.window_visible.get_untracked();
         let due = self.telemetry_runtime.with(|runtime| {
             if !runtime.automatic_network_probes_enabled() {
                 runtime.ping_scheduler.set_connected(false);
@@ -293,33 +289,37 @@ impl AppStore {
 
     /// Explicitly refreshes the exit IP through the active tunnel when
     /// connected, or directly when offline.
-    #[allow(dead_code)]
     pub(crate) fn refresh_exit_ip(self) {
         let through_proxy = self.status.get_untracked() == ConnectionStatus::Connected;
         self.trigger_exit_ip_lookup(through_proxy);
     }
 
-    #[allow(dead_code)]
+    pub(crate) fn copy_exit_ip(self) -> bool {
+        match self.telemetry_exit_ip.get_untracked() {
+            ExitIpState::Available(exit) => {
+                drop(set_clipboard_text(exit.ip.to_string()));
+                self.show_notice("Exit IP copied", false);
+                true
+            }
+            _ => {
+                self.show_notice("Exit IP is not available yet", true);
+                false
+            }
+        }
+    }
+
     pub(crate) fn telemetry_stats(self) -> SessionStats {
         self.telemetry_stats.get()
     }
 
-    #[allow(dead_code)]
-    pub(crate) fn telemetry_protocol_label(self) -> SharedString {
-        self.telemetry_protocol.get()
-    }
-
-    #[allow(dead_code)]
     pub(crate) fn telemetry_interface_label(self) -> Option<SharedString> {
         self.telemetry_interface.get()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn telemetry_exit_ip(self) -> ExitIpState {
         self.telemetry_exit_ip.get()
     }
 
-    #[allow(dead_code)]
     pub(crate) fn telemetry_ping_ms(self) -> Option<u64> {
         self.telemetry_ping_ms.get()
     }

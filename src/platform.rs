@@ -2,6 +2,10 @@
 
 use crate::store::AppStore;
 
+pub(crate) const fn is_android() -> bool {
+    cfg!(target_os = "android")
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use nsh_core::desktop::TrayTitleRun;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]

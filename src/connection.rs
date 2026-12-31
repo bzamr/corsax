@@ -59,6 +59,7 @@ pub(crate) enum Command {
         plugin_path: PathBuf,
     },
     SetMode(RouteMode),
+    ClearPlugin,
     Quit,
 }
 

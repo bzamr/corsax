@@ -22,6 +22,8 @@ const SERVICE_ENTRY_SEPARATOR: char = '|';
 pub(crate) struct ServiceCandidate {
     /// Plugin id reported by the service's `hello` response.
     pub(crate) id: String,
+    /// Plugin version reported by the service's `hello` response.
+    pub(crate) version: String,
     /// Android package name that owns the service.
     pub(crate) package: String,
     /// Fully qualified service class name.
@@ -33,6 +35,8 @@ pub(crate) struct ServiceCandidate {
 pub(crate) struct DiscoveredService {
     /// Plugin id reported by the service's `hello` response.
     pub(crate) id: String,
+    /// Plugin version reported by the service's `hello` response.
+    pub(crate) version: String,
     /// Synthetic plugin folder `<files>/plugins/<id>`.
     pub(crate) path: PathBuf,
     /// Android package name that owns the service.
@@ -86,6 +90,7 @@ pub(crate) fn finalize_candidates(
         .map(|candidate| DiscoveredService {
             path: discovery_root.join(&candidate.id),
             id: candidate.id,
+            version: candidate.version,
             package: candidate.package,
             service_class: candidate.service_class,
         })

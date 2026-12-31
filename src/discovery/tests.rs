@@ -70,6 +70,8 @@ fn discovers_valid_manifest_ids_and_skips_invalid_folders() {
     let plugins = discover_plugins(&temp.0);
     assert_eq!(plugins.len(), 1, "invalid folders must be skipped");
     assert_eq!(plugins[0].id, "io.example.valid");
+    assert_eq!(plugins[0].name, "Test Plugin");
+    assert_eq!(plugins[0].version, "1.0.0");
     assert_eq!(plugins[0].path, valid);
 }
 

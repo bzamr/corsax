@@ -69,7 +69,7 @@ fn main() -> impl std::process::Termination {
             title: "Corsax".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: "io.github.bzamr.corsax".to_owned(),
-            size: (460, 500),
+            size: (390, 884),
             ..Default::default()
         },
     )

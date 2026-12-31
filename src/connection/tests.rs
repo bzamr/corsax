@@ -153,6 +153,33 @@ fn explicit_overrides_reject_setting_commands() {
 }
 
 #[test]
+fn clear_plugin_command_clears_selection() {
+    let (tx, _rx) = mpsc::channel();
+    let mut settings = WorkerSettings::from_options(WorkerOptions {
+        plugin_path: Some(PathBuf::from("/tmp/plugin")),
+        config: None,
+        mode: RouteMode::ProxyOnly,
+        netd_socket: None,
+        state_path: None,
+        settings_path: None,
+        discovery_root: None,
+        selected_plugin_id: Some("io.example.plugin".to_owned()),
+        plugin_override: None,
+        mode_override: None,
+        logs: LogService::disabled(),
+    });
+    let mut state = WorkerState::new(ReconnectPolicy::standard());
+    assert!(!handle_command(
+        Command::ClearPlugin,
+        &mut settings,
+        &mut state,
+        &tx,
+    ));
+    assert_eq!(settings.plugin_path, None);
+    assert_eq!(settings.selected_plugin_id, None);
+}
+
+#[test]
 fn persist_last_used_writes_settings_json_and_preserves_preferences() {
     let dir = env::temp_dir().join(format!(
         "corsax-worker-settings-test-{}",
