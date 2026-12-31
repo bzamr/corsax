@@ -2,6 +2,21 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.16.0](https://github.com/bzamr/corsax/compare/30e4489595357d32e490dc3969440adbae955841..v0.16.0) - 2026-12-31
+#### Features
+- (**ui**) rebuild app shell on a shared component crate (#25) - ([ecd7147](https://github.com/bzamr/corsax/commit/ecd71474e7f3612aef9a1b828ee33dda652e7439)) - Amirreza
+#### Documentation
+- lock architecture rules and add ADR-0007 for hexagonal workspace (#20) - ([6cae3ec](https://github.com/bzamr/corsax/commit/6cae3ec0b04f83ca717cc4d845d13ab542a0bb12)) - Amirreza
+- enhance documentation with agent context and architecture details (#18) - ([30e4489](https://github.com/bzamr/corsax/commit/30e4489595357d32e490dc3969440adbae955841)) - Amirreza
+#### Refactoring
+- refactor module structure and restore Android platform gates (#24) - ([c0cb830](https://github.com/bzamr/corsax/commit/c0cb830c201446bbef9a8299b8596d1c788eabeb)) - Amirreza
+- split store and app shell into modules below line caps (#23) - ([1eb7a2d](https://github.com/bzamr/corsax/commit/1eb7a2dca101a7813ea7aace8ee132d2e511414f)) - Amirreza
+- extract crates/corsax-telemetry (#22) - ([3fabe95](https://github.com/bzamr/corsax/commit/3fabe954f78cecc0df7f8dff3d4559b598e80362)) - Amirreza
+- extract crates/corsax-storage (#21) - ([b4f0d48](https://github.com/bzamr/corsax/commit/b4f0d48ea3a0b40df4ad81a3f6df84571983cd0f)) - Amirreza
+- clean up dead code and duplicate storage (#19) - ([5fd6e1f](https://github.com/bzamr/corsax/commit/5fd6e1ff8c1ec73df9baae036f62c3cc36de70f1)) - Amirreza
+
+- - -
+
 ## [v0.15.0](https://github.com/bzamr/corsax/compare/71d3d9309656a1060534fad55b1cbe85f2721e60..v0.15.0) - 2026-12-28
 #### Features
 - (**lifecycle**) add app lifecycle controls and privacy-safe logging (#17) - ([71d3d93](https://github.com/bzamr/corsax/commit/71d3d9309656a1060534fad55b1cbe85f2721e60)) - Amirreza
