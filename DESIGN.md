@@ -114,8 +114,8 @@ and Disconnect keep their existing behavior.
 | Mode label | Text update with semantic color transition, `fast` (180 ms) | Instant text and color |
 | Disconnected / Connecting / Connected / Error text | Text updates immediately; semantic text color transition, `fast` (180 ms) | Instant text and color |
 | Error detail, **Use Proxy**, and helper row | Conditional native region; secondary button color/opacity transition, `fast` (180 ms) | Instant region and text |
-| Drawer appears at 21% on startup | Non-modal `SlideInUp` panel; connection controls remain in the upper half | Instant with reduced motion |
-| Drawer dragged between 21% and 90% | Native pan follows the handle/header; release uses the `spring` layout animation; fixed summary remains in place and the separate body scrolls | Drag follows the finger; detent layout updates instantly |
+| Drawer appears at 26% of the content height on startup (≈21% of the window) | Non-modal `SlideInUp` panel; connection controls remain in the upper half | Instant with reduced motion |
+| Drawer dragged between 26% and 100% of the content height (≈21%–90% of the window) | Native pan follows the handle/header; release uses the `spring` layout animation; fixed summary remains in place and the separate body scrolls | Drag follows the finger; detent layout updates instantly |
 | Window close / Open window | Native window hide/show/focus; no custom animation | Same native behavior |
 | Tray menu | Native StatusNotifier/menu presentation; no app-drawn overlay | Platform behavior |
 | Connecting wait | No spinner or continuous animation; the textual state is the progress indicator | Same textual state |

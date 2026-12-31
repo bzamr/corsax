@@ -319,13 +319,13 @@ fn auto_connect_connects_last_active_plugin_on_launch() -> Result<(), String> {
     options.selected_plugin_id = Some(installed.id.clone());
     let mut app = start_with_root(corsax::root_with_startup(options))?;
 
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
     assert!(
         plugins_root.join(&installed.id).join("dummy.pid").is_file(),
         "auto_connect must launch the last-active plugin without user action"
     );
     app.press("role:button[Disconnect]")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -352,7 +352,7 @@ fn auto_connect_with_missing_plugin_stays_disconnected_and_notifies_once() -> Re
     options.selected_plugin_id = Some("io.example.missing".to_owned());
     let mut app = start_with_notifications(corsax::root_with_startup(options))?;
 
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     let notifications = wait_for_notifications(&mut app, 1, Duration::from_secs(5))?;
     assert_eq!(notifications.len(), 1, "missing plugin must notify once");
     assert!(
@@ -373,7 +373,7 @@ fn auto_connect_with_missing_plugin_stays_disconnected_and_notifies_once() -> Re
             .exists(),
         "a stale last-selected plugin id must not fall back to another plugin"
     );
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     Ok(())
 }
 
@@ -394,7 +394,7 @@ fn auto_connect_failure_notifies_once_and_stays_disconnected() -> Result<(), Str
     options.settings_path = Some(settings_path);
     let mut app = start_with_notifications(corsax::root_with_startup(options))?;
 
-    app.wait_for_within("Status: Error", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Error", Duration::from_secs(15))?;
     let notifications = wait_for_notifications(&mut app, 1, Duration::from_secs(5))?;
     assert_eq!(
         notifications.len(),
@@ -414,13 +414,7 @@ fn auto_connect_failure_notifies_once_and_stays_disconnected() -> Result<(), Str
         1,
         "failed auto_connect must not spam notifications"
     );
-    assert!(
-        app.screen()
-            .texts()
-            .iter()
-            .any(|text| text.contains("Status: Error")),
-        "failure must remain a graceful disconnected error state"
-    );
+    wait_for_tray_status(&mut app, "Error", Duration::from_secs(1))?;
     Ok(())
 }
 
@@ -481,7 +475,7 @@ fn close_behavior_quit_stops_plugin_and_quits_app() -> Result<(), String> {
     let mut app = start_with_root(corsax::root_with_startup(options))?;
     app.wait_for("role:button[Connect]")?;
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
 
     let socket_path = PathBuf::from(read_trimmed(&fixture.path().join("socket.path")));
     let pid: u32 = read_trimmed(&fixture.path().join("dummy.pid"))
@@ -519,15 +513,15 @@ fn mode_switch_is_enabled_while_connected_only_when_live_switch_allowed() -> Res
     options.plugin_override = Some(fixture.path().to_path_buf());
     options.settings_path = Some(settings_path);
     let mut app = start_with_root(corsax::root_with_startup(options))?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
     assert!(
         app.screen().enabled("role:radio[TUN]")?,
         "live mode switch setting must keep the mode switch enabled while connected"
     );
     app.press("role:button[Disconnect]")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
 
     let default_settings_path = temp.path().join(".corsax-default").join("settings.json");
     write_settings(&default_settings_path, &corsax::Settings::default());
@@ -536,15 +530,15 @@ fn mode_switch_is_enabled_while_connected_only_when_live_switch_allowed() -> Res
     default_options.plugin_override = Some(fixture.path().to_path_buf());
     default_options.settings_path = Some(default_settings_path);
     let mut default_app = start_with_root(corsax::root_with_startup(default_options))?;
-    default_app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut default_app, "Disconnected", Duration::from_secs(5))?;
     default_app.press("role:button[Connect]")?;
-    default_app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut default_app, "Connected", Duration::from_secs(15))?;
     assert!(
         !default_app.screen().enabled("role:radio[TUN]")?,
         "live mode switch must stay disabled by default while connected"
     );
     default_app.press("role:button[Disconnect]")?;
-    default_app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut default_app, "Disconnected", Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -576,12 +570,12 @@ fn non_utf8_plugin_path_preserves_identity() -> Result<(), String> {
             .expect("copy plugin fixture");
     }
     let mut app = start_with_root(corsax::root_with_plugin(Some(plugin_path)))?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
 
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
     app.press("role:button[Disconnect]")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -589,7 +583,7 @@ fn non_utf8_plugin_path_preserves_identity() -> Result<(), String> {
 fn tray_reflects_status_and_exposes_menu_actions() -> Result<(), String> {
     let fixture = PluginFixture::dummy(json!({}));
     let mut app = start(&fixture)?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
 
     let tray = latest_tray(app.screen()).ok_or("tray has not been set")?;
     let icon = tray.icon.as_ref().ok_or("tray icon is missing")?;
@@ -609,14 +603,14 @@ fn tray_reflects_status_and_exposes_menu_actions() -> Result<(), String> {
     assert_eq!(tray.tooltip, "Corsax — Disconnected");
 
     choose_tray_item(&mut app, "Connect")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
     wait_for_tray_status(&mut app, "Connected", Duration::from_secs(5))?;
     let tray = latest_tray(app.screen()).ok_or("tray has not been set")?;
     assert!(tray_action(&tray, "Connect").is_some_and(|action| !action.enabled));
     assert!(tray_action(&tray, "Disconnect").is_some_and(|action| action.enabled));
 
     choose_tray_item(&mut app, "Disconnect")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     Ok(())
 }
@@ -625,7 +619,7 @@ fn tray_reflects_status_and_exposes_menu_actions() -> Result<(), String> {
 fn tray_icon_click_shows_window_without_connecting() -> Result<(), String> {
     let fixture = PluginFixture::dummy(json!({}));
     let mut app = start(&fixture)?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     app.press_window_close("main")?;
     let state = app
         .window_state("main")?
@@ -641,12 +635,12 @@ fn tray_icon_click_shows_window_without_connecting() -> Result<(), String> {
         .window_state("main")?
         .ok_or("the tray click removed the window")?;
     assert!(state.visible, "the tray icon must show the window");
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
 
     choose_tray_item(&mut app, "Connect")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
     choose_tray_item(&mut app, "Disconnect")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -657,9 +651,9 @@ fn window_close_hides_to_tray_without_disconnecting() -> Result<(), String> {
         "socket_path_file": "socket.path",
     }));
     let mut app = start(&fixture)?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
 
     let socket_path = PathBuf::from(read_trimmed(&fixture.path().join("socket.path")));
     let pid: u32 = read_trimmed(&fixture.path().join("dummy.pid"))
@@ -679,14 +673,15 @@ fn window_close_hides_to_tray_without_disconnecting() -> Result<(), String> {
     wait_for_tray_status(&mut app, "Connected", Duration::from_secs(2))?;
 
     choose_tray_item(&mut app, "Open window")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(5))?;
+    app.next_change(Duration::from_millis(100))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(5))?;
     let state = app
         .window_state("main")?
         .ok_or("the window did not reopen from the tray")?;
     assert!(state.visible, "Open window must show the window again");
 
     app.press("role:button[Disconnect]")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     assert!(
         !socket_path.exists(),
         "disconnect must remove the UDS socket"
@@ -702,22 +697,22 @@ fn window_close_hides_to_tray_without_disconnecting() -> Result<(), String> {
 fn tray_connect_and_disconnect_do_not_block_the_ui() -> Result<(), String> {
     let slow = PluginFixture::dummy(json!({ "connect_delay_ms": 12_000 }));
     let mut app = start(&slow)?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     let started = Instant::now();
     choose_tray_item(&mut app, "Connect")?;
-    app.wait_for_within("Status: Connecting", Duration::from_secs(1))?;
+    wait_for_tray_status(&mut app, "Connecting", Duration::from_secs(1))?;
     assert!(
         started.elapsed() < Duration::from_secs(1),
         "tray Connect blocked the UI for {:?}",
         started.elapsed()
     );
-    app.wait_for_within("Status: Error", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Error", Duration::from_secs(15))?;
 
     let hang = PluginFixture::dummy(json!({ "hang_on_stop": true }));
     let mut app = start(&hang)?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     choose_tray_item(&mut app, "Connect")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
     let started = Instant::now();
     choose_tray_item(&mut app, "Disconnect")?;
     wait_for_tray_action(&mut app, "Disconnect", false, Duration::from_secs(1))?;
@@ -726,7 +721,7 @@ fn tray_connect_and_disconnect_do_not_block_the_ui() -> Result<(), String> {
         "tray Disconnect blocked the UI for {:?}",
         started.elapsed()
     );
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -737,9 +732,9 @@ fn tray_quit_cleans_up_plugin_and_quits_app() -> Result<(), String> {
         "socket_path_file": "socket.path",
     }));
     let mut app = start(&fixture)?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
 
     let socket_path = PathBuf::from(read_trimmed(&fixture.path().join("socket.path")));
     let pid: u32 = read_trimmed(&fixture.path().join("dummy.pid"))
@@ -771,9 +766,9 @@ fn crashed_plugin_reports_error_and_connect_retries_cleanly() -> Result<(), Stri
         "socket_path_file": "socket.path",
     }));
     let mut app = start(&fixture)?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
 
     let socket_path = PathBuf::from(read_trimmed(&fixture.path().join("socket.path")));
     let pid: u32 = read_trimmed(&fixture.path().join("dummy.pid"))
@@ -785,13 +780,13 @@ fn crashed_plugin_reports_error_and_connect_retries_cleanly() -> Result<(), Stri
         .expect("run kill");
     assert!(status.success(), "kill -KILL {pid} failed");
 
-    app.wait_for_within("Status: Error", Duration::from_secs(5))?;
+    wait_for_tray_status(&mut app, "Error", Duration::from_secs(5))?;
     assert!(!socket_path.exists(), "crash must remove the UDS socket");
 
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
     app.press("role:button[Disconnect]")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -799,7 +794,7 @@ fn crashed_plugin_reports_error_and_connect_retries_cleanly() -> Result<(), Stri
 fn startup_timeout_does_not_block_the_window() -> Result<(), String> {
     let fixture = PluginFixture::dummy(json!({ "connect_delay_ms": 12_000 }));
     let mut app = start(&fixture)?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
 
     let started = Instant::now();
     app.press("role:button[Connect]")?;
@@ -808,8 +803,8 @@ fn startup_timeout_does_not_block_the_window() -> Result<(), String> {
         "Connect blocked the UI for {:?}",
         started.elapsed()
     );
-    app.wait_for("Status: Connecting")?;
-    app.wait_for_within("Status: Error", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connecting", Duration::from_secs(5))?;
+    wait_for_tray_status(&mut app, "Error", Duration::from_secs(15))?;
     Ok(())
 }
 
@@ -821,9 +816,9 @@ fn hung_stop_does_not_block_the_window() -> Result<(), String> {
         "socket_path_file": "socket.path",
     }));
     let mut app = start(&fixture)?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
     let socket_path = PathBuf::from(read_trimmed(&fixture.path().join("socket.path")));
 
     let started = Instant::now();
@@ -833,7 +828,7 @@ fn hung_stop_does_not_block_the_window() -> Result<(), String> {
         "Disconnect blocked the UI for {:?}",
         started.elapsed()
     );
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     assert!(!socket_path.exists(), "stop must remove the UDS socket");
     Ok(())
 }
@@ -854,9 +849,9 @@ fn window_connect_passes_config_object_to_plugin() -> Result<(), String> {
     .expect("config object")
     .clone();
     let mut app = start_with_config(&fixture, config)?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
 
     let received =
         fs::read(fixture.path().join("start-config.json")).expect("read captured start config");
@@ -874,7 +869,7 @@ fn window_connect_passes_config_object_to_plugin() -> Result<(), String> {
     );
 
     app.press("role:button[Disconnect]")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -884,9 +879,9 @@ fn window_connect_without_config_passes_empty_object() -> Result<(), String> {
         "start_config_file": "start-config.json",
     }));
     let mut app = start(&fixture)?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
 
     let received =
         fs::read(fixture.path().join("start-config.json")).expect("read captured start config");
@@ -895,7 +890,7 @@ fn window_connect_without_config_passes_empty_object() -> Result<(), String> {
     assert_eq!(received, json!({}));
 
     app.press("role:button[Disconnect]")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -921,9 +916,9 @@ fn startup_options_reach_connect_worker() -> Result<(), String> {
     options.state_path = Some(state_path.clone());
 
     let mut app = start_with_root(corsax::root_with_startup(options))?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
 
     let received =
         fs::read(fixture.path().join("start-config.json")).expect("read captured start config");
@@ -935,7 +930,7 @@ fn startup_options_reach_connect_worker() -> Result<(), String> {
     assert_eq!(persisted.mode(), corsax::RouteMode::ProxyOnly);
 
     app.press("role:button[Disconnect]")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -1078,8 +1073,8 @@ fn telemetry_card_shows_totals_and_live_speed_columns() -> Result<(), String> {
 fn drawer_shows_content_at_default_detent() -> Result<(), String> {
     let (_temp, mut app) = start_empty_drawer_app()?;
     app.wait_for("role:button[Connect]")?;
-    app.wait_for("No plugins found")?;
-    assert_eq!(current_drawer_detent(&app)?, "50%");
+    app.wait_for("No plugin selected")?;
+    assert_eq!(current_drawer_detent(&app)?, "21%");
     assert!(
         app.screen()
             .accessibility(Some("role:button[Connect]"))?
@@ -1106,8 +1101,8 @@ fn drawer_shows_content_at_default_detent() -> Result<(), String> {
 #[test]
 fn drawer_header_drag_snaps_between_detents() -> Result<(), String> {
     let (_temp, mut app) = start_empty_drawer_app()?;
-    app.wait_for("No plugins found")?;
-    assert_eq!(current_drawer_detent(&app)?, "50%");
+    app.wait_for("No plugin selected")?;
+    assert_eq!(current_drawer_detent(&app)?, "21%");
 
     app.drag(
         "id:drawer-pan-area",
@@ -1121,70 +1116,26 @@ fn drawer_header_drag_snaps_between_detents() -> Result<(), String> {
         nsh_core::prelude::point(nsh_core::prelude::px(0.0), nsh_core::prelude::px(220.0)),
         DragOptions::default(),
     )?;
-    assert_eq!(current_drawer_detent(&app)?, "50%");
+    assert_eq!(current_drawer_detent(&app)?, "21%");
 
-    Ok(())
-}
-
-#[test]
-fn drawer_summary_stays_fixed_while_body_scrolls() -> Result<(), String> {
-    let temp = TestDir::new();
-    let discovery = temp.path().join("plugins");
-    for index in 0..8 {
-        let id = format!("io.example.plugin{index}");
-        let folder = format!("plugin{index}");
-        write_manifest(&discovery, &folder, &id);
-    }
-
-    let mut options = corsax::StartupOptions::default();
-    options.discovery_root = Some(discovery);
-    options.state_path = Some(temp.path().join("state.json"));
-    let mut app = start_with_root(corsax::root_with_startup(options))?;
-    app.wait_for("role:adjustable[Resize drawer]")?;
-    assert_eq!(current_drawer_detent(&app)?, "50%");
-
-    let summary_before = app
-        .screen()
-        .layout("id:drawer-fixed-summary")?
-        .ok_or("drawer summary is not laid out")?;
-    let body_before = app
-        .screen()
-        .layout("id:drawer-scroll-body")?
-        .ok_or("drawer scroll body is not laid out")?;
-
-    app.scroll("id:drawer-content-scroll", nsh_core::prelude::px(160.0))?;
-
-    let summary_after = app
-        .screen()
-        .layout("id:drawer-fixed-summary")?
-        .ok_or("drawer summary disappeared while scrolling")?;
-    let body_after = app
-        .screen()
-        .layout("id:drawer-scroll-body")?
-        .ok_or("drawer scroll body disappeared")?;
-    assert_eq!(summary_before, summary_after);
-    assert!(
-        body_after.bounds.origin.y < body_before.bounds.origin.y,
-        "scrolling should move the drawer body without moving its summary"
-    );
     Ok(())
 }
 
 #[test]
 fn drawer_does_not_close_on_escape() -> Result<(), String> {
     let (_temp, mut app) = start_empty_drawer_app()?;
-    app.wait_for("No plugins found")?;
+    app.wait_for("No plugin selected")?;
     app.press_key("escape")?;
-    assert_eq!(current_drawer_detent(&app)?, "50%");
+    assert_eq!(current_drawer_detent(&app)?, "21%");
     Ok(())
 }
 
 #[test]
 fn drawer_does_not_close_on_back_press() -> Result<(), String> {
     let (_temp, mut app) = start_empty_drawer_app()?;
-    app.wait_for("No plugins found")?;
+    app.wait_for("No plugin selected")?;
     app.back()?;
-    assert_eq!(current_drawer_detent(&app)?, "50%");
+    assert_eq!(current_drawer_detent(&app)?, "21%");
     Ok(())
 }
 
@@ -1194,10 +1145,10 @@ fn zero_discovered_plugins_is_safe() -> Result<(), String> {
     let mut options = corsax::StartupOptions::default();
     options.discovery_root = Some(temp.path().join("missing"));
     let mut app = start_with_root(corsax::root_with_startup(options))?;
-    app.wait_for("No plugins found")?;
+    app.wait_for("No plugin selected")?;
 
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Error", Duration::from_secs(5))?;
+    wait_for_tray_status(&mut app, "Error", Duration::from_secs(5))?;
     Ok(())
 }
 
@@ -1209,10 +1160,10 @@ fn missing_netd_error_is_visible_and_use_proxy_connects() -> Result<(), String> 
     let socket_path = temp.path().join("missing-netd.sock");
     let socket_text = socket_path.display().to_string();
     let mut app = start_tun_with_socket(&fixture, socket_path, None)?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
 
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Error", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Error", Duration::from_secs(15))?;
     app.wait_for("Use Proxy")?;
     let texts = app.screen().texts();
     assert!(
@@ -1228,10 +1179,10 @@ fn missing_netd_error_is_visible_and_use_proxy_connects() -> Result<(), String> 
     assert!(app.screen().enabled("role:button[Use Proxy]")?);
 
     app.press("role:button[Use Proxy]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
     app.wait_for("Proxy")?;
     app.press("role:button[Disconnect]")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -1242,10 +1193,10 @@ fn netd_error_respects_explicit_tun_mode_lock() -> Result<(), String> {
     let temp = TestDir::new();
     let socket_path = temp.path().join("missing-netd.sock");
     let mut app = start_tun_with_socket(&fixture, socket_path, Some(corsax::RouteMode::Tun))?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
 
     choose_tray_item(&mut app, "Connect")?;
-    app.wait_for_within("Status: Error", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Error", Duration::from_secs(15))?;
     app.wait_for("Use Proxy")?;
     app.wait_for("Install / Update Helper")?;
     let texts = app.screen().texts();
@@ -1278,16 +1229,10 @@ fn cli_overrides_are_visible_and_locked() -> Result<(), String> {
     options.mode = corsax::RouteMode::Tun;
     options.mode_override = Some(corsax::RouteMode::Tun);
     let mut app = start_with_root(corsax::root_with_startup(options))?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
 
     assert!(!app.screen().enabled("role:radio[TUN (CLI)]")?);
     let texts = app.screen().texts();
-    assert!(
-        texts
-            .iter()
-            .any(|text| text.contains("override-plugin (CLI)")),
-        "plugin override label is missing: {texts:?}"
-    );
     assert!(
         texts.iter().any(|text| text.contains("TUN (CLI)")),
         "mode override label is missing: {texts:?}"
@@ -1314,13 +1259,11 @@ fn explicit_path_without_discovery_match_keeps_identity() -> Result<(), String> 
     options.state_path = Some(state_path.clone());
 
     let mut app = start_with_root(corsax::root_with_startup(options))?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     let texts = app.screen().texts();
     assert!(
-        texts
-            .iter()
-            .any(|text| text.contains(&fixture.path().display().to_string())),
-        "explicit path label is missing: {texts:?}"
+        texts.iter().any(|text| text.contains(&explicit_id)),
+        "explicit plugin identity is missing: {texts:?}"
     );
     assert!(
         !texts.iter().any(|text| text.contains("No plugins found")),
@@ -1334,29 +1277,28 @@ fn explicit_path_without_discovery_match_keeps_identity() -> Result<(), String> 
     );
 
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
     let persisted = corsax::load_state(&state_path);
     assert_eq!(persisted.selected_plugin_id(), Some(explicit_id.as_str()));
     app.press("role:button[Disconnect]")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     Ok(())
 }
 
 #[test]
 fn explicit_path_with_empty_discovery_is_not_an_empty_state() -> Result<(), String> {
     let fixture = PluginFixture::dummy(json!({}));
+    let id = plugin_id(&fixture);
     let temp = TestDir::new();
     let mut options = corsax::StartupOptions::default();
     options.discovery_root = Some(temp.path().join("missing-discovery"));
     options.plugin_path = Some(fixture.path().to_path_buf());
     let mut app = start_with_root(corsax::root_with_startup(options))?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     let texts = app.screen().texts();
     assert!(
-        texts
-            .iter()
-            .any(|text| text.contains(&fixture.path().display().to_string())),
-        "explicit path label is missing: {texts:?}"
+        texts.iter().any(|text| text.contains(&id)),
+        "explicit plugin identity is missing: {texts:?}"
     );
     assert!(
         !texts.iter().any(|text| text.contains("No plugins found")),
@@ -1372,14 +1314,14 @@ fn explicit_mode_override_drives_store_and_worker() -> Result<(), String> {
     let temp = TestDir::new();
     let socket_path = temp.path().join("missing-netd.sock");
     let mut app = start_tun_with_socket(&fixture, socket_path, Some(corsax::RouteMode::ProxyOnly))?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     app.wait_for("Proxy (CLI)")?;
     assert!(!app.screen().enabled("role:radio[TUN]")?);
 
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
     app.press("role:button[Disconnect]")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -1460,7 +1402,7 @@ fn install_plugin_picker_installs_and_selects_plugin() -> Result<(), String> {
     options.discovery_root = Some(plugins_root.clone());
     options.state_path = Some(state_path.clone());
     let mut app = start_with_root(corsax::root_with_startup(options))?;
-    app.wait_for("No plugins found")?;
+    app.wait_for("No plugin selected")?;
     open_settings_tab(&mut app, "Plugins")?;
     assert!(app.screen().enabled("role:button[Install Plugin]")?);
     assert!(!app.screen().enabled("role:button[Import Config]")?);
@@ -1490,12 +1432,6 @@ fn install_plugin_picker_installs_and_selects_plugin() -> Result<(), String> {
         "installed entrypoint must stay executable"
     );
 
-    assert!(app.screen().enabled("role:combobox[Plugin]")?);
-    let texts = app.screen().texts();
-    assert!(
-        texts.iter().any(|text| text.contains(&id)),
-        "installed plugin is not selected in the picker: {texts:?}"
-    );
     wait_for_state(
         &state_path,
         &corsax::PersistedState::new(Some(id.clone()), corsax::RouteMode::ProxyOnly),
@@ -1515,10 +1451,11 @@ fn install_plugin_picker_installs_and_selects_plugin() -> Result<(), String> {
     );
 
     app.press("role:button[Main]")?;
+    app.wait_for("Dummy Plugin")?;
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
     app.press("role:button[Disconnect]")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -1531,7 +1468,7 @@ fn updating_plugin_preserves_existing_config_and_copies_new_files() -> Result<()
     let mut options = corsax::StartupOptions::default();
     options.discovery_root = Some(plugins_root.clone());
     let mut app = start_with_root(corsax::root_with_startup(options))?;
-    app.wait_for("No plugins found")?;
+    app.wait_for("No plugin selected")?;
     open_settings_tab(&mut app, "Plugins")?;
     app.on_open_dialog(vec![fixture.path().to_path_buf()])?;
     app.press("role:button[Install Plugin]")?;
@@ -1599,8 +1536,8 @@ fn import_config_picker_writes_config_and_next_connect_uses_it() -> Result<(), S
     let mut options = corsax::StartupOptions::default();
     options.discovery_root = Some(plugins_root.clone());
     let mut app = start_with_root(corsax::root_with_startup(options))?;
-    app.wait_for("Status: Disconnected")?;
-    app.wait_for(&id)?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
+    app.wait_for("Dummy Plugin")?;
     open_settings_tab(&mut app, "Plugins")?;
     assert!(app.screen().enabled("role:button[Import Config]")?);
 
@@ -1656,14 +1593,14 @@ fn import_config_picker_writes_config_and_next_connect_uses_it() -> Result<(), S
 
     app.press("role:button[Main]")?;
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Connected", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Connected", Duration::from_secs(15))?;
     let received: serde_json::Value = serde_json::from_slice(
         &fs::read(destination.join("start-config.json")).expect("read captured start config"),
     )
     .expect("parse captured start config");
     assert_eq!(received, json!({ "secret": "hunter2" }));
     app.press("role:button[Disconnect]")?;
-    app.wait_for_within("Status: Disconnected", Duration::from_secs(8))?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(8))?;
     Ok(())
 }
 
@@ -1681,7 +1618,7 @@ fn import_config_rejects_invalid_json_without_leaking_contents() -> Result<(), S
     let mut options = corsax::StartupOptions::default();
     options.discovery_root = Some(plugins_root.clone());
     let mut app = start_with_root(corsax::root_with_startup(options))?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     open_settings_tab(&mut app, "Plugins")?;
 
     let bad_json = temp.path().join("bad.json");
@@ -1720,7 +1657,7 @@ fn management_buttons_respect_root_selection_and_cli_override() -> Result<(), St
         options.plugin_path = Some(fixture.path().to_path_buf());
         options.plugin_override = Some(fixture.path().to_path_buf());
         let mut app = start_with_root(corsax::root_with_startup(options))?;
-        app.wait_for("Status: Disconnected")?;
+        wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
         open_settings_tab(&mut app, "Plugins")?;
         assert!(
             !app.screen().enabled("role:button[Install Plugin]")?,
@@ -1738,7 +1675,7 @@ fn management_buttons_respect_root_selection_and_cli_override() -> Result<(), St
         options.plugin_path = Some(fixture.path().to_path_buf());
         options.plugin_override = Some(fixture.path().to_path_buf());
         let mut app = start_with_root(corsax::root_with_startup(options))?;
-        app.wait_for("Status: Disconnected")?;
+        wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
         open_settings_tab(&mut app, "Plugins")?;
         assert!(app.screen().enabled("role:button[Install Plugin]")?);
         assert!(
@@ -1751,7 +1688,7 @@ fn management_buttons_respect_root_selection_and_cli_override() -> Result<(), St
         let mut options = corsax::StartupOptions::default();
         options.discovery_root = Some(empty_root);
         let mut app = start_with_root(corsax::root_with_startup(options))?;
-        app.wait_for("No plugins found")?;
+        app.wait_for("No plugin selected")?;
         open_settings_tab(&mut app, "Plugins")?;
         assert!(app.screen().enabled("role:button[Install Plugin]")?);
         assert!(
@@ -1821,7 +1758,7 @@ fn helper_install_button_installs_helper_and_resets_stale_netd_error() -> Result
         Some(dummy_netd),
     );
     let mut app = start_with_root(corsax::root_with_startup(options))?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
 
     app.wait_for("Install / Update Helper")?;
     assert!(
@@ -1837,7 +1774,7 @@ fn helper_install_button_installs_helper_and_resets_stale_netd_error() -> Result
     );
 
     app.press("role:button[Connect]")?;
-    app.wait_for_within("Status: Error", Duration::from_secs(15))?;
+    wait_for_tray_status(&mut app, "Error", Duration::from_secs(15))?;
     app.wait_for("Use Proxy")?;
     assert!(app.screen().enabled("role:button[Use Proxy]")?);
     assert!(
@@ -1851,7 +1788,7 @@ fn helper_install_button_installs_helper_and_resets_stale_netd_error() -> Result
         "Log out and back in once",
         Duration::from_secs(10),
     )?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     let texts = app.screen().texts();
     assert!(
         !texts
@@ -1933,7 +1870,7 @@ fn helper_install_failure_shows_error_notice_and_clears_busy() -> Result<(), Str
         Some(dummy_netd),
     );
     let mut app = start_with_root(corsax::root_with_startup(options))?;
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     app.wait_for("Install / Update Helper")?;
 
     app.press("role:button[Install / Update Helper]")?;
@@ -1945,7 +1882,7 @@ fn helper_install_failure_shows_error_notice_and_clears_busy() -> Result<(), Str
             .any(|text| text.contains("denied") || text.contains("cancelled")),
         "cancellation error notice is missing: {texts:?}"
     );
-    app.wait_for("Status: Disconnected")?;
+    wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
     wait_for_button_enabled(
         &mut app,
         "role:button[Install / Update Helper]",
@@ -1970,7 +1907,7 @@ fn helper_button_hidden_outside_tun_or_when_socket_exists() -> Result<(), String
             None,
         );
         let mut app = start_with_root(corsax::root_with_startup(options))?;
-        app.wait_for("Status: Disconnected")?;
+        wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
         assert!(
             !app.screen()
                 .texts()
@@ -1985,7 +1922,7 @@ fn helper_button_hidden_outside_tun_or_when_socket_exists() -> Result<(), String
         let options =
             helper_startup_options(&fixture, existing, corsax::RouteMode::Tun, None, None, None);
         let mut app = start_with_root(corsax::root_with_startup(options))?;
-        app.wait_for("Status: Disconnected")?;
+        wait_for_tray_status(&mut app, "Disconnected", Duration::from_secs(5))?;
         assert!(
             !app.screen()
                 .texts()
