@@ -11,6 +11,7 @@ use crate::atomic_file::{write_atomic, write_atomic_with_mode};
 use crate::mode::RouteMode;
 use crate::paths::CorsaxPaths;
 use crate::state::PersistedState;
+use crate::theme::{AppearancePreference, ThemePreference};
 
 /// What closing the main window does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -64,6 +65,12 @@ impl<'de> Deserialize<'de> for CloseBehavior {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Built-in UI theme preset; unknown values fall back to Gruvbox.
+    #[serde(default)]
+    pub theme: ThemePreference,
+    /// Light or dark appearance for the selected theme.
+    #[serde(default)]
+    pub appearance: AppearancePreference,
     /// Start hidden in the tray instead of opening the window.
     pub start_minimized: bool,
     /// Connect automatically once startup finishes.

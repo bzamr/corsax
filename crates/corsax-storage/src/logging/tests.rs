@@ -31,6 +31,19 @@ impl Drop for TestDir {
     }
 }
 
+#[test]
+fn revision_tracks_ring_changes_only() {
+    let temp = TestDir::new();
+    let service = LogService::new(temp.0.join("logs"), false);
+    assert_eq!(service.revision(), 0);
+    service.log_host(LogLevel::Info, "first");
+    assert_eq!(service.revision(), 1);
+    assert_eq!(service.entries().len(), 1);
+    service.clear();
+    assert_eq!(service.revision(), 2);
+    assert!(service.entries().is_empty());
+}
+
 fn entry(index: usize) -> LogEntry {
     LogEntry::new(LogSource::Host, LogLevel::Info, format!("message-{index}"))
 }

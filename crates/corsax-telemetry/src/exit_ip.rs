@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-/// Sensible default endpoint returning the client IP as plain text.
-pub const DEFAULT_IP_ENDPOINT: &str = "https://api.ipify.org";
+/// Default endpoint returning the Cloudflare `trace` (`ip=` / `loc=`) text.
+pub const DEFAULT_IP_ENDPOINT: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 /// Default per-request timeout; keeps the UI responsive on network failures.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Upper bound on an exit-IP response body.
@@ -50,6 +50,15 @@ impl fmt::Display for ExitIpError {
 
 impl std::error::Error for ExitIpError {}
 
+/// Resolved exit IP and optional country code reported by the endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitIp {
+    /// The public exit address.
+    pub ip: IpAddr,
+    /// Two-letter country code when the endpoint reports one.
+    pub country_code: Option<String>,
+}
+
 /// Display state for the last exit IP lookup.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum ExitIpState {
@@ -59,7 +68,7 @@ pub enum ExitIpState {
     /// A lookup is currently in flight.
     Loading,
     /// The last lookup succeeded.
-    Available(IpAddr),
+    Available(ExitIp),
     /// The last lookup failed or the backend is offline.
     Offline(ExitIpError),
 }
@@ -67,9 +76,9 @@ pub enum ExitIpState {
 impl ExitIpState {
     /// Returns the resolved IP address when available.
     #[must_use]
-    pub const fn ip(&self) -> Option<IpAddr> {
+    pub fn ip(&self) -> Option<IpAddr> {
         match self {
-            Self::Available(ip) => Some(*ip),
+            Self::Available(exit) => Some(exit.ip),
             _ => None,
         }
     }
@@ -80,16 +89,20 @@ impl ExitIpState {
         match self {
             Self::Unknown => "Unknown".to_owned(),
             Self::Loading => "Checking…".to_owned(),
-            Self::Available(ip) => ip.to_string(),
+            Self::Available(exit) => match &exit.country_code {
+                Some(code) => format!("{} {code}", exit.ip),
+                None => exit.ip.to_string(),
+            },
             Self::Offline(ExitIpError::Timeout) => "Timeout".to_owned(),
             Self::Offline(_) => "Offline".to_owned(),
         }
     }
 }
 
-/// Parses a plain-text or simple JSON exit IP response.
+/// Parses a plain-text, Cloudflare trace, or simple JSON exit IP response.
 ///
-/// Plain text is trimmed and parsed directly. Simple JSON objects may carry the
+/// Plain text is trimmed and parsed directly. Cloudflare `trace` bodies are
+/// key/value lines (`ip=…`, `loc=US`). Simple JSON objects may carry the
 /// address under `ip`, `origin`, `query`, or `address`; a comma-separated
 /// `origin` uses its first address. HTML errors and malformed bodies are
 /// rejected as [`ExitIpError::InvalidResponse`].
@@ -98,13 +111,19 @@ impl ExitIpState {
 ///
 /// Returns [`ExitIpError::InvalidResponse`] when the response does not contain
 /// a valid IPv4 or IPv6 address.
-pub fn parse_exit_ip(body: &str) -> Result<IpAddr, ExitIpError> {
+pub fn parse_exit_ip(body: &str) -> Result<ExitIp, ExitIpError> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return Err(ExitIpError::InvalidResponse);
     }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(ip);
+        return Ok(ExitIp {
+            ip,
+            country_code: None,
+        });
+    }
+    if let Some(result) = parse_trace_exit_ip(trimmed) {
+        return result;
     }
     let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
         return Err(ExitIpError::InvalidResponse);
@@ -118,9 +137,44 @@ pub fn parse_exit_ip(body: &str) -> Result<IpAddr, ExitIpError> {
     };
     let candidate = candidate.ok_or(ExitIpError::InvalidResponse)?.trim();
     let first = candidate.split(',').next().unwrap_or(candidate).trim();
-    first
+    let ip = first
         .parse::<IpAddr>()
-        .map_err(|_| ExitIpError::InvalidResponse)
+        .map_err(|_| ExitIpError::InvalidResponse)?;
+    Ok(ExitIp {
+        ip,
+        country_code: None,
+    })
+}
+
+fn parse_trace_exit_ip(body: &str) -> Option<Result<ExitIp, ExitIpError>> {
+    let mut ip = None;
+    let mut country = None;
+    for line in body.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "ip" => ip = Some(value.trim()),
+            "loc" => country = Some(value.trim()),
+            _ => {}
+        }
+    }
+    let ip = ip?;
+    let Ok(ip) = ip.parse::<IpAddr>() else {
+        return Some(Err(ExitIpError::InvalidResponse));
+    };
+    Some(Ok(ExitIp {
+        ip,
+        country_code: normalize_country_code(country),
+    }))
+}
+
+fn normalize_country_code(value: Option<&str>) -> Option<String> {
+    let value = value?.trim();
+    let valid = value.len() == 2
+        && value.bytes().all(|byte| byte.is_ascii_alphabetic())
+        && !value.eq_ignore_ascii_case("XX");
+    valid.then(|| value.to_ascii_uppercase())
 }
 
 /// Performs a one-shot exit IP lookup with the default timeout.
@@ -132,7 +186,7 @@ pub fn parse_exit_ip(body: &str) -> Result<IpAddr, ExitIpError> {
 ///
 /// Returns a clean [`ExitIpError`] on timeout, transport failure, HTTP error,
 /// invalid endpoint, or an unparseable response.
-pub fn lookup_exit_ip(endpoint: &str, proxy: Option<SocketAddr>) -> Result<IpAddr, ExitIpError> {
+pub fn lookup_exit_ip(endpoint: &str, proxy: Option<SocketAddr>) -> Result<ExitIp, ExitIpError> {
     lookup_exit_ip_with_timeout(endpoint, proxy, DEFAULT_TIMEOUT)
 }
 
@@ -145,7 +199,7 @@ pub fn lookup_exit_ip_with_timeout(
     endpoint: &str,
     proxy: Option<SocketAddr>,
     timeout: Duration,
-) -> Result<IpAddr, ExitIpError> {
+) -> Result<ExitIp, ExitIpError> {
     let endpoint = endpoint.trim();
     let valid_scheme = endpoint.split_once("://").is_some_and(|(scheme, _)| {
         matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")

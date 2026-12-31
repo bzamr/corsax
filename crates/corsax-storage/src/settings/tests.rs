@@ -46,6 +46,8 @@ fn defaults_match_the_documented_preferences() {
     assert_eq!(settings.ping_target, None);
     assert_eq!(settings.ip_endpoint, None);
     assert!(!settings.disk_logging);
+    assert_eq!(settings.theme, ThemePreference::Gruvbox);
+    assert_eq!(settings.appearance, AppearancePreference::Dark);
     assert_eq!(settings.last_selected_plugin, None);
     assert_eq!(settings.selected_plugin(), None);
     assert_eq!(settings.active_mode(), RouteMode::ProxyOnly);
@@ -54,6 +56,8 @@ fn defaults_match_the_documented_preferences() {
     assert_eq!(value["close_behavior"], "hide_to_tray");
     assert_eq!(value["default_mode"], "proxy");
     assert_eq!(value["start_minimized"], false);
+    assert_eq!(value["theme"], "gruvbox");
+    assert_eq!(value["appearance"], "dark");
 }
 
 #[test]
@@ -280,6 +284,8 @@ fn json_shape_without_legacy_fields_uses_new_names() {
             "ping_target": null,
             "ip_endpoint": null,
             "disk_logging": false,
+            "theme": "gruvbox",
+            "appearance": "dark",
             "last_selected_plugin": "io.example.vpn"
         })
     );
