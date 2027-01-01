@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.18.0](https://github.com/bzamr/corsax/compare/3d0cb13f0a713033d2d9e280c58c3e966adff6f7..v0.18.0) - 2027-01-01
+#### Features
+- (**locations**) add plugin location selector (#27) - ([3d0cb13](https://github.com/bzamr/corsax/commit/3d0cb13f0a713033d2d9e280c58c3e966adff6f7)) - Amirreza
+
+- - -
+
 ## [v0.17.0](https://github.com/bzamr/corsax/compare/e2f2520af63ed9fdafd43ba300decc342e105d3f..v0.17.0) - 2027-01-01
 #### Features
 - (**settings**) add plugin settings and actions (#26) - ([e2f2520](https://github.com/bzamr/corsax/commit/e2f2520af63ed9fdafd43ba300decc342e105d3f)) - Amirreza
