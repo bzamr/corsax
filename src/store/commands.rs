@@ -160,6 +160,28 @@ impl AppStore {
         }
     }
 
+    /// Explicitly reconnects after a settings save without racing the worker.
+    pub(crate) fn request_reconnect(self) {
+        if self.quitting.get_untracked()
+            || !matches!(
+                self.status.get_untracked(),
+                ConnectionStatus::Connected | ConnectionStatus::Connecting
+            )
+        {
+            return;
+        }
+        self.clear_notice();
+        self.disconnect_requested.set(true);
+        self.busy.set(true);
+        if let Err(error) = self.send_command(Command::Disconnect) {
+            self.report_send_error(error);
+            return;
+        }
+        if let Err(error) = self.send_command(Command::Connect) {
+            self.report_send_error(error);
+        }
+    }
+
     /// Requests quit and returns true when the worker is already gone and the
     /// UI can quit immediately.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]

@@ -150,9 +150,10 @@ Optional v1 fields (all may be omitted; the Host accepts results with none of th
 - `has_ui_schema`: boolean advertising that `get_schemas` returns a non-null
   `ui_schema`; omitted is treated as false.
 - `actions`: array of action descriptor objects supported by the plugin. Each
-  descriptor has a required string `id` (used as `action_id` in `invoke_action`) and
-  an optional human-readable `label`; unknown fields are ignored. Omitted means the
-  plugin has no actions.
+  descriptor has a required string `id` (used as `action_id` in `invoke_action`),
+  an optional human-readable `label`, and an optional `confirm` prompt for a
+  destructive action; unknown fields are ignored. Omitted means the plugin has
+  no actions.
 
 ### `get_schemas`
 

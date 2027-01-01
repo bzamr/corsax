@@ -10,10 +10,11 @@
 //! - `getters` — derived labels, disabled/visible predicates
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use nsh_core::prelude::*;
 
-use crate::connection::{ConnectionStatus, WorkerHandle, WorkerOptions};
+use crate::connection::{ConnectionStatus, PluginSettingsEvent, WorkerHandle, WorkerOptions};
 use crate::discovery::DiscoveredPlugin;
 use crate::netd::NetdConnectionError;
 use corsax_storage::mode::RouteMode;
@@ -25,11 +26,13 @@ mod events;
 mod getters;
 mod logs;
 mod management;
+mod plugin_settings;
 mod selection;
 mod settings;
 mod telemetry;
 mod window;
 
+pub(crate) use plugin_settings::PluginSettingsContext;
 pub(crate) use selection::normalize_plugin_selection;
 pub(crate) use telemetry::TelemetryRuntime;
 
@@ -73,6 +76,7 @@ pub(crate) struct AppStore {
     discovery_root: Stored<Option<PathBuf>>,
     notice: Signal<Option<SharedString>>,
     notice_is_error: Signal<bool>,
+    plugin_settings_events: Signal<Vec<PluginSettingsEvent>>,
     management_busy: Signal<bool>,
     helper_busy: Signal<bool>,
     netd_available: Signal<bool>,
@@ -196,6 +200,7 @@ impl AppStore {
             discovery_root: stored(seed.discovery_root),
             notice: signal(None),
             notice_is_error: signal(false),
+            plugin_settings_events: signal(Vec::new()),
             management_busy: signal(false),
             helper_busy: signal(false),
             netd_available: signal(netd_available),
@@ -216,5 +221,16 @@ impl AppStore {
             window_ref: stored(None),
             worker: stored(seed.worker),
         }
+    }
+}
+
+pub(crate) fn app_secret_store() -> Arc<dyn corsax_storage::secret_store::SecretStore> {
+    #[cfg(target_os = "linux")]
+    {
+        Arc::new(corsax_storage::secret_store::KeyringSecretStore::new())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Arc::new(corsax_storage::secret_store::MemorySecretStore::new())
     }
 }

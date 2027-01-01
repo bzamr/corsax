@@ -107,7 +107,9 @@ fn status_event_preserves_netd_connection_kind() {
             assert_eq!(structured.kind, std::io::ErrorKind::NotFound);
             assert!(structured.is_unavailable());
         }
-        WorkerEvent::QuitComplete => panic!("expected an error status"),
+        WorkerEvent::QuitComplete | WorkerEvent::PluginSettings(_) => {
+            panic!("expected an error status")
+        }
     }
 }
 

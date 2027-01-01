@@ -108,7 +108,9 @@ fn wait_for_error_detail(worker: &WorkerHandle) -> String {
     );
     match event {
         WorkerEvent::Status { detail, .. } => detail.unwrap_or_default(),
-        WorkerEvent::QuitComplete => panic!("expected an error status"),
+        WorkerEvent::QuitComplete | WorkerEvent::PluginSettings(_) => {
+            panic!("expected an error status")
+        }
     }
 }
 
@@ -1283,7 +1285,9 @@ mod tun_worker_tests {
         );
         let detail = match event {
             WorkerEvent::Status { detail, .. } => detail.unwrap_or_default(),
-            WorkerEvent::QuitComplete => panic!("expected status error"),
+            WorkerEvent::QuitComplete | WorkerEvent::PluginSettings(_) => {
+                panic!("expected status error")
+            }
         };
         assert!(detail.contains("corsax-netd"), "{detail}");
         assert!(detail.contains("another tunnel session"), "{detail}");
@@ -1302,4 +1306,68 @@ mod tun_worker_tests {
 
         quit_worker(&mut worker);
     }
+}
+
+#[test]
+fn settings_commands_route_metadata_and_action_results() {
+    let fixture = PluginFixture::dummy(json!({}));
+    let plugin_path = fixture.path().to_path_buf();
+    let mut worker = spawn_worker(Some(plugin_path.clone()), Some(serde_json::Map::new()));
+    worker
+        .send(Command::PluginMetadata {
+            request_id: 7001,
+            plugin_path: plugin_path.clone(),
+        })
+        .expect("send metadata command");
+    let event = wait_for_event(
+        &worker,
+        |event| {
+            matches!(
+                event,
+                WorkerEvent::PluginSettings(connection::PluginSettingsEvent::Metadata {
+                    request_id: 7001,
+                    ..
+                })
+            )
+        },
+        Duration::from_secs(15),
+    );
+    match event {
+        WorkerEvent::PluginSettings(connection::PluginSettingsEvent::Metadata {
+            result, ..
+        }) => {
+            let metadata = result.expect("metadata result");
+            assert_eq!(metadata.hello.id, plugin_id(&fixture));
+            assert!(metadata.schemas.config_schema.is_none());
+        }
+        _ => panic!("expected metadata event"),
+    }
+
+    worker
+        .send(Command::PluginAction {
+            request_id: 7002,
+            plugin_path,
+            params: Default::default(),
+        })
+        .expect("send action command");
+    let event = wait_for_event(
+        &worker,
+        |event| {
+            matches!(
+                event,
+                WorkerEvent::PluginSettings(connection::PluginSettingsEvent::Action {
+                    request_id: 7002,
+                    ..
+                })
+            )
+        },
+        Duration::from_secs(15),
+    );
+    match event {
+        WorkerEvent::PluginSettings(connection::PluginSettingsEvent::Action { result, .. }) => {
+            assert!(result.is_err(), "unsupported action should return an error");
+        }
+        _ => panic!("expected action event"),
+    }
+    quit_worker(&mut worker);
 }

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
 use crate::android::{AndroidPluginHost, AndroidVpnSession};
+use corsax_core::InvokeActionParams;
 #[cfg(all(unix, not(target_os = "android")))]
 use corsax_core::PluginHost;
 use serde_json::{Map, Value};
@@ -50,7 +51,7 @@ impl ConnectionStatus {
 }
 
 /// A command sent from the UI thread to the plugin worker.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Command {
     Connect,
     Disconnect,
@@ -60,17 +61,27 @@ pub(crate) enum Command {
     },
     SetMode(RouteMode),
     ClearPlugin,
+    PluginMetadata {
+        request_id: u64,
+        plugin_path: PathBuf,
+    },
+    PluginAction {
+        request_id: u64,
+        plugin_path: PathBuf,
+        params: InvokeActionParams,
+    },
     Quit,
 }
 
 /// A state or lifecycle event sent from the plugin worker to the UI thread.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum WorkerEvent {
     Status {
         status: ConnectionStatus,
         detail: Option<String>,
         netd_connection: Option<NetdConnectionError>,
     },
+    PluginSettings(PluginSettingsEvent),
     QuitComplete,
 }
 
@@ -286,8 +297,12 @@ mod monitor;
 mod platform;
 #[path = "connection/session.rs"]
 mod session;
+#[path = "connection/settings.rs"]
+pub(crate) mod settings;
 #[path = "connection/worker.rs"]
 mod worker;
+
+pub(crate) use settings::PluginSettingsEvent;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "connection/tests.rs"]

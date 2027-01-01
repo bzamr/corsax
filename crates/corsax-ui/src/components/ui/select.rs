@@ -106,12 +106,13 @@ impl SelectSize {
 pub fn select_field(
     items: impl Fn() -> Vec<SelectOption> + 'static,
     value: impl Fn() -> Option<SharedString> + 'static,
-    accessibility_label: &'static str,
+    accessibility_label: impl IntoReactive<SharedString>,
     disabled: impl Fn() -> bool + 'static,
     size: SelectSize,
     leading_icon: Option<IconName>,
     on_change: impl Fn(&Option<SharedString>) + 'static,
 ) -> impl IntoElement {
+    let accessibility_label = accessibility_label.into_reactive().map(Some);
     let metrics = size.metrics();
     let monospace = size.monospace();
     let items: Rc<dyn Fn() -> Vec<SelectOption>> = Rc::new(items);

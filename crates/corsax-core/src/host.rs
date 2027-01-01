@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use corsax_plugin_sdk::{LogLevel, Manifest, PluginState};
+use corsax_plugin_sdk::{HelloResult, LogLevel, Manifest, PluginState};
 
 use crate::error::HostError;
 use crate::manifest::load_plugin;
@@ -14,6 +14,7 @@ mod launch;
 mod process;
 mod rpc;
 mod runtime;
+mod settings;
 mod shared;
 mod shutdown;
 mod socket;
@@ -60,6 +61,7 @@ pub struct PluginHost {
     pub(in crate::host) shared: Arc<Shared>,
     pub(in crate::host) runtime: Option<Runtime>,
     pub(in crate::host) log_hook: Option<PluginLogHook>,
+    hello: Option<HelloResult>,
 }
 
 impl fmt::Debug for PluginHost {
@@ -94,6 +96,7 @@ impl PluginHost {
             shared: Arc::new(Shared::new()),
             runtime: None,
             log_hook: None,
+            hello: None,
         })
     }
 
@@ -136,6 +139,12 @@ impl PluginHost {
                 .expect("plugin child lock poisoned")
                 .id()
         })
+    }
+
+    /// Returns the validated handshake metadata from the latest launch.
+    #[must_use]
+    pub fn hello(&self) -> Option<HelloResult> {
+        self.hello.clone()
     }
 
     /// Returns the current Host-side lifecycle state.

@@ -53,7 +53,7 @@ impl AppStore {
                     &paths,
                     &plugin_id_for_remove,
                     delete_data,
-                    app_secret_store().as_ref(),
+                    super::super::app_secret_store().as_ref(),
                 )
             })
             .await;
@@ -172,14 +172,4 @@ impl AppStore {
             }
         });
     }
-}
-
-#[cfg(target_os = "linux")]
-fn app_secret_store() -> Box<dyn corsax_storage::secret_store::SecretStore> {
-    Box::new(corsax_storage::secret_store::KeyringSecretStore::new())
-}
-
-#[cfg(not(target_os = "linux"))]
-fn app_secret_store() -> Box<dyn corsax_storage::secret_store::SecretStore> {
-    Box::new(corsax_storage::secret_store::MemorySecretStore::new())
 }
