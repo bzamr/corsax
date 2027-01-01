@@ -133,6 +133,7 @@ fn hello_optional_fields_round_trip() {
         protocol_name: Some("Example Backend".to_owned()),
         has_config_schema: true,
         has_ui_schema: true,
+        has_locations: false,
         actions: vec![
             ActionDescriptor {
                 id: "refresh".to_owned(),
@@ -384,6 +385,7 @@ fn start_round_trip() {
     assert!(defaulted.config.is_empty());
     assert!(defaulted.secrets.is_empty());
     assert_eq!(defaulted.files_dir, None);
+    assert_eq!(defaulted.location_id, None);
 
     let legacy: StartParams = serde_json::from_value(json!({
         "config": {"region": "eu"},
@@ -393,6 +395,7 @@ fn start_round_trip() {
     assert_eq!(legacy.config.get("region"), Some(&Value::from("eu")));
     assert!(legacy.secrets.is_empty());
     assert_eq!(legacy.files_dir, None);
+    assert_eq!(legacy.location_id, None);
 
     let extended = StartParams {
         config: json!({"region": "eu"})
@@ -404,6 +407,7 @@ fn start_round_trip() {
             .expect("secrets object")
             .clone(),
         files_dir: Some("/home/user/.corsax/data/io.example.vpn/files".to_owned()),
+        location_id: None,
     };
     let value = serde_json::to_value(&extended).expect("serialize extended start params");
     assert_eq!(
@@ -514,6 +518,7 @@ fn protocol_constants_match_spec() {
             METHOD_LOG,
             METHOD_GET_SCHEMAS,
             METHOD_INVOKE_ACTION,
+            corsax_plugin_sdk::METHOD_LIST_LOCATIONS,
         ],
         [
             "hello",
@@ -523,6 +528,7 @@ fn protocol_constants_match_spec() {
             "log",
             "get_schemas",
             "invoke_action",
+            "list_locations",
         ]
     );
     assert_eq!(

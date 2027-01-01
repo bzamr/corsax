@@ -74,6 +74,9 @@ impl AppStore {
                             self.select_plugin(&next.id);
                         } else {
                             self.selected_plugin_id.set(None);
+                            self.location_state.update(|state| state.selected = None);
+                            self.location_plugin_filter
+                                .set(nsh_core::prelude::SharedString::from(""));
                             let _ = self.send_command(crate::connection::Command::ClearPlugin);
                         }
                     }

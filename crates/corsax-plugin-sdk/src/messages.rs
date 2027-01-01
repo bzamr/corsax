@@ -44,6 +44,9 @@ pub struct HelloResult {
     /// Whether `get_schemas` returns a non-null `ui_schema`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub has_ui_schema: bool,
+    /// Whether the plugin offers locations through `list_locations`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_locations: bool,
     /// Action descriptors supported by the plugin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ActionDescriptor>,
@@ -77,6 +80,9 @@ pub struct StartParams {
     /// Path to the plugin's copied-files directory, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_dir: Option<String>,
+    /// Optional location identifier returned by `list_locations`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_id: Option<String>,
 }
 
 impl fmt::Debug for StartParams {
@@ -85,6 +91,7 @@ impl fmt::Debug for StartParams {
             .field("config", &self.config)
             .field("secrets", &RedactedSecrets(self.secrets.len()))
             .field("files_dir", &self.files_dir)
+            .field("location_id", &self.location_id)
             .finish()
     }
 }

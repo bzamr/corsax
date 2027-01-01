@@ -4,7 +4,8 @@ use std::time::{Duration, Instant};
 
 use corsax_plugin_sdk::{
     ERROR_METHOD_NOT_FOUND, GetSchemasResult, InvokeActionParams, InvokeActionResult,
-    METHOD_GET_SCHEMAS, METHOD_INVOKE_ACTION,
+    ListLocationsParams, ListLocationsResult, METHOD_GET_SCHEMAS, METHOD_INVOKE_ACTION,
+    METHOD_LIST_LOCATIONS,
 };
 use jsonrpc_lite::Params;
 use serde_json::Value;
@@ -28,6 +29,30 @@ impl PluginHost {
                 Err(error) => return Err(error),
             };
         decode_schemas(value)
+    }
+
+    /// Requests the optional location list without changing lifecycle state.
+    ///
+    /// Method-not-found is treated as an empty list for older v1 plugins.
+    pub fn list_locations(
+        &mut self,
+        params: ListLocationsParams,
+    ) -> Result<ListLocationsResult, HostError> {
+        let params = serde_json::to_value(params).map_err(|source| HostError::Serialize {
+            method: METHOD_LIST_LOCATIONS,
+            source,
+        })?;
+        let value = match self.call_settings(METHOD_LIST_LOCATIONS, params, SCHEMA_TIMEOUT) {
+            Ok(value) => value,
+            Err(error) if is_method_not_found(&error) => {
+                return Ok(ListLocationsResult::default());
+            }
+            Err(error) => return Err(error),
+        };
+        serde_json::from_value(value).map_err(|source| HostError::InvalidResponse {
+            method: METHOD_LIST_LOCATIONS,
+            source,
+        })
     }
 
     /// Invokes an action without changing the host lifecycle state.

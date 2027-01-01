@@ -7,8 +7,8 @@ VPN backend plugin. It is language-agnostic: a plugin may be written in Go, C++,
 Rust, or any language that can connect to a Unix domain socket and speak JSON-RPC
 2.0. See [ADR-0003](adr/0003-out-of-process-plugin-host.md) for the design rationale.
 
-Protocol version remains `1`. The schema, action, and storage-related additions
-below are optional and backwards-compatible: existing v1 plugins that omit or
+Protocol version remains `1`. The schema, action, location, and storage-related
+additions below are optional and backwards-compatible: existing v1 plugins that omit or
 ignore them continue to work. See
 [ADR-0006](adr/0006-plugin-storage-schema-packaging.md) for the storage, schema,
 and packaging rationale.
@@ -149,11 +149,56 @@ Optional v1 fields (all may be omitted; the Host accepts results with none of th
   `config_schema`; omitted is treated as false.
 - `has_ui_schema`: boolean advertising that `get_schemas` returns a non-null
   `ui_schema`; omitted is treated as false.
+- `has_locations`: boolean advertising that `list_locations` returns a location
+  list; omitted is treated as false. Plugins without it keep the single
+  configured-profile behavior.
 - `actions`: array of action descriptor objects supported by the plugin. Each
   descriptor has a required string `id` (used as `action_id` in `invoke_action`),
   an optional human-readable `label`, and an optional `confirm` prompt for a
   destructive action; unknown fields are ignored. Omitted means the plugin has
   no actions.
+
+### `list_locations`
+
+Host -> plugin request. Optional; a plugin that does not implement it returns
+JSON-RPC error `-32601` (Method not found), which the Host treats as an empty
+location list. Plugins should call it only when `hello.has_locations` is true.
+
+Params:
+
+```json
+{
+  "config": {"region": "eu"},
+  "secrets": {"token": "in-memory-secret"},
+  "files_dir": "/home/user/.corsax/data/io.example.vpn/files"
+}
+```
+
+`config`, `secrets`, and `files_dir` have the same meanings as for `start`;
+`config` defaults to `{}`, `secrets` defaults to `{}`, and `files_dir` is optional.
+Secrets remain in memory only.
+
+Result:
+
+```json
+{
+  "locations": [
+    {
+      "id": "berlin",
+      "label": "Berlin",
+      "country_code": "DE",
+      "country_name": "Germany",
+      "city": "Berlin",
+      "tags": ["city", "fast"]
+    }
+  ]
+}
+```
+
+`id` and `label` are required strings. `country_code` is an optional ISO
+3166-1 alpha-2 code; `country_name`, `city`, and `tags` are optional. `tags` is
+an array of strings and may be omitted. Unknown fields are ignored. The Host
+never needs to parse plugin-specific configuration files to display locations.
 
 ### `get_schemas`
 
@@ -212,6 +257,9 @@ Params fields:
 - `files_dir` (optional string): path to the plugin's `data/<plugin_id>/files/`
   directory for copied imported files such as configs and certs. Plugins must handle
   its absence.
+- `location_id` (optional string): identifier returned by `list_locations` for the
+  selected location. Omit it for the plugin's default/configured profile. Unknown
+  keys remain tolerated for forwards compatibility.
 
 Existing v1 `start` requests containing only `config` remain valid. The plugin
 establishes the tunnel and starts the SOCKS5 listener before replying.
@@ -337,6 +385,6 @@ Host should send `stop` and allow a short grace period before terminating the ch
 ## 8. Reference SDK
 
 The `corsax-plugin-sdk` Rust crate (MIT OR Apache-2.0) provides Serde types for
-`manifest.json`, the core v1 payloads, and the optional schema and action payloads,
-plus method-name and error-code constants. It has no dependency on the Corsax Host
+`manifest.json`, the core v1 payloads, and the optional schema, action, and location
+payloads, plus method-name and error-code constants. It has no dependency on the Corsax Host
 or an async runtime. Plugins in other languages only need to follow this document.

@@ -138,6 +138,7 @@ impl AppStore {
                     self.plugin_settings_events
                         .update(|events| events.push(event));
                 }
+                locations @ WorkerEvent::Locations { .. } => self.apply_locations(locations),
                 WorkerEvent::QuitComplete => {
                     self.finish_quit();
                     quit_ready = true;
@@ -157,6 +158,7 @@ impl AppStore {
         let detail = detail.map(SharedString::from);
         match status {
             ConnectionStatus::Connecting => {
+                self.clear_active_location();
                 self.status.set(ConnectionStatus::Connecting);
                 self.error_detail.set(None);
                 self.busy.set(true);
@@ -167,7 +169,9 @@ impl AppStore {
                 self.busy.set(self.disconnect_requested.get_untracked());
                 self.telemetry_runtime
                     .with(|runtime| runtime.disarm_auto_connect_gate());
+                self.capture_active_location();
                 self.on_telemetry_connected();
+                self.discover_connected_locations();
             }
             ConnectionStatus::Disconnected => {
                 self.status.set(ConnectionStatus::Disconnected);
@@ -176,6 +180,7 @@ impl AppStore {
                 self.disconnect_requested.set(false);
                 self.telemetry_runtime
                     .with(|runtime| runtime.disarm_auto_connect_gate());
+                self.clear_active_location();
                 self.on_telemetry_disconnected();
             }
             ConnectionStatus::Error => {
@@ -185,6 +190,7 @@ impl AppStore {
                 self.status.set(ConnectionStatus::Error);
                 self.busy.set(false);
                 self.disconnect_requested.set(false);
+                self.clear_active_location();
                 self.on_telemetry_disconnected();
                 let body = format!(
                     "Automatic connection failed: {}",

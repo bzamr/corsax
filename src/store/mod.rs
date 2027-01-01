@@ -17,13 +17,19 @@ use nsh_core::prelude::*;
 use crate::connection::{ConnectionStatus, PluginSettingsEvent, WorkerHandle, WorkerOptions};
 use crate::discovery::DiscoveredPlugin;
 use crate::netd::NetdConnectionError;
+use corsax_storage::locations::LocationSelection;
 use corsax_storage::mode::RouteMode;
+use corsax_storage::paths::CorsaxPaths;
 use corsax_telemetry::{ExitIpState, SessionStats};
+use corsax_ui::LocationViewMode;
+
+use crate::location::LocationState;
 
 mod commands;
 mod diagnostics;
 mod events;
 mod getters;
+mod locations;
 mod logs;
 mod management;
 mod plugin_settings;
@@ -70,6 +76,13 @@ pub(crate) struct AppStore {
     log_revision: Signal<u64>,
     plugins: Signal<Vec<DiscoveredPlugin>>,
     selected_plugin_id: Signal<Option<String>>,
+    location_state: Signal<LocationState>,
+    active_location: Signal<Option<LocationSelection>>,
+    location_paths: Stored<Option<CorsaxPaths>>,
+    location_mode: Signal<LocationViewMode>,
+    location_plugin_filter: Signal<SharedString>,
+    location_query: Signal<SharedString>,
+    location_runtime: Stored<locations::LocationRuntime>,
     mode: Signal<RouteMode>,
     plugin_override: Stored<Option<PathBuf>>,
     mode_override: Stored<Option<RouteMode>>,
@@ -102,6 +115,8 @@ pub(crate) struct StoreSeed {
     worker: WorkerHandle,
     plugins: Vec<DiscoveredPlugin>,
     selected_plugin_id: Option<String>,
+    location_state: LocationState,
+    location_paths: Option<CorsaxPaths>,
     mode: RouteMode,
     plugin_override: Option<PathBuf>,
     mode_override: Option<RouteMode>,
@@ -135,6 +150,21 @@ impl AppStore {
         let discovery_root = options.discovery_root.clone();
         let settings_path = options.settings_path.clone();
         let netd_socket = options.netd_socket.clone();
+        let location_paths = locations::paths_for_options(&options);
+        let mut location_state = locations::initial_state(location_paths.as_ref(), &plugins);
+        if let Some(selected) = options.selected_location.clone() {
+            location_state.selected = Some(selected);
+        } else if let Some(selected) = location_state.selected.clone() {
+            if selection
+                .selected_plugin_id
+                .as_ref()
+                .is_some_and(|id| corsax_core::plugin_id_eq(id, &selected.plugin_id))
+            {
+                options.selected_location = Some(selected);
+            } else {
+                location_state.selected = None;
+            }
+        }
         let initial_settings = settings_path.as_deref().map_or_else(
             corsax_storage::settings::Settings::default,
             corsax_storage::settings::load_settings,
@@ -158,6 +188,8 @@ impl AppStore {
             worker,
             plugins,
             selected_plugin_id: selection.selected_plugin_id,
+            location_state,
+            location_paths,
             mode,
             plugin_override: selection.plugin_override,
             mode_override,
@@ -194,6 +226,13 @@ impl AppStore {
             log_revision: signal(log_revision),
             plugins: signal(seed.plugins),
             selected_plugin_id: signal(seed.selected_plugin_id),
+            location_state: signal(seed.location_state),
+            active_location: signal(None),
+            location_paths: stored(seed.location_paths),
+            location_mode: signal(LocationViewMode::All),
+            location_plugin_filter: signal(SharedString::from("")),
+            location_query: signal(SharedString::from("")),
+            location_runtime: stored(locations::LocationRuntime::default()),
             mode: signal(seed.mode),
             plugin_override: stored(seed.plugin_override),
             mode_override: stored(seed.mode_override),

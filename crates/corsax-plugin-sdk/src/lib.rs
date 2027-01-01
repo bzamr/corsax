@@ -23,9 +23,11 @@
 //! # Ok::<(), serde_json::Error>(())
 //! ```
 
+mod locations;
 mod manifest;
 mod messages;
 
+pub use locations::{ListLocationsParams, ListLocationsResult, Location};
 pub use manifest::{Manifest, is_safe_plugin_id, plugin_id_eq, plugin_id_key};
 pub use messages::{
     ActionDescriptor, GetSchemasResult, HelloResult, InvokeActionParams, InvokeActionResult,
@@ -50,6 +52,8 @@ pub const METHOD_LOG: &str = "log";
 pub const METHOD_GET_SCHEMAS: &str = "get_schemas";
 /// JSON-RPC method name for the optional `invoke_action` request.
 pub const METHOD_INVOKE_ACTION: &str = "invoke_action";
+/// JSON-RPC method name for the optional `list_locations` request.
+pub const METHOD_LIST_LOCATIONS: &str = "list_locations";
 
 /// JSON-RPC 2.0 parse error code.
 pub const ERROR_PARSE_ERROR: i32 = -32700;

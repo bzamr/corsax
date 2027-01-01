@@ -6,6 +6,7 @@
 //! pull in Linux keyring dependencies.
 
 pub mod atomic_file;
+pub mod locations;
 pub mod logging;
 pub mod mode;
 pub mod paths;

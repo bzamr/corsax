@@ -32,14 +32,21 @@ impl AppStore {
             return;
         };
         let previous = self.selected_plugin_id.get_untracked();
+        let previous_location = self.location_state.get_untracked().selected;
+        let previous_filter = self.location_plugin_filter.get_untracked();
         self.clear_notice();
         self.selected_plugin_id.set(Some(plugin.id.clone()));
+        self.location_state.update(|state| state.selected = None);
+        self.location_plugin_filter.set(SharedString::from(""));
         let command = Command::SelectPlugin {
             plugin_id: plugin.id,
             plugin_path: plugin.path,
         };
         if let Err(error) = self.send_command(command) {
             self.selected_plugin_id.set(previous);
+            self.location_state
+                .update(|state| state.selected = previous_location);
+            self.location_plugin_filter.set(previous_filter);
             self.report_send_error(error);
         }
     }

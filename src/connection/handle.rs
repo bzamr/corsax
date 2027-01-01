@@ -49,6 +49,10 @@ impl WorkerHandle {
             settings_path: None,
             discovery_root: None,
             selected_plugin_id: None,
+            selected_location: None,
+            secret_store: std::sync::Arc::new(
+                corsax_storage::secret_store::MemorySecretStore::new(),
+            ),
             plugin_override: None,
             mode_override: None,
             logs: LogService::disabled(),

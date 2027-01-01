@@ -107,7 +107,9 @@ fn status_event_preserves_netd_connection_kind() {
             assert_eq!(structured.kind, std::io::ErrorKind::NotFound);
             assert!(structured.is_unavailable());
         }
-        WorkerEvent::QuitComplete | WorkerEvent::PluginSettings(_) => {
+        WorkerEvent::QuitComplete
+        | WorkerEvent::PluginSettings(_)
+        | WorkerEvent::Locations { .. } => {
             panic!("expected an error status")
         }
     }
@@ -125,6 +127,8 @@ fn explicit_overrides_reject_setting_commands() {
         settings_path: None,
         discovery_root: None,
         selected_plugin_id: None,
+        selected_location: None,
+        secret_store: std::sync::Arc::new(corsax_storage::secret_store::MemorySecretStore::new()),
         plugin_override: Some(PathBuf::from("/tmp/development-plugin")),
         mode_override: Some(RouteMode::Tun),
         logs: LogService::disabled(),
@@ -166,6 +170,8 @@ fn clear_plugin_command_clears_selection() {
         settings_path: None,
         discovery_root: None,
         selected_plugin_id: Some("io.example.plugin".to_owned()),
+        selected_location: None,
+        secret_store: std::sync::Arc::new(corsax_storage::secret_store::MemorySecretStore::new()),
         plugin_override: None,
         mode_override: None,
         logs: LogService::disabled(),
@@ -208,6 +214,8 @@ fn persist_last_used_writes_settings_json_and_preserves_preferences() {
         settings_path: Some(settings_path.clone()),
         discovery_root: None,
         selected_plugin_id: None,
+        selected_location: None,
+        secret_store: std::sync::Arc::new(corsax_storage::secret_store::MemorySecretStore::new()),
         plugin_override: None,
         mode_override: None,
         logs: LogService::disabled(),
