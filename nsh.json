@@ -1,8 +1,8 @@
 {
   "name": "Corsax",
   "id": "io.github.bzamr.corsax",
-  "version": "0.18.0",
-  "build": 17,
+  "version": "0.18.1",
+  "build": 18,
   "rust": ".",
   "root": "Root",
   "theme": "crates/corsax-ui/theme/gruvbox.json",

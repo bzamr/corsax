@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.18.1](https://github.com/bzamr/corsax/compare/3dbc74151df5aaeea180d4d18b4ad222cec4395e..v0.18.1) - 2027-01-01
+#### Bug Fixes
+- (**connection**) pass schema params on start (#28) - ([3dbc741](https://github.com/bzamr/corsax/commit/3dbc74151df5aaeea180d4d18b4ad222cec4395e)) - Amirreza
+
+- - -
+
 ## [v0.18.0](https://github.com/bzamr/corsax/compare/3d0cb13f0a713033d2d9e280c58c3e966adff6f7..v0.18.0) - 2027-01-01
 #### Features
 - (**locations**) add plugin location selector (#27) - ([3d0cb13](https://github.com/bzamr/corsax/commit/3d0cb13f0a713033d2d9e280c58c3e966adff6f7)) - Amirreza
