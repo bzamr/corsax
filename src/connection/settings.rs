@@ -4,12 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
 use corsax_core::{
-    ConfigSchema, GetSchemasResult, HelloResult, HostError, InvokeActionParams, InvokeActionResult,
+    GetSchemasResult, HelloResult, HostError, InvokeActionParams, InvokeActionResult,
     ListLocationsParams, Location,
 };
-use serde_json::Value;
 
-use super::locations::{data_config_path, files_dir};
+use super::locations::load_plugin_params;
 use super::{WorkerEvent, WorkerSettings, WorkerState};
 
 /// Handshake and optional schema metadata for the settings panel.
@@ -215,38 +214,12 @@ fn location_params(
     _plugin_path: &Path,
 ) -> Result<ListLocationsParams, String> {
     let plugin_id = host.plugin_id().to_owned();
-    let data_config = data_config_path(settings, &plugin_id);
-    let config = crate::config::load_config_for_plugin_paths(
-        host.plugin_dir(),
-        data_config.as_deref(),
-        settings.config.as_ref(),
-    )?;
     let schemas = host.get_schemas().map_err(|error| error.to_string())?;
-    let secret_keys = schemas
-        .config_schema
-        .as_ref()
-        .and_then(|schema| ConfigSchema::from_value(Value::Object(schema.clone())).ok())
-        .map(|schema| {
-            schema
-                .fields()
-                .iter()
-                .filter(|field| field.secret)
-                .map(|field| field.name.clone())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let secret_refs = secret_keys.iter().map(String::as_str).collect::<Vec<_>>();
-    let secrets = settings
-        .secret_store
-        .load_secrets(&plugin_id, &secret_refs)
-        .map_err(|error| format!("could not load plugin secrets: {error}"))?
-        .into_iter()
-        .map(|(key, value)| (key, Value::String(value)))
-        .collect();
+    let params = load_plugin_params(settings, &plugin_id, host.plugin_dir(), schemas)?;
     Ok(ListLocationsParams {
-        config,
-        secrets,
-        files_dir: files_dir(settings, &plugin_id),
+        config: params.config,
+        secrets: params.secrets,
+        files_dir: params.files_dir,
     })
 }
 
