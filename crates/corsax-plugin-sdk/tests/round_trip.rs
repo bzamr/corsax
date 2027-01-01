@@ -137,10 +137,12 @@ fn hello_optional_fields_round_trip() {
             ActionDescriptor {
                 id: "refresh".to_owned(),
                 label: Some("Refresh session".to_owned()),
+                confirm: None,
             },
             ActionDescriptor {
                 id: "diagnostics".to_owned(),
                 label: None,
+                confirm: None,
             },
         ],
     };
@@ -164,6 +166,25 @@ fn hello_optional_fields_round_trip() {
 
     let decoded: HelloResult = serde_json::from_value(value).expect("deserialize hello result");
     assert_eq!(decoded, result);
+}
+
+#[test]
+fn action_confirmation_is_optional_v1_metadata() {
+    let decoded: HelloResult = serde_json::from_value(json!({
+        "id": "io.example.vpn",
+        "version": "1.2.3",
+        "sdk_version": 1,
+        "actions": [{
+            "id": "delete",
+            "label": "Delete session",
+            "confirm": "Delete this session?"
+        }]
+    }))
+    .expect("hello with confirmation");
+    assert_eq!(
+        decoded.actions[0].confirm.as_deref(),
+        Some("Delete this session?")
+    );
 }
 
 #[test]

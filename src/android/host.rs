@@ -42,7 +42,8 @@ pub(crate) struct AndroidPluginHost {
     plugin_dir: PathBuf,
     manifest: Manifest,
     service: PluginService,
-    client: Option<RpcClient<AndroidTransport>>,
+    pub(super) client: Option<RpcClient<AndroidTransport>>,
+    hello: Option<HelloResult>,
     state: PluginState,
     last_error: Option<String>,
     owns_binding: bool,
@@ -79,6 +80,7 @@ impl AndroidPluginHost {
             },
             service,
             client: None,
+            hello: None,
             state: PluginState::Stopped,
             last_error: None,
             owns_binding: false,
@@ -98,6 +100,11 @@ impl AndroidPluginHost {
     /// Returns the Android package that owns the bound service.
     pub(crate) fn package_name(&self) -> &str {
         &self.service.package_name
+    }
+
+    /// Returns the validated handshake metadata from the latest launch.
+    pub(crate) fn hello(&self) -> Option<HelloResult> {
+        self.hello.clone()
     }
 
     /// Returns the current Host-side lifecycle state.
@@ -156,6 +163,7 @@ impl AndroidPluginHost {
             entrypoint: self.service.service_class.clone(),
         };
         self.client = Some(client);
+        self.hello = Some(hello.clone());
         self.state = PluginState::Stopped;
         self.last_error = None;
         tracing::info!(
@@ -307,7 +315,7 @@ fn directory_error(path: &Path, detail: impl Into<String>) -> HostError {
     }
 }
 
-fn rpc_to_host_error(error: RpcError) -> HostError {
+pub(super) fn rpc_to_host_error(error: RpcError) -> HostError {
     match error {
         RpcError::Timeout { operation } => HostError::Timeout { operation },
         RpcError::Disconnected { reason } => HostError::Disconnected { reason },

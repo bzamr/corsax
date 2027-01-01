@@ -2,12 +2,52 @@
 
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "android")]
+use corsax_core::{
+    ERROR_METHOD_NOT_FOUND, GetSchemasResult, InvokeActionParams, InvokeActionResult,
+    METHOD_GET_SCHEMAS, METHOD_INVOKE_ACTION,
+};
 use corsax_core::{LogParams, METHOD_LOG};
 use serde_json::Value;
 
 use super::{RpcClient, RpcError, RpcTransport, TransportReceive};
 
 impl<T: RpcTransport> RpcClient<T> {
+    #[cfg(target_os = "android")]
+    pub(crate) fn get_schemas(&mut self, timeout: Duration) -> Result<GetSchemasResult, RpcError> {
+        let value = match self.call(METHOD_GET_SCHEMAS, serde_json::json!({}), timeout) {
+            Ok(value) => value,
+            Err(RpcError::Rpc { code, .. }) if code == i64::from(ERROR_METHOD_NOT_FOUND) => {
+                return Ok(GetSchemasResult::default());
+            }
+            Err(error) => return Err(error),
+        };
+        if value.is_null() {
+            return Ok(GetSchemasResult::default());
+        }
+        serde_json::from_value(value).map_err(|source| RpcError::InvalidResponse {
+            method: METHOD_GET_SCHEMAS,
+            source,
+        })
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn invoke_action(
+        &mut self,
+        params: InvokeActionParams,
+        timeout: Duration,
+    ) -> Result<InvokeActionResult, RpcError> {
+        let params = serde_json::to_value(params).map_err(|source| RpcError::Serialize {
+            method: METHOD_INVOKE_ACTION,
+            source,
+        })?;
+        let value = self.call(METHOD_INVOKE_ACTION, params, timeout)?;
+        serde_json::from_value(value).map_err(|source| RpcError::InvalidResponse {
+            method: METHOD_INVOKE_ACTION,
+            source,
+        })
+    }
+
     pub(super) fn call(
         &mut self,
         method: &'static str,

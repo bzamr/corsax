@@ -17,6 +17,9 @@ pub struct ActionDescriptor {
     /// Optional human-readable label for display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Optional confirmation prompt for a destructive action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
 }
 
 /// Result of the `hello` request.

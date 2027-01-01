@@ -14,7 +14,8 @@ pub fn register_assets(registry: &mut Registry) {
 // Preserve the original crate-root module paths during the folder restructure.
 pub use components::bottom_nav;
 pub use components::ui::{
-    badge, button, card, checkbox, empty, icon, input, link, row, select, switch, tabs, top_bar,
+    badge, button, card, checkbox, dialog, empty, field, file_picker, icon, input, link, row,
+    select, switch, tabs, top_bar,
 };
 
 pub use components::bottom_nav::{NavItem, bottom_nav};
@@ -28,8 +29,11 @@ pub use components::ui::{
     },
     card::{CardPadding, card, field_label, group_header, section_label},
     checkbox::checkbox,
+    dialog::modal_dialog,
     drawer::{DrawerDetent, drawer},
     empty::empty_state,
+    field::{FormInputOptions, form_checkbox, form_field, form_input},
+    file_picker::file_picker_row,
     icon::{IconName, icon},
     input::{labeled_input, text_input},
     link::external_link,

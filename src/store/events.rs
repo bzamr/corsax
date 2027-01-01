@@ -134,6 +134,10 @@ impl AppStore {
                     detail,
                     netd_connection,
                 } => self.apply_status(status, detail, netd_connection),
+                WorkerEvent::PluginSettings(event) => {
+                    self.plugin_settings_events
+                        .update(|events| events.push(event));
+                }
                 WorkerEvent::QuitComplete => {
                     self.finish_quit();
                     quit_ready = true;

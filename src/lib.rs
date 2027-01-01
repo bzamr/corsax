@@ -16,6 +16,7 @@ mod netd;
 mod platform;
 #[cfg(any(target_os = "android", test))]
 mod plugin_rpc;
+mod plugin_settings;
 pub mod plugins;
 mod store;
 #[cfg(target_os = "linux")]

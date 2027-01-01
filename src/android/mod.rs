@@ -14,6 +14,8 @@ mod host;
 #[cfg(target_os = "android")]
 pub(crate) mod jni;
 #[cfg(target_os = "android")]
+mod settings;
+#[cfg(target_os = "android")]
 mod transport;
 #[cfg(target_os = "android")]
 mod vpn;

@@ -7,6 +7,7 @@ use crate::store::AppStore;
 
 mod connection;
 mod general;
+mod plugin_settings;
 mod plugins;
 
 pub(crate) fn settings_view(store: AppStore, route: Signal<Route>) -> impl IntoElement {

@@ -1,8 +1,8 @@
 use corsax_storage::mode::RouteMode;
 use corsax_ui::theme::{font_size, mono_font, on_surface_variant, success};
 use corsax_ui::{
-    ButtonContent, ButtonSize, ButtonVariant, CardPadding, SelectOption, SelectSize, button, card,
-    field_label, labeled_input, select_field, setting_row, switch_row,
+    CardPadding, SelectOption, SelectSize, card, field_label, labeled_input, select_field,
+    setting_row, switch_row,
 };
 use nsh_core::prelude::*;
 
@@ -197,6 +197,8 @@ pub(super) fn connection_tab(store: AppStore) -> impl IntoElement {
 
 #[cfg(target_os = "linux")]
 fn helper_button(store: AppStore) -> impl IntoElement {
+    use corsax_ui::{ButtonContent, ButtonSize, ButtonVariant, button};
+
     button(
         ButtonContent::label(move || {
             SharedString::from(if store.netd_available() {

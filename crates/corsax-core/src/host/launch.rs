@@ -62,6 +62,7 @@ impl PluginHost {
                     return Err(error);
                 }
                 self.runtime = Some(runtime);
+                self.hello = Some(hello.clone());
                 tracing::info!(
                     target: LOG_TARGET,
                     "plugin {} launched (sdk_version {})",

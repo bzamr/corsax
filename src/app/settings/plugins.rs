@@ -20,6 +20,10 @@ pub(super) fn plugins_tab(store: AppStore) -> impl IntoElement {
                 .child(selected_plugin_meta(store)),
         )
         .child(when(
+            move || store.selected_plugin_id_signal().get().is_some(),
+            move || super::plugin_settings::plugin_settings_panel(store),
+        ))
+        .child(when(
             move || store.plugins().is_empty(),
             move || {
                 empty_state(
@@ -40,7 +44,7 @@ pub(super) fn plugins_tab(store: AppStore) -> impl IntoElement {
                         .justify_between()
                         .gap_3()
                         .child(
-                            text("Plugin Actions")
+                            text("Plugin Management")
                                 .text_size(font_size("text-title-sm", 14.0))
                                 .text_color(move || theme().foreground),
                         )

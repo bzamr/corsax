@@ -103,6 +103,19 @@ pub(super) fn handle_command(
             settings.selected_plugin_id = None;
             persist_last_used(settings);
         }
+        Command::PluginMetadata {
+            request_id,
+            plugin_path,
+        } => {
+            super::settings::handle_metadata(request_id, plugin_path, state, events);
+        }
+        Command::PluginAction {
+            request_id,
+            plugin_path,
+            params,
+        } => {
+            super::settings::handle_action(request_id, plugin_path, params, state, events);
+        }
         Command::SetMode(mode) => {
             if settings.mode_override.is_some() {
                 tracing::warn!(target: "corsax", "ignoring mode selection while --mode is explicit");

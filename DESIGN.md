@@ -122,3 +122,17 @@ and Disconnect keep their existing behavior.
 
 No sound, shader, custom list animation, or continuous live animation is
 introduced.
+
+## Plugin settings motion inventory
+
+| Change | Tool and tokens | Reduced motion |
+| --- | --- | --- |
+| Save, Reset, Clear, Reconnect, and plugin action buttons | Existing semantic button hover/press treatment, `fast` (180 ms) | Instant state change |
+| Draft field edits and live Rule visibility/enabled state | Controlled native input/state update; no custom animation | Same immediate update |
+| Unsaved-changes and Reconnect to apply hints | Conditional native text region, semantic color transition, `fast` | Instant region and text |
+| OTP/2FA prompt dialog | Native modal presentation and focus handling | Platform behavior |
+| Action success/error feedback and updated values | Inline native text region, semantic color transition, `fast` | Instant region and text |
+| Native file picker | Platform picker presentation | Platform behavior |
+
+No sound or continuous animation is added. Visual verification is left to the
+user; automated checks cover behavior only.
