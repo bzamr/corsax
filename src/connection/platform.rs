@@ -7,8 +7,6 @@ use std::time::Instant;
 use super::session::{start_tun_connection, stop_host_value};
 #[cfg(target_os = "android")]
 use crate::android::{AndroidPluginHost, AndroidVpnSession};
-#[cfg(unix)]
-use crate::config::load_config_for_plugin_paths;
 use crate::netd::ConnectionError;
 #[cfg(target_os = "linux")]
 use crate::tunnel::TunnelSession;
@@ -22,7 +20,8 @@ use corsax_storage::state::{PersistedState, save_state};
 #[cfg(any(unix, target_os = "android"))]
 use corsax_telemetry::TrafficCounters;
 
-use super::locations::{data_config_path, start_params};
+#[cfg(any(unix, target_os = "android"))]
+use super::locations::start_params;
 use super::{ActiveConnection, ConnectionDetails, WorkerSettings};
 
 #[cfg(all(unix, not(target_os = "android")))]
@@ -42,12 +41,6 @@ pub(super) fn connect(
         logs.log_plugin(plugin_id, LogLevel::from(level), message);
     });
     let plugin_id = host.manifest().id.clone();
-    let data_config = data_config_path(settings, &plugin_id);
-    let config = load_config_for_plugin_paths(
-        host.plugin_dir(),
-        data_config.as_deref(),
-        settings.config.as_ref(),
-    )?;
     let mode = settings.effective_mode();
     let hello = match host.launch() {
         Ok(hello) => hello,
@@ -64,7 +57,22 @@ pub(super) fn connect(
     };
     let protocol_name = hello.protocol_name;
     let plugin_name = Some(host.manifest().name.clone());
-    let start_params = start_params(settings, &plugin_id, config);
+    let params_result = match host.get_schemas() {
+        Ok(schemas) => start_params(settings, &plugin_id, host.plugin_dir(), schemas),
+        Err(error) => Err(error.to_string()),
+    };
+    let start_params = match params_result {
+        Ok(params) => params,
+        Err(detail) => {
+            if let Err(cleanup_error) = stop_host_value(host) {
+                tracing::warn!(
+                    target: "corsax",
+                    "plugin cleanup after parameter loading failure failed: {cleanup_error}"
+                );
+            }
+            return Err(ConnectionError::message(detail));
+        }
+    };
     let (connection, socks5_addr) = match mode {
         RouteMode::ProxyOnly => {
             let result = match host.start(start_params) {
@@ -169,18 +177,6 @@ pub(super) fn connect(
         }
     };
     let plugin_id = host.manifest().id.clone();
-    let data_config = data_config_path(settings, &plugin_id);
-    let config = match load_config_for_plugin_paths(
-        host.plugin_dir(),
-        data_config.as_deref(),
-        settings.config.as_ref(),
-    ) {
-        Ok(config) => config,
-        Err(error) => {
-            cleanup_failed_android_connect(host, mode == RouteMode::Tun);
-            return Err(ConnectionError::message(error));
-        }
-    };
     let hello = match host.launch() {
         Ok(hello) => hello,
         Err(error) => {
@@ -191,7 +187,17 @@ pub(super) fn connect(
     };
     let protocol_name = hello.protocol_name;
     let plugin_name = Some(host.manifest().name.clone());
-    let start_params = start_params(settings, &plugin_id, config);
+    let params_result = match host.get_schemas() {
+        Ok(schemas) => start_params(settings, &plugin_id, host.plugin_dir(), schemas),
+        Err(error) => Err(error.to_string()),
+    };
+    let start_params = match params_result {
+        Ok(params) => params,
+        Err(detail) => {
+            cleanup_failed_android_connect(host, mode == RouteMode::Tun);
+            return Err(ConnectionError::message(detail));
+        }
+    };
     let (connection, socks5_addr) = match mode {
         RouteMode::ProxyOnly => match host.start(start_params) {
             Ok(result) => (
