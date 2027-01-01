@@ -1,6 +1,5 @@
 //! Platform-specific plugin connection establishment and persistence.
 
-use std::path::PathBuf;
 #[cfg(target_os = "android")]
 use std::time::Instant;
 
@@ -13,10 +12,8 @@ use crate::config::load_config_for_plugin_paths;
 use crate::netd::ConnectionError;
 #[cfg(target_os = "linux")]
 use crate::tunnel::TunnelSession;
-#[cfg(target_os = "android")]
-use corsax_core::StartParams;
 #[cfg(all(unix, not(target_os = "android")))]
-use corsax_core::{PluginHost, StartParams};
+use corsax_core::PluginHost;
 #[cfg(all(unix, not(target_os = "android")))]
 use corsax_storage::logging::LogLevel;
 use corsax_storage::mode::RouteMode;
@@ -25,6 +22,7 @@ use corsax_storage::state::{PersistedState, save_state};
 #[cfg(any(unix, target_os = "android"))]
 use corsax_telemetry::TrafficCounters;
 
+use super::locations::{data_config_path, start_params};
 use super::{ActiveConnection, ConnectionDetails, WorkerSettings};
 
 #[cfg(all(unix, not(target_os = "android")))]
@@ -66,10 +64,7 @@ pub(super) fn connect(
     };
     let protocol_name = hello.protocol_name;
     let plugin_name = Some(host.manifest().name.clone());
-    let start_params = StartParams {
-        config,
-        ..StartParams::default()
-    };
+    let start_params = start_params(settings, &plugin_id, config);
     let (connection, socks5_addr) = match mode {
         RouteMode::ProxyOnly => {
             let result = match host.start(start_params) {
@@ -114,6 +109,7 @@ pub(super) fn connect(
 }
 
 pub(super) fn persist_last_used(settings: &WorkerSettings) {
+    super::locations::persist_location_selection(settings);
     let mode = settings.effective_mode();
     if let Some(path) = settings.settings_path.as_deref() {
         let mut stored = load_settings(path);
@@ -130,13 +126,6 @@ pub(super) fn persist_last_used(settings: &WorkerSettings) {
     if let Err(error) = save_state(path, &state) {
         tracing::warn!(target: "corsax", "could not persist last-used state: {error}");
     }
-}
-
-#[cfg(unix)]
-fn data_config_path(settings: &WorkerSettings, plugin_id: &str) -> Option<PathBuf> {
-    let root = settings.settings_path.as_deref()?.parent()?;
-    let paths = corsax_storage::paths::CorsaxPaths::new(root);
-    Some(paths.plugin_config_file(plugin_id))
 }
 
 #[cfg(not(unix))]
@@ -202,10 +191,7 @@ pub(super) fn connect(
     };
     let protocol_name = hello.protocol_name;
     let plugin_name = Some(host.manifest().name.clone());
-    let start_params = StartParams {
-        config,
-        ..StartParams::default()
-    };
+    let start_params = start_params(settings, &plugin_id, config);
     let (connection, socks5_addr) = match mode {
         RouteMode::ProxyOnly => match host.start(start_params) {
             Ok(result) => (

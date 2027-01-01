@@ -50,6 +50,8 @@ fn spawn_worker(
         settings_path: None,
         discovery_root: None,
         selected_plugin_id: None,
+        selected_location: None,
+        secret_store: std::sync::Arc::new(corsax_storage::secret_store::MemorySecretStore::new()),
         plugin_override: None,
         mode_override: None,
         logs: logging::LogService::disabled(),
@@ -108,7 +110,9 @@ fn wait_for_error_detail(worker: &WorkerHandle) -> String {
     );
     match event {
         WorkerEvent::Status { detail, .. } => detail.unwrap_or_default(),
-        WorkerEvent::QuitComplete | WorkerEvent::PluginSettings(_) => {
+        WorkerEvent::QuitComplete
+        | WorkerEvent::PluginSettings(_)
+        | WorkerEvent::Locations { .. } => {
             panic!("expected an error status")
         }
     }
@@ -156,6 +160,8 @@ fn runtime_settings_options(
         settings_path,
         discovery_root: None,
         selected_plugin_id: None,
+        selected_location: None,
+        secret_store: std::sync::Arc::new(corsax_storage::secret_store::MemorySecretStore::new()),
         plugin_override: None,
         mode_override: None,
         logs,
@@ -323,6 +329,8 @@ fn connect_loads_automatic_config_and_persists_last_used_state() {
         settings_path: None,
         discovery_root: None,
         selected_plugin_id: None,
+        selected_location: None,
+        secret_store: std::sync::Arc::new(corsax_storage::secret_store::MemorySecretStore::new()),
         plugin_override: None,
         mode_override: None,
         logs: logging::LogService::disabled(),
@@ -369,6 +377,8 @@ fn select_plugin_loads_new_plugin_config_on_next_connect() {
         settings_path: None,
         discovery_root: None,
         selected_plugin_id: Some(first_id),
+        selected_location: None,
+        secret_store: std::sync::Arc::new(corsax_storage::secret_store::MemorySecretStore::new()),
         plugin_override: None,
         mode_override: None,
         logs: logging::LogService::disabled(),
@@ -416,6 +426,8 @@ fn select_plugin_with_missing_config_sends_empty_object() {
         settings_path: None,
         discovery_root: None,
         selected_plugin_id: Some(first_id),
+        selected_location: None,
+        secret_store: std::sync::Arc::new(corsax_storage::secret_store::MemorySecretStore::new()),
         plugin_override: None,
         mode_override: None,
         logs: logging::LogService::disabled(),
@@ -920,6 +932,10 @@ mod tun_worker_tests {
             settings_path: Some(settings_path.clone()),
             discovery_root: None,
             selected_plugin_id: None,
+            selected_location: None,
+            secret_store: std::sync::Arc::new(
+                corsax_storage::secret_store::MemorySecretStore::new(),
+            ),
             plugin_override: None,
             mode_override: None,
             logs: logs.clone(),
@@ -1285,7 +1301,9 @@ mod tun_worker_tests {
         );
         let detail = match event {
             WorkerEvent::Status { detail, .. } => detail.unwrap_or_default(),
-            WorkerEvent::QuitComplete | WorkerEvent::PluginSettings(_) => {
+            WorkerEvent::QuitComplete
+            | WorkerEvent::PluginSettings(_)
+            | WorkerEvent::Locations { .. } => {
                 panic!("expected status error")
             }
         };
@@ -1306,6 +1324,61 @@ mod tun_worker_tests {
 
         quit_worker(&mut worker);
     }
+}
+
+#[test]
+fn location_commands_persist_selection_and_route_legacy_discovery() {
+    let fixture = PluginFixture::dummy(json!({}));
+    let temp = TestDir::new();
+    let settings_path = temp.path().join("settings.json");
+    let plugin_path = fixture.path().to_path_buf();
+    let plugin_id = plugin_id(&fixture);
+    let selection = corsax_storage::locations::LocationSelection::new(plugin_id, "berlin");
+    let mut worker = WorkerHandle::spawn_with_options(runtime_settings_options(
+        Some(plugin_path.clone()),
+        Some(settings_path),
+        RouteMode::ProxyOnly,
+        LogService::disabled(),
+    ));
+    worker
+        .send(Command::SelectLocation {
+            plugin_path: plugin_path.clone(),
+            selection: selection.clone(),
+        })
+        .expect("send location selection");
+    worker
+        .send(Command::Locations {
+            request_id: 7003,
+            plugin_path: plugin_path.clone(),
+        })
+        .expect("send location discovery");
+    let event = wait_for_event(
+        &worker,
+        |event| {
+            matches!(
+                event,
+                WorkerEvent::Locations {
+                    request_id: 7003,
+                    ..
+                }
+            )
+        },
+        Duration::from_secs(15),
+    );
+    match event {
+        WorkerEvent::Locations { result, .. } => {
+            let discovery = result.expect("legacy location discovery");
+            assert!(!discovery.has_locations);
+            assert!(discovery.locations.is_empty());
+        }
+        _ => panic!("expected location discovery event"),
+    }
+    let persisted = corsax_storage::locations::load_location_selection(
+        &corsax_storage::paths::CorsaxPaths::new(temp.path()),
+    )
+    .expect("persisted location selection");
+    assert_eq!(persisted, selection);
+    quit_worker(&mut worker);
 }
 
 #[test]

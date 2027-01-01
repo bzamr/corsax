@@ -92,7 +92,27 @@ pub(super) fn handle_command(
             }
             settings.plugin_path = Some(plugin_path);
             settings.selected_plugin_id = Some(plugin_id);
+            settings.selected_location = None;
             persist_last_used(settings);
+        }
+        Command::SelectLocation {
+            plugin_path,
+            selection,
+        } => {
+            if settings.plugin_override.is_some() {
+                tracing::warn!(target: "corsax", "ignoring location selection while a development override is active");
+                return false;
+            }
+            settings.plugin_path = Some(plugin_path);
+            settings.selected_plugin_id = Some(selection.plugin_id.clone());
+            settings.selected_location = Some(selection);
+            persist_last_used(settings);
+        }
+        Command::Locations {
+            request_id,
+            plugin_path,
+        } => {
+            super::settings::handle_locations(request_id, plugin_path, settings, state, events);
         }
         Command::ClearPlugin => {
             if settings.plugin_override.is_some() {
@@ -101,6 +121,7 @@ pub(super) fn handle_command(
             }
             settings.plugin_path = None;
             settings.selected_plugin_id = None;
+            settings.selected_location = None;
             persist_last_used(settings);
         }
         Command::PluginMetadata {

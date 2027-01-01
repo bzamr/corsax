@@ -5,6 +5,7 @@
 //! and the unprivileged TUN → SOCKS5 forwarder for the connection lifetime.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -22,8 +23,10 @@ use crate::netd::NetdConnectionError;
 use crate::tunnel::ForwarderStart;
 #[cfg(all(unix, target_os = "linux"))]
 use crate::tunnel::TunnelSession;
+use corsax_storage::locations::LocationSelection;
 use corsax_storage::logging::LogService;
 use corsax_storage::mode::RouteMode;
+use corsax_storage::secret_store::SecretStore;
 use corsax_storage::settings::{Settings, load_settings};
 use corsax_telemetry::{SessionTracker, TelemetryHandle, TrafficCounters};
 
@@ -59,6 +62,14 @@ pub(crate) enum Command {
         plugin_id: String,
         plugin_path: PathBuf,
     },
+    SelectLocation {
+        plugin_path: PathBuf,
+        selection: LocationSelection,
+    },
+    Locations {
+        request_id: u64,
+        plugin_path: PathBuf,
+    },
     SetMode(RouteMode),
     ClearPlugin,
     PluginMetadata {
@@ -82,6 +93,11 @@ pub(crate) enum WorkerEvent {
         netd_connection: Option<NetdConnectionError>,
     },
     PluginSettings(PluginSettingsEvent),
+    Locations {
+        request_id: u64,
+        plugin_path: PathBuf,
+        result: Result<LocationDiscovery, String>,
+    },
     QuitComplete,
 }
 
@@ -108,6 +124,10 @@ pub(crate) struct WorkerOptions {
     pub(crate) discovery_root: Option<PathBuf>,
     /// Persisted or initially selected manifest id.
     pub(crate) selected_plugin_id: Option<String>,
+    /// Persisted location within the selected plugin, if any.
+    pub(crate) selected_location: Option<LocationSelection>,
+    /// Secret store used only to build in-memory RPC parameters.
+    pub(crate) secret_store: Arc<dyn SecretStore>,
     /// Fixed development plugin path; it wins over picker commands.
     pub(crate) plugin_override: Option<PathBuf>,
     /// Explicit CLI mode; it wins over picker commands and persisted state.
@@ -126,6 +146,8 @@ struct WorkerSettings {
     #[cfg(target_os = "linux")]
     netd_socket: Option<PathBuf>,
     selected_plugin_id: Option<String>,
+    selected_location: Option<LocationSelection>,
+    secret_store: Arc<dyn SecretStore>,
     plugin_override: Option<PathBuf>,
     mode_override: Option<RouteMode>,
     logs: LogService,
@@ -149,6 +171,8 @@ impl WorkerSettings {
             #[cfg(target_os = "linux")]
             netd_socket: options.netd_socket,
             selected_plugin_id: options.selected_plugin_id,
+            selected_location: options.selected_location,
+            secret_store: options.secret_store,
             plugin_override: options.plugin_override,
             mode_override: options.mode_override,
             logs: options.logs,
@@ -291,6 +315,8 @@ type ActiveConnection = ();
 mod commands;
 #[path = "connection/handle.rs"]
 mod handle;
+#[path = "connection/locations.rs"]
+mod locations;
 #[path = "connection/monitor.rs"]
 mod monitor;
 #[path = "connection/platform.rs"]
@@ -302,7 +328,7 @@ pub(crate) mod settings;
 #[path = "connection/worker.rs"]
 mod worker;
 
-pub(crate) use settings::PluginSettingsEvent;
+pub(crate) use settings::{LocationDiscovery, PluginSettingsEvent};
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "connection/tests.rs"]

@@ -136,3 +136,17 @@ introduced.
 
 No sound or continuous animation is added. Visual verification is left to the
 user; automated checks cover behavior only.
+
+## Location selector motion inventory
+
+| Change | Tool and tokens | Reduced motion |
+| --- | --- | --- |
+| All / Per-plugin switcher and plugin filter | Native tabs/select selection with the existing `fast` semantic color transition | Instant selection |
+| Search query and filtered location rows | Native controlled input and item-list update; no custom row animation | Instant update |
+| Location selection and Detected badge | Native radio/badge state update; `fast` color transition only | Instant state and text |
+| Country override editor | Conditional native input region; no custom animation | Instant region |
+| Location refresh / discovery results | Existing worker event and native list update; no background probing or continuous animation | Instant update |
+| Empty state | Conditional native text region | Instant region |
+
+No sound, shader, custom list animation, screenshots, or live TUN verification
+is introduced. Visual inspection is left to the user.

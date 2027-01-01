@@ -31,6 +31,12 @@ pub const LOGS_DIR_NAME: &str = "logs";
 pub const CACHE_DIR_NAME: &str = "cache";
 /// Name of the per-plugin configuration file inside `data/<plugin_id>/`.
 pub const PLUGIN_CONFIG_FILE_NAME: &str = "config.json";
+/// Name of the disposable detected-country cache.
+pub const DETECTED_COUNTRIES_FILE_NAME: &str = "detected_countries.json";
+/// Name of persistent user country overrides.
+pub const COUNTRY_OVERRIDES_FILE_NAME: &str = "country_overrides.json";
+/// Name of the last selected plugin location.
+pub const LOCATION_SELECTION_FILE_NAME: &str = "location_selection.json";
 
 /// Resolved paths below one Corsax data root.
 ///
@@ -166,6 +172,24 @@ impl CorsaxPaths {
     #[must_use]
     pub fn legacy_plugin_config_file(&self, plugin_id: &str) -> PathBuf {
         self.plugin_dir(plugin_id).join(PLUGIN_CONFIG_FILE_NAME)
+    }
+
+    /// Returns the disposable detected-country cache path.
+    #[must_use]
+    pub fn detected_countries_file(&self) -> PathBuf {
+        self.cache_dir.join(DETECTED_COUNTRIES_FILE_NAME)
+    }
+
+    /// Returns the persistent user country override path.
+    #[must_use]
+    pub fn country_overrides_file(&self) -> PathBuf {
+        self.data_dir.join(COUNTRY_OVERRIDES_FILE_NAME)
+    }
+
+    /// Returns the last selected location path.
+    #[must_use]
+    pub fn location_selection_file(&self) -> PathBuf {
+        self.data_dir.join(LOCATION_SELECTION_FILE_NAME)
     }
 
     /// Creates the root and every managed directory below it.

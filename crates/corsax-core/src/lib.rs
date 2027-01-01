@@ -15,10 +15,10 @@ mod ui_schema;
 pub use corsax_plugin_sdk::{
     ActionDescriptor, ERROR_INTERNAL_ERROR, ERROR_INVALID_PARAMS, ERROR_INVALID_REQUEST,
     ERROR_METHOD_NOT_FOUND, ERROR_PARSE_ERROR, GetSchemasResult, HelloResult, InvokeActionParams,
-    InvokeActionResult, LogLevel, LogParams, METHOD_GET_SCHEMAS, METHOD_HELLO,
-    METHOD_INVOKE_ACTION, METHOD_LOG, METHOD_START, METHOD_STATUS, METHOD_STOP, Manifest,
-    PluginState, SDK_VERSION, StartParams, StartResult, StatusResult, StopResult,
-    is_safe_plugin_id, plugin_id_eq, plugin_id_key,
+    InvokeActionResult, ListLocationsParams, ListLocationsResult, Location, LogLevel, LogParams,
+    METHOD_GET_SCHEMAS, METHOD_HELLO, METHOD_INVOKE_ACTION, METHOD_LIST_LOCATIONS, METHOD_LOG,
+    METHOD_START, METHOD_STATUS, METHOD_STOP, Manifest, PluginState, SDK_VERSION, StartParams,
+    StartResult, StatusResult, StopResult, is_safe_plugin_id, plugin_id_eq, plugin_id_key,
 };
 pub use error::HostError;
 #[cfg(unix)]

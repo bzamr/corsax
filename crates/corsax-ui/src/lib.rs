@@ -20,6 +20,10 @@ pub use components::ui::{
 
 pub use components::bottom_nav::{NavItem, bottom_nav};
 pub use components::exit_ip_card::{ExitIpCardStatus, exit_ip_card};
+pub use components::location_selector::{
+    LocationSelectorGroup, LocationSelectorItem, LocationTarget, LocationViewMode,
+    location_selector,
+};
 pub use components::mode_selector::mode_selector;
 pub use components::ui::{
     badge::{BadgeTone, badge},

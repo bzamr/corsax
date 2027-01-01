@@ -146,6 +146,10 @@ pub(crate) fn drawer_content(store: AppStore) -> impl IntoElement {
                 .child(telemetry_card(store))
                 .child(crate::ui::plugin_scope_select(store, scope))
                 .child(when(
+                    move || !store.plugins().is_empty(),
+                    move || crate::ui::location_selector(store),
+                ))
+                .child(when(
                     move || store.plugins().is_empty(),
                     move || {
                         empty_state(

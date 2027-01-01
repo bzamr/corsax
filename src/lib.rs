@@ -12,6 +12,7 @@ mod forwarder;
 #[cfg(target_os = "linux")]
 mod helper;
 pub mod lifecycle;
+mod location;
 mod netd;
 mod platform;
 #[cfg(any(target_os = "android", test))]

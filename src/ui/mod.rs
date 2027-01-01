@@ -1,5 +1,9 @@
 //! Store-bound adapters for presentational `corsax-ui` components.
 
+mod location;
+
+pub(crate) use location::location_selector;
+
 use corsax_ui::{ExitIpCardStatus, IconName, SelectOption, SelectSize};
 use nsh_core::prelude::*;
 

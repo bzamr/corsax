@@ -191,6 +191,8 @@ pub fn Root(props: RootProps) -> impl IntoElement {
             settings_path,
             discovery_root,
             selected_plugin_id,
+            selected_location: None,
+            secret_store: crate::store::app_secret_store(),
             plugin_override,
             mode_override,
             logs: corsax_storage::logging::LogService::disabled(),

@@ -9,6 +9,7 @@ use std::time::Instant;
 use nsh_core::prelude::*;
 
 use crate::connection::ConnectionStatus;
+use corsax_storage::locations::LocationSelection;
 use corsax_storage::logging::LogService;
 use corsax_storage::settings::{Settings, load_settings};
 use corsax_telemetry::{
@@ -22,6 +23,8 @@ use super::AppStore;
 pub(crate) struct ExitIpCompletion {
     pub(crate) generation: u64,
     pub(crate) result: Result<ExitIp, ExitIpError>,
+    /// Selection captured only for a lookup through a real connected proxy.
+    pub(crate) location: Option<LocationSelection>,
 }
 
 /// Completion posted by a detached ping probe worker thread.
@@ -174,12 +177,22 @@ impl AppStore {
             let mut accepted = Vec::new();
             while let Ok(completion) = runtime.exit_ip_rx.try_recv() {
                 if completion.generation == runtime.exit_ip_generation {
-                    accepted.push(completion.result);
+                    accepted.push((completion.result, completion.location));
                 }
             }
             accepted
         });
-        for result in results {
+        for (result, location) in results {
+            if let (Ok(exit), Some(selection)) = (&result, location.as_ref())
+                && let Some(country_code) = exit.country_code.as_deref()
+                && self.status.get_untracked() == ConnectionStatus::Connected
+                && self
+                    .worker
+                    .with(|worker| worker.telemetry().snapshot().connected)
+                && self.active_location_selection().as_ref() == Some(selection)
+            {
+                self.record_detected_country(selection, country_code);
+            }
             let state = match result {
                 Ok(exit) => ExitIpState::Available(exit),
                 Err(error) => ExitIpState::Offline(error),
@@ -264,6 +277,11 @@ impl AppStore {
         } else {
             None
         };
+        let location = if proxy.is_some() {
+            self.active_location_selection()
+        } else {
+            None
+        };
         let (generation, tx, endpoint) = self.telemetry_runtime.with(|runtime| {
             runtime.exit_ip_generation += 1;
             (
@@ -277,7 +295,11 @@ impl AppStore {
             .name("corsax-telemetry-exit-ip".to_owned())
             .spawn(move || {
                 let result = corsax_telemetry::lookup_exit_ip(&endpoint, proxy);
-                let _ = tx.send(ExitIpCompletion { generation, result });
+                let _ = tx.send(ExitIpCompletion {
+                    generation,
+                    result,
+                    location,
+                });
             });
         if spawned.is_err() {
             self.telemetry_exit_ip

@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use corsax_core::{
-    HelloResult, HostError, METHOD_START, Manifest, PluginState, SDK_VERSION, StartParams,
-    StartResult, StatusResult, StopResult,
+    HelloResult, HostError, ListLocationsParams, ListLocationsResult, METHOD_START, Manifest,
+    PluginState, SDK_VERSION, StartParams, StartResult, StatusResult, StopResult,
 };
 
 use crate::plugin_rpc::{RpcClient, RpcError};
@@ -32,6 +32,8 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for plugin tunnel establishment in `start`.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout for the optional location list request.
+const LOCATIONS_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout for a graceful `stop` request before the host stops tracking the
 /// RPC client.
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
@@ -207,6 +209,17 @@ impl AndroidPluginHost {
                 Err(error)
             }
         }
+    }
+
+    /// Requests the optional location list without changing lifecycle state.
+    pub(crate) fn list_locations(
+        &mut self,
+        params: ListLocationsParams,
+    ) -> Result<ListLocationsResult, HostError> {
+        let client = self.client.as_mut().ok_or(HostError::NotLaunched)?;
+        client
+            .list_locations(params, LOCATIONS_TIMEOUT)
+            .map_err(rpc_to_host_error)
     }
 
     /// Sends `status` and synchronizes the Host-side state.
