@@ -2,6 +2,12 @@
 All notable changes to this project will be documented in this file. See [conventional commits](https://www.conventionalcommits.org/) for commit guidelines.
 
 - - -
+## [v0.17.0](https://github.com/bzamr/corsax/compare/e2f2520af63ed9fdafd43ba300decc342e105d3f..v0.17.0) - 2027-01-01
+#### Features
+- (**settings**) add plugin settings and actions (#26) - ([e2f2520](https://github.com/bzamr/corsax/commit/e2f2520af63ed9fdafd43ba300decc342e105d3f)) - Amirreza
+
+- - -
+
 ## [v0.16.0](https://github.com/bzamr/corsax/compare/30e4489595357d32e490dc3969440adbae955841..v0.16.0) - 2026-12-31
 #### Features
 - (**ui**) rebuild app shell on a shared component crate (#25) - ([ecd7147](https://github.com/bzamr/corsax/commit/ecd71474e7f3612aef9a1b828ee33dda652e7439)) - Amirreza
